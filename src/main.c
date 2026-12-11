@@ -276,7 +276,6 @@ int main(int argc, char *argv[]) {
     atexit(atexit_restore_handler);
 
     zones_init();
-    zones_apply_config(&cfg, true);
 
     HINSTANCE hinst = GetModuleHandleW(nullptr);
     if (!overlay_init(hinst)) {
@@ -294,6 +293,9 @@ int main(int argc, char *argv[]) {
         return 1;
     }
 
+    // Apply config & auto-arrange existing windows after internal windows are registered
+    zones_apply_config(&cfg, true);
+
     bool effective_override = g_cli_keep_win_snap ? false : cfg.override_windows_snap;
     if (!hooks_init(effective_override, cfg.drag_modifier_vk)) {
         tray_shutdown();
@@ -304,9 +306,11 @@ int main(int argc, char *argv[]) {
 
     register_fallback_hotkeys(&cfg);
 
-    // Initialize selection border on the active monitor's first zone
-    HMONITOR start_mon = zones_get_target_monitor(GetForegroundWindow());
-    zones_set_selected_zone(start_mon, 0);
+    // Ensure selection border is shown on the active monitor's selected zone
+    if (!zones_get_selected_zone(nullptr, nullptr, nullptr)) {
+        HMONITOR start_mon = zones_get_target_monitor(GetForegroundWindow());
+        zones_set_selected_zone(start_mon, 0);
+    }
     overlay_update_selection_border();
 
     if (!cfg_ok && cfg_err[0] != '\0') {

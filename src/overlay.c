@@ -232,7 +232,10 @@ static void render_and_present(MonitorZones *mon, int hovered_zone_idx) {
     for (size_t i = 0; i < mon->zone_count; i++) {
         bool is_hovered = ((int)i == hovered_zone_idx);
 
-        int card_margin = (mon->zones[i].rect.padding_px > 0) ? 0 : margin;
+        bool has_real_spacing = (mon->zones[i].rect.padding_px > 0) ||
+                                (cfg->spacing.zone_gap_px > 0) ||
+                                (cfg->spacing.edge_padding.value > 0.0);
+        int card_margin = has_real_spacing ? 0 : margin;
         RECT zr = zones_compute_pixel_rect(work, mon->zones[i].rect);
         RECT card = {
             .left   = (zr.left - work.left) + card_margin,

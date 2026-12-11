@@ -23,12 +23,21 @@ static const char *DEFAULT_TOML_TEMPLATE =
     "# Disable native Windows Snap (Aero Snap + Win+Arrows) while WMStack runs\n"
     "override_windows_snap = true\n"
     "\n"
-    "# Outer edge padding in physical pixels for the Uniwindow layout\n"
+    "# Automatically arrange existing visible windows on startup, layout change, or config reload\n"
+    "auto_arrange = true\n"
+    "\n"
+    "# Fallback edge padding in pixels for Uniwindow when [spacing].edge_padding is \"0px\"\n"
     "uniwindow_padding_px = 20\n"
     "\n"
     "# Modifier key held while dragging a window to show the zone overlay:\n"
     "#   \"shift\", \"ctrl\", or \"alt\"\n"
     "drag_modifier = \"shift\"\n"
+    "\n"
+    "[spacing]\n"
+    "# Space between adjacent zones in pixels (has no effect on Uniwindow)\n"
+    "zone_gap_px = 8\n"
+    "# Space from the screen edges across layouts: pixels (\"12px\" or 12) or percentage (\"2%\")\n"
+    "edge_padding = \"0px\"\n"
     "\n"
     "[selection_border]\n"
     "# Draw a crisp border around the currently selected zone\n"
@@ -414,6 +423,7 @@ void config_set_defaults(WMStackConfig *cfg) {
     *cfg = (WMStackConfig){
         .default_layout         = "split_50_50",
         .override_windows_snap  = true,
+        .auto_arrange           = true,
         .uniwindow_padding_px   = 20,
         .drag_modifier_vk       = VK_SHIFT,
         .overlay_flash_ms       = 850,
@@ -422,6 +432,10 @@ void config_set_defaults(WMStackConfig *cfg) {
         .inactive_border        = { 115, 138, 168, 185 },
         .active_fill            = { 12, 112, 212, 158 },
         .active_border          = { 102, 208, 255, 248 },
+        .spacing                = {
+            .zone_gap_px  = 8,
+            .edge_padding = { .value = 0.0, .is_percent = false, .specified = false },
+        },
         .selection_border       = {
             .enabled          = true,
             .thickness_px     = 2,
@@ -464,6 +478,11 @@ static void parse_general_section(toml_datum_t root, WMStackConfig *cfg) {
         cfg->override_windows_snap = d.u.boolean;
     }
 
+    d = toml_seek(root, "general.auto_arrange");
+    if (d.type == TOML_BOOLEAN) {
+        cfg->auto_arrange = d.u.boolean;
+    }
+
     d = toml_seek(root, "general.uniwindow_padding_px");
     if (d.type == TOML_INT64 && d.u.int64 >= 0 && d.u.int64 <= 400) {
         cfg->uniwindow_padding_px = (LONG)d.u.int64;
@@ -477,6 +496,95 @@ static void parse_general_section(toml_datum_t root, WMStackConfig *cfg) {
             cfg->drag_modifier_vk = VK_CONTROL;
         } else if (ascii_iequals(d.u.s, "alt") || ascii_iequals(d.u.s, "menu")) {
             cfg->drag_modifier_vk = VK_MENU;
+        }
+    }
+}
+
+static bool parse_edge_padding_value(toml_datum_t d, ConfigEdgePadding *out) {
+    if (out == nullptr) {
+        return false;
+    }
+
+    if (d.type == TOML_INT64) {
+        if (d.u.int64 < 0 || d.u.int64 > 500) {
+            return false;
+        }
+        out->value      = (double)d.u.int64;
+        out->is_percent = false;
+        out->specified  = true;
+        return true;
+    }
+
+    if (d.type == TOML_FP64) {
+        if (d.u.fp64 < 0.0 || d.u.fp64 > 500.0) {
+            return false;
+        }
+        out->value      = d.u.fp64;
+        out->is_percent = false;
+        out->specified  = true;
+        return true;
+    }
+
+    if (d.type != TOML_STRING || d.u.s == nullptr) {
+        return false;
+    }
+
+    const char *p = d.u.s;
+    while (*p != '\0' && isspace((unsigned char)*p)) {
+        p++;
+    }
+    if (*p == '\0') {
+        return false;
+    }
+
+    char *end  = nullptr;
+    double val = strtod(p, &end);
+    if (end == p) {
+        return false;
+    }
+
+    while (*end != '\0' && isspace((unsigned char)*end)) {
+        end++;
+    }
+
+    if (*end == '%') {
+        end++;
+        while (*end != '\0' && isspace((unsigned char)*end)) {
+            end++;
+        }
+        if (*end != '\0' || val < 0.0 || val > 45.0) {
+            return false;
+        }
+        out->value      = val;
+        out->is_percent = true;
+        out->specified  = true;
+        return true;
+    }
+
+    if (*end == '\0' || ascii_iequals(end, "px")) {
+        if (val < 0.0 || val > 500.0) {
+            return false;
+        }
+        out->value      = val;
+        out->is_percent = false;
+        out->specified  = true;
+        return true;
+    }
+
+    return false;
+}
+
+static void parse_spacing_section(toml_datum_t root, WMStackConfig *cfg) {
+    toml_datum_t d = toml_seek(root, "spacing.zone_gap_px");
+    if (d.type == TOML_INT64 && d.u.int64 >= 0 && d.u.int64 <= 200) {
+        cfg->spacing.zone_gap_px = (LONG)d.u.int64;
+    }
+
+    d = toml_seek(root, "spacing.edge_padding");
+    if (d.type != TOML_UNKNOWN) {
+        ConfigEdgePadding parsed = {};
+        if (parse_edge_padding_value(d, &parsed)) {
+            cfg->spacing.edge_padding = parsed;
         }
     }
 }
@@ -743,6 +851,7 @@ bool config_load(const wchar_t *explicit_path, WMStackConfig *out_cfg, char *err
     }
 
     parse_general_section(parsed.toptab, &cfg);
+    parse_spacing_section(parsed.toptab, &cfg);
     parse_selection_border_section(parsed.toptab, &cfg);
     parse_exclusions_section(parsed.toptab, &cfg);
     parse_keybindings_section(parsed.toptab, &cfg);

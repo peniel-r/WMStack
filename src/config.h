@@ -87,9 +87,21 @@ typedef struct {
 } ConfigExclusions;
 
 typedef struct {
+    double value;
+    bool   is_percent;
+    bool   specified;
+} ConfigEdgePadding;
+
+typedef struct {
+    LONG              zone_gap_px;
+    ConfigEdgePadding edge_padding;
+} ConfigSpacing;
+
+typedef struct {
     wchar_t               config_path[MAX_PATH];
     char                  default_layout[64];
     bool                  override_windows_snap;
+    bool                  auto_arrange;
     LONG                  uniwindow_padding_px;
     UINT                  drag_modifier_vk;
     UINT                  overlay_flash_ms;
@@ -98,6 +110,7 @@ typedef struct {
     ConfigColor           inactive_border;
     ConfigColor           active_fill;
     ConfigColor           active_border;
+    ConfigSpacing         spacing;
     ConfigSelectionBorder selection_border;
     ConfigExclusions      exclusions;
     KeyChord              keybindings[ACTION_COUNT];

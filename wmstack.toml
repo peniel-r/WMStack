@@ -1,34 +1,59 @@
 # WMStack Configuration
-# Place at %APPDATA%\wmstack\wmstack.toml (auto-created on first run)
-# or alongside wmstack.exe for portable installs.
-# Reload live from the system tray menu -> Reload Config.
+# Location priority:
+#   1. --config <path>
+#   2. <wmstack.exe dir>\wmstack.toml
+#   3. %APPDATA%\wmstack\wmstack.toml  (auto-created on first run)
+#   4. %USERPROFILE%\.config\wmstack\wmstack.toml
+#
+# Apply changes live via System Tray -> Reload Config.
 
 [general]
-# Default layout for monitors on startup:
-#   "split_50_50", "columns_3", "main_60_40", "grid_2x2", "uniwindow"
-#   (or the name of any custom [[layouts]] entry below)
+# Default layout applied to monitors on startup:
+#   Built-ins: "split_50_50", "columns_3", "main_60_40", "grid_2x2", "uniwindow"
+#   Custom:    any `name` defined in a [[layouts]] entry below
 default_layout = "split_50_50"
 
-# Disable native Windows Snap (Aero Snap + Win+Arrows) while WMStack runs
+# Disable native Windows Snap (Aero Snap + Win+Arrows) while WMStack is running
 override_windows_snap = true
 
-# Outer edge padding in physical pixels for the Uniwindow layout
+# Automatically arrange existing visible windows on startup, layout change, or config reload
+auto_arrange = true
+
+# Fallback edge padding in pixels (0..400) for Uniwindow when [spacing].edge_padding is "0px"
 uniwindow_padding_px = 20
 
-# Modifier key held while dragging a window to show the zone overlay:
+# Modifier key held while dragging a window to show the zone preview overlay:
 #   "shift", "ctrl", or "alt"
 drag_modifier = "shift"
 
+[spacing]
+# Space between adjacent zones in pixels (0..200). Has no effect on Uniwindow.
+zone_gap_px = 8
+
+# Space from the screen edges across all layouts:
+#   Pixels:     "12px" or 12  (0..500)
+#   Percentage: "2%"          (0..45%)
+edge_padding = "0px"
+
 [selection_border]
-# Draw a crisp 2px border around the currently selected zone
+# Draw a click-through border around the currently selected zone
 enabled = true
+
+# Border thickness in pixels (1..16)
 thickness_px = 2
-# Use "accent" for the current Windows accent color, or a hex color like "#38BDF8"
+
+# "accent" / "system" for the live Windows accent color, or a hex color like "#38BDF8"
 color = "accent"
+
+# Border opacity (0..255)
 alpha = 255
 
 [keybindings]
-# Format: Modifier+...+Key (Win, Alt, Ctrl, Shift + key name, or "none" to unbind)
+# Format: Modifier+...+Key (or "none" / "" to unbind)
+#   Modifiers: Win (Super/Meta), Alt, Ctrl (Control), Shift
+#   Keys:      A-Z, 0-9, F1-F24, Left, Right, Up, Down, PgUp (PageUp), PgDn (PageDown),
+#              Home, End, Insert, Delete, Space, Tab, Enter, Escape, Backspace,
+#              [, ], ;, ', ,, ., /, \, -, =, `
 move_left    = "Win+Left"
 move_right   = "Win+Right"
 move_up      = "Win+Up"
@@ -47,23 +72,29 @@ snap_zone_4  = "Win+Alt+4"
 quit         = "Win+Alt+Q"
 
 [exclusions]
-# Automatically exclude Windows dialogs, popups, tooltips, and flyouts
+# Automatically exclude Windows dialogs (#32770), modal/owned popups, tooltips, and flyouts
 exclude_dialogs = true
-# Exclude by executable filename (case-insensitive), e.g. ["Taskmgr.exe", "SnippingTool.exe"]
+
+# Exclude by executable filename (case-insensitive, up to 64 entries)
+# Example: ["Taskmgr.exe", "SnippingTool.exe", "CalculatorApp.exe"]
 processes = []
-# Exclude by Win32 window class name (case-insensitive)
+
+# Exclude by Win32 window class name (case-insensitive, up to 64 entries)
+# Example: ["ApplicationFrameWindow"]
 classes = []
-# Exclude by window title substring (case-insensitive), e.g. ["Picture-in-Picture"]
+
+# Exclude by window title substring (case-insensitive, up to 64 entries)
+# Example: ["Picture-in-Picture"]
 titles = []
 
 [overlay]
-# Duration (ms) to briefly preview a layout after switching
+# Duration in milliseconds (100..5000) to flash the layout preview after switching layouts
 flash_duration_ms = 850
 
-# Card inset margin (96-DPI scaled px) for zero-padding layouts
+# Fallback card inset margin in 96-DPI scaled pixels (0..64) when [spacing] is 0
 card_margin_px = 7
 
-# Zone preview colors (#RRGGBB) and opacity (0..255)
+# Zone preview card colors (#RRGGBB) and fill opacity (0..255)
 inactive_fill   = "#141A24"
 inactive_alpha  = 108
 inactive_border = "#738AA8"
@@ -71,7 +102,10 @@ active_fill     = "#0C70D4"
 active_alpha    = 158
 active_border   = "#66D0FF"
 
-# Example custom layout (uncomment to add to the layout cycle):
+# Custom layouts (up to 11 entries, up to 8 zones each).
+# Coordinates x, y, w, h are normalized 0.0..1.0; padding_px is optional (0..400).
+# Uncomment to add to the Win+Alt+L layout cycle:
+#
 # [[layouts]]
 # name = "Ultrawide Focus"
 # zones = [

@@ -259,11 +259,60 @@ void zones_init(void) {
     zones_refresh_monitors();
 }
 
+static void release_excluded_windows(void) {
+    for (size_t m_idx = 0; m_idx < g_monitor_count; m_idx++) {
+        MonitorZones *mon = &g_monitors[m_idx];
+        if (!mon->connected) {
+            continue;
+        }
+
+        for (size_t z_idx = 0; z_idx < mon->zone_count; z_idx++) {
+            ZoneStack *z = &mon->zones[z_idx];
+            size_t write = 0;
+            bool active_removed = false;
+            size_t old_active   = z->active_idx;
+            size_t new_active   = old_active;
+
+            for (size_t i = 0; i < z->count; i++) {
+                HWND h = z->windows[i];
+                if (h != nullptr && IsWindow(h) && zones_is_manageable_window(h)) {
+                    z->windows[write++] = h;
+                } else {
+                    if (h != nullptr && IsWindow(h)) {
+                        ShowWindow(h, SW_SHOW);
+                    }
+                    if (i == old_active) {
+                        active_removed = true;
+                    } else if (i < old_active && new_active > 0) {
+                        new_active--;
+                    }
+                }
+            }
+
+            z->count = write;
+            if (z->count == 0) {
+                z->active_idx = 0;
+            } else {
+                if (new_active >= z->count) {
+                    new_active = z->count - 1;
+                }
+                z->active_idx = new_active;
+                if (active_removed) {
+                    HWND next = z->windows[z->active_idx];
+                    ShowWindow(next, SW_SHOW);
+                    zones_snap_window(next, mon->handle, z->rect);
+                }
+            }
+        }
+    }
+}
+
 void zones_apply_config(const WMStackConfig *cfg, bool apply_default_to_existing) {
     if (cfg == nullptr) {
         return;
     }
 
+    release_excluded_windows();
     init_builtin_layouts(cfg->uniwindow_padding_px);
 
     for (size_t i = 0; i < cfg->custom_layout_count && g_layout_count < MAX_LAYOUTS; i++) {
@@ -568,15 +617,64 @@ LayoutId zones_get_layout(HMONITOR hmon) {
 }
 
 RECT zones_compute_pixel_rect(RECT work_area, Zone zone) {
-    double work_w = (double)(work_area.right - work_area.left);
-    double work_h = (double)(work_area.bottom - work_area.top);
+    const WMStackConfig *cfg = config_get();
+    LONG work_w = work_area.right - work_area.left;
+    LONG work_h = work_area.bottom - work_area.top;
+
+    LONG pad_x = 0;
+    LONG pad_y = 0;
+    if (cfg->spacing.edge_padding.value > 0.0) {
+        if (cfg->spacing.edge_padding.is_percent) {
+            pad_x = (LONG)llround((double)work_w * (cfg->spacing.edge_padding.value / 100.0));
+            pad_y = (LONG)llround((double)work_h * (cfg->spacing.edge_padding.value / 100.0));
+        } else {
+            pad_x = (LONG)llround(cfg->spacing.edge_padding.value);
+            pad_y = (LONG)llround(cfg->spacing.edge_padding.value);
+        }
+    } else if (zone.padding_px > 0) {
+        pad_x = zone.padding_px;
+        pad_y = zone.padding_px;
+    }
+
+    RECT inner = {
+        .left   = work_area.left + pad_x,
+        .top    = work_area.top + pad_y,
+        .right  = work_area.right - pad_x,
+        .bottom = work_area.bottom - pad_y,
+    };
+    if (inner.right < inner.left) {
+        LONG mid    = (work_area.left + work_area.right) / 2;
+        inner.left  = mid;
+        inner.right = mid;
+    }
+    if (inner.bottom < inner.top) {
+        LONG mid     = (work_area.top + work_area.bottom) / 2;
+        inner.top    = mid;
+        inner.bottom = mid;
+    }
+
+    double iw = (double)(inner.right - inner.left);
+    double ih = (double)(inner.bottom - inner.top);
 
     RECT out = {
-        .left   = work_area.left + (LONG)llround(work_w * zone.x) + zone.padding_px,
-        .top    = work_area.top  + (LONG)llround(work_h * zone.y) + zone.padding_px,
-        .right  = work_area.left + (LONG)llround(work_w * (zone.x + zone.w)) - zone.padding_px,
-        .bottom = work_area.top  + (LONG)llround(work_h * (zone.y + zone.h)) - zone.padding_px,
+        .left   = inner.left + (LONG)llround(iw * zone.x),
+        .top    = inner.top  + (LONG)llround(ih * zone.y),
+        .right  = inner.left + (LONG)llround(iw * (zone.x + zone.w)),
+        .bottom = inner.top  + (LONG)llround(ih * (zone.y + zone.h)),
     };
+
+    // Apply inter-zone gap ONLY on interior edges (has no effect on Uniwindow 0..1 x 0..1)
+    LONG gap = cfg->spacing.zone_gap_px;
+    if (gap > 0) {
+        constexpr double EPS = 1e-4;
+        LONG half_lo = gap / 2;
+        LONG half_hi = gap - half_lo;
+
+        if (zone.x > EPS)                out.left   += half_hi;
+        if (zone.x + zone.w < 1.0 - EPS) out.right  -= half_lo;
+        if (zone.y > EPS)                out.top    += half_hi;
+        if (zone.y + zone.h < 1.0 - EPS) out.bottom -= half_lo;
+    }
 
     if (out.right < out.left) {
         out.right = out.left;
@@ -1087,6 +1185,97 @@ void zones_cycle_active_stack(HWND active_hwnd, int delta) {
     }
 }
 
+typedef struct {
+    HMONITOR target_hmon;
+    HWND     windows[256];
+    size_t   count;
+} ArrangeCollectCtx;
+
+static BOOL CALLBACK enum_arrange_windows_proc(HWND hwnd, LPARAM lparam) {
+    ArrangeCollectCtx *ctx = (ArrangeCollectCtx *)lparam;
+    if (ctx == nullptr || ctx->count >= 256) {
+        return FALSE;
+    }
+
+    if (!IsWindowVisible(hwnd) || IsIconic(hwnd)) {
+        return TRUE;
+    }
+    if (!zones_is_manageable_window(hwnd)) {
+        return TRUE;
+    }
+    if (zones_find_window(hwnd, nullptr, nullptr, nullptr)) {
+        return TRUE;
+    }
+
+    HMONITOR wmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+    if (ctx->target_hmon != nullptr && wmon != ctx->target_hmon) {
+        return TRUE;
+    }
+
+    ctx->windows[ctx->count++] = hwnd;
+    return TRUE;
+}
+
+void zones_arrange_existing_windows(HMONITOR target_hmon) {
+    if (!config_get()->auto_arrange) {
+        return;
+    }
+
+    HWND orig_fg = GetForegroundWindow();
+
+    ArrangeCollectCtx ctx = { .target_hmon = target_hmon };
+    EnumWindows(enum_arrange_windows_proc, (LPARAM)&ctx);
+
+    for (size_t i = 0; i < ctx.count; i++) {
+        HWND hwnd = ctx.windows[i];
+        if (hwnd == nullptr || !IsWindow(hwnd)) {
+            continue;
+        }
+
+        HMONITOR hmon     = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        MonitorZones *mon = zones_get_monitor(hmon);
+        if (mon == nullptr || mon->zone_count == 0) {
+            continue;
+        }
+
+        // Pick the least-populated zone so empty zones fill first (top-to-bottom Z-order)
+        size_t best_zone = 0;
+        size_t min_count = MAX_STACK + 1;
+        for (size_t z_idx = 0; z_idx < mon->zone_count; z_idx++) {
+            prune_dead_windows(mon, z_idx, false);
+            if (mon->zones[z_idx].count < min_count) {
+                min_count = mon->zones[z_idx].count;
+                best_zone = z_idx;
+            }
+        }
+
+        ZoneStack *z = &mon->zones[best_zone];
+        if (z->count >= MAX_STACK) {
+            continue;
+        }
+
+        bool was_empty = (z->count == 0);
+        z->windows[z->count++] = hwnd;
+        if (was_empty) {
+            z->active_idx = 0;
+            zones_snap_window(hwnd, mon->handle, z->rect);
+            ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        } else {
+            // Higher Z-order window is already active in this zone; stack behind it
+            ShowWindow(hwnd, SW_HIDE);
+        }
+    }
+
+    if (orig_fg != nullptr && IsWindow(orig_fg) && IsWindowVisible(orig_fg)) {
+        SetForegroundWindow(orig_fg);
+        HMONITOR fg_mon = nullptr;
+        size_t fg_zone  = 0;
+        if (zones_find_window(orig_fg, &fg_mon, &fg_zone, nullptr)) {
+            zones_set_selected_zone(fg_mon, fg_zone);
+        }
+    }
+}
+
 LayoutId zones_set_layout(HMONITOR hmon, LayoutId next_layout) {
     MonitorZones *mon = zones_get_monitor(hmon);
     if (mon == nullptr) {
@@ -1136,6 +1325,43 @@ LayoutId zones_set_layout(HMONITOR hmon, LayoutId next_layout) {
             src->count      = 0;
             src->active_idx = 0;
         }
+    } else if (new_zone_count > old_zone_count) {
+        // Unpack non-active stacked windows into newly created empty zones
+        for (size_t dst_idx = old_zone_count; dst_idx < new_zone_count; dst_idx++) {
+            ZoneStack *dest = &mon->zones[dst_idx];
+            if (dest->count > 0) {
+                continue;
+            }
+
+            size_t donor_idx = 0;
+            size_t max_count = 1;
+            for (size_t s = 0; s < dst_idx; s++) {
+                prune_dead_windows(mon, s, false);
+                if (mon->zones[s].count > max_count) {
+                    max_count = mon->zones[s].count;
+                    donor_idx = s;
+                }
+            }
+
+            if (max_count <= 1) {
+                break;
+            }
+
+            ZoneStack *donor = &mon->zones[donor_idx];
+            size_t take_idx  = (donor->active_idx == donor->count - 1) ? 0 : (donor->count - 1);
+            HWND moved       = donor->windows[take_idx];
+            for (size_t j = take_idx; j + 1 < donor->count; j++) {
+                donor->windows[j] = donor->windows[j + 1];
+            }
+            donor->count--;
+            if (take_idx < donor->active_idx && donor->active_idx > 0) {
+                donor->active_idx--;
+            }
+
+            dest->windows[0] = moved;
+            dest->count      = 1;
+            dest->active_idx = 0;
+        }
     }
 
     // Re-snap active windows in each zone of this monitor to the new layout geometry
@@ -1156,6 +1382,9 @@ LayoutId zones_set_layout(HMONITOR hmon, LayoutId next_layout) {
         zones_snap_window(active, mon->handle, z->rect);
         ShowWindow(active, SW_SHOW);
     }
+
+    // Also arrange any newly opened untracked windows on this monitor
+    zones_arrange_existing_windows(mon->handle);
 
     return next_layout;
 }
