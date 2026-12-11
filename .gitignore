@@ -53,3 +53,12 @@ dkms.conf
 
 # debug information files
 *.dwo
+
+# Build files
+build/
+.zig-cache/
+zig-pkg/
+zig-out/
+
+# Release zips
+dist/

@@ -1,0 +1,97 @@
+#ifndef WMSTACK_ZONES_H
+#define WMSTACK_ZONES_H
+
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef _WIN32_WINNT
+#define _WIN32_WINNT 0x0A00
+#endif
+
+#include <windows.h>
+#include <stddef.h>
+
+#include "config.h"
+
+constexpr size_t MAX_MONITORS         = 16;
+constexpr size_t MAX_ZONES_PER_LAYOUT = 8;
+constexpr size_t MAX_STACK            = 32;
+constexpr size_t MAX_LAYOUTS          = 16;
+constexpr LONG   UNIWINDOW_PADDING_PX = 20;
+
+typedef enum LayoutId : int {
+    LAYOUT_SPLIT_50_50      = 0,
+    LAYOUT_COLUMNS_3        = 1,
+    LAYOUT_MAIN_60_40_STACK = 2,
+    LAYOUT_GRID_2X2         = 3,
+    LAYOUT_UNIWINDOW        = 4,
+    LAYOUT_BUILTIN_COUNT    = 5
+} LayoutId;
+
+typedef struct {
+    double x;
+    double y;
+    double w;
+    double h;
+    LONG   padding_px;
+} Zone;
+
+typedef struct {
+    Zone   rect;
+    HWND   windows[MAX_STACK];
+    size_t count;
+    size_t active_idx;
+} ZoneStack;
+
+typedef struct {
+    HMONITOR  handle;
+    RECT      monitor_area;
+    RECT      work_area;
+    LayoutId  layout;
+    size_t    zone_count;
+    ZoneStack zones[MAX_ZONES_PER_LAYOUT];
+    bool      connected;
+    wchar_t   device_name[CCHDEVICENAME];
+} MonitorZones;
+
+void zones_init(void);
+void zones_apply_config(const WMStackConfig *cfg, bool apply_default_to_existing);
+void zones_refresh_monitors(void);
+void zones_set_excluded_window(HWND hwnd);
+
+bool zones_is_manageable_window(HWND hwnd);
+HMONITOR zones_get_target_monitor(HWND active_hwnd);
+MonitorZones *zones_get_monitor(HMONITOR hmon);
+size_t zones_get_connected_monitor_count(void);
+size_t zones_get_layout_count(void);
+
+const wchar_t *zones_layout_name(LayoutId layout);
+LayoutId zones_get_layout(HMONITOR hmon);
+LayoutId zones_set_layout(HMONITOR hmon, LayoutId layout);
+RECT zones_compute_pixel_rect(RECT work_area, Zone zone);
+bool zones_hit_test(HMONITOR hmon, POINT pt_screen, size_t *out_zone_idx);
+
+bool zones_snap_window(HWND hwnd, HMONITOR hmon, Zone zone);
+void zones_add_window(HMONITOR hmon, size_t zone_idx, HWND hwnd);
+void zones_snap_relative(HWND hwnd, int direction);
+
+bool zones_find_window(
+    HWND hwnd,
+    HMONITOR *out_hmon,
+    size_t *out_zone_idx,
+    size_t *out_stack_idx
+);
+
+void zones_cycle_stack(HMONITOR hmon, size_t zone_idx, int delta);
+void zones_cycle_active_stack(HWND active_hwnd, int delta);
+LayoutId zones_cycle_layout(HMONITOR hmon);
+
+void zones_on_window_destroyed(HWND hwnd);
+void zones_on_window_foreground(HWND hwnd);
+
+void restore_all_windows(void);
+
+#endif // WMSTACK_ZONES_H

@@ -1,0 +1,27 @@
+#ifndef WMSTACK_OVERLAY_H
+#define WMSTACK_OVERLAY_H
+
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef _WIN32_WINNT
+#define _WIN32_WINNT 0x0A00
+#endif
+
+#include <windows.h>
+
+bool overlay_init(HINSTANCE hinstance);
+void overlay_shutdown(void);
+
+HWND overlay_get_hwnd(void);
+bool overlay_is_visible(void);
+
+void overlay_show_zones(HMONITOR hmon, int hovered_zone_idx);
+void overlay_flash_layout(HMONITOR hmon);
+void overlay_invalidate_cache(void);
+void overlay_hide(void);
+
+#endif // WMSTACK_OVERLAY_H

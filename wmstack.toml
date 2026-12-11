@@ -1,0 +1,44 @@
+# WMStack Configuration
+# Place at %APPDATA%\wmstack\wmstack.toml (auto-created on first run)
+# or alongside wmstack.exe for portable installs.
+# Reload live from the system tray menu -> Reload Config.
+
+[general]
+# Default layout for monitors on startup:
+#   "split_50_50", "columns_3", "main_60_40", "grid_2x2", "uniwindow"
+#   (or the name of any custom [[layouts]] entry below)
+default_layout = "split_50_50"
+
+# Disable native Windows Snap (Aero Snap + Win+Arrows) while WMStack runs
+override_windows_snap = true
+
+# Outer edge padding in physical pixels for the Uniwindow layout
+uniwindow_padding_px = 20
+
+# Modifier key held while dragging a window to show the zone overlay:
+#   "shift", "ctrl", or "alt"
+drag_modifier = "shift"
+
+[overlay]
+# Duration (ms) to briefly preview a layout after switching with Win+Alt+L
+flash_duration_ms = 850
+
+# Card inset margin (96-DPI scaled px) for zero-padding layouts
+card_margin_px = 7
+
+# Zone preview colors (#RRGGBB) and opacity (0..255)
+inactive_fill   = "#141A24"
+inactive_alpha  = 108
+inactive_border = "#738AA8"
+active_fill     = "#0C70D4"
+active_alpha    = 158
+active_border   = "#66D0FF"
+
+# Example custom layout (uncomment to add to the Win+Alt+L layout cycle):
+# [[layouts]]
+# name = "Ultrawide Focus"
+# zones = [
+#   { x = 0.0,  y = 0.0, w = 0.25, h = 1.0, padding_px = 0 },
+#   { x = 0.25, y = 0.0, w = 0.50, h = 1.0, padding_px = 0 },
+#   { x = 0.75, y = 0.0, w = 0.25, h = 1.0, padding_px = 0 },
+# ]

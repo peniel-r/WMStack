@@ -1,0 +1,402 @@
+#include "hooks.h"
+#include "overlay.h"
+#include "zones.h"
+
+#include <string.h>
+
+constexpr UINT      DRAG_POLL_INTERVAL_MS    = 16;
+constexpr int       STALE_RELEASE_TICK_LIMIT = 15; // ~240ms fallback if MOVESIZEEND is lost
+constexpr ULONG_PTR WMSTACK_SYNTHETIC_TAG    = 0x574D5354u; // 'WMST'
+
+typedef struct {
+    BOOL          arranging;
+    BOOL          dock_moving;
+    BOOL          snap_sizing;
+    volatile LONG active;
+} SavedSnapSettings;
+
+static SavedSnapSettings g_saved_snap = {};
+
+static HWINEVENTHOOK g_hook_destroy    = nullptr;
+static HWINEVENTHOOK g_hook_movesize   = nullptr;
+static HWINEVENTHOOK g_hook_foreground = nullptr;
+static HHOOK         g_hook_keyboard   = nullptr;
+
+static bool g_override_win_snap = true;
+static UINT g_drag_modifier_vk  = VK_SHIFT;
+static bool g_swallowed_vk[256] = {};
+
+static UINT_PTR g_drag_timer_id  = 0;
+static HWND     g_drag_hwnd      = nullptr;
+static bool     g_is_dragging    = false;
+static bool     g_saw_mouse_down = false;
+static int      g_released_ticks = 0;
+
+void hooks_disable_windows_snap(void) {
+    if (InterlockedCompareExchange(&g_saved_snap.active, 1, 0) != 0) {
+        return;
+    }
+
+    g_saved_snap.arranging   = TRUE;
+    g_saved_snap.dock_moving = TRUE;
+    g_saved_snap.snap_sizing = TRUE;
+
+    SystemParametersInfoW(SPI_GETWINARRANGING, 0, &g_saved_snap.arranging, 0);
+    SystemParametersInfoW(SPI_GETDOCKMOVING,   0, &g_saved_snap.dock_moving, 0);
+    SystemParametersInfoW(SPI_GETSNAPSIZING,   0, &g_saved_snap.snap_sizing, 0);
+
+    // fWinIni = 0 modifies live kernel session state without writing permanent registry dirt
+    SystemParametersInfoW(SPI_SETWINARRANGING, FALSE, nullptr, 0);
+    SystemParametersInfoW(SPI_SETDOCKMOVING,   FALSE, nullptr, 0);
+    SystemParametersInfoW(SPI_SETSNAPSIZING,   FALSE, nullptr, 0);
+
+    // Non-blocking broadcast so Explorer hides the Windows 11 top drag Snap Bar
+    SendNotifyMessageW(HWND_BROADCAST, WM_SETTINGCHANGE, SPI_SETWINARRANGING, 0);
+}
+
+void hooks_restore_windows_snap(void) {
+    if (InterlockedCompareExchange(&g_saved_snap.active, 0, 1) != 1) {
+        return;
+    }
+
+    SystemParametersInfoW(SPI_SETWINARRANGING, (UINT)g_saved_snap.arranging,   nullptr, 0);
+    SystemParametersInfoW(SPI_SETDOCKMOVING,   (UINT)g_saved_snap.dock_moving, nullptr, 0);
+    SystemParametersInfoW(SPI_SETSNAPSIZING,   (UINT)g_saved_snap.snap_sizing, nullptr, 0);
+
+    SendNotifyMessageW(HWND_BROADCAST, WM_SETTINGCHANGE, SPI_SETWINARRANGING, 0);
+}
+
+void hooks_set_override_windows_snap(bool enable) {
+    g_override_win_snap = enable;
+    if (enable) {
+        hooks_disable_windows_snap();
+    } else {
+        hooks_restore_windows_snap();
+    }
+}
+
+bool hooks_get_override_windows_snap(void) {
+    return g_override_win_snap;
+}
+
+void hooks_set_drag_modifier(UINT vk) {
+    if (vk == VK_SHIFT || vk == VK_CONTROL || vk == VK_MENU) {
+        g_drag_modifier_vk = vk;
+    } else {
+        g_drag_modifier_vk = VK_SHIFT;
+    }
+}
+
+static inline bool is_drag_modifier_held(void) {
+    return (GetAsyncKeyState((int)g_drag_modifier_vk) & 0x8000) != 0;
+}
+
+static inline bool is_any_mouse_button_down(void) {
+    return (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0 ||
+           (GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0;
+}
+
+static void suppress_start_menu_trigger(void) {
+    INPUT inputs[2] = {
+        {
+            .type = INPUT_KEYBOARD,
+            .ki   = {
+                .wVk         = 0xFF,
+                .dwFlags     = 0,
+                .dwExtraInfo = WMSTACK_SYNTHETIC_TAG,
+            },
+        },
+        {
+            .type = INPUT_KEYBOARD,
+            .ki   = {
+                .wVk         = 0xFF,
+                .dwFlags     = KEYEVENTF_KEYUP,
+                .dwExtraInfo = WMSTACK_SYNTHETIC_TAG,
+            },
+        },
+    };
+    SendInput(2, inputs, sizeof(INPUT));
+}
+
+static HotkeyId match_hooked_chord(DWORD vk, bool alt_held) {
+    if (alt_held) {
+        switch (vk) {
+            case VK_LEFT:  return HK_SNAP_LEFT;
+            case VK_RIGHT: return HK_SNAP_RIGHT;
+            case VK_UP:    return HK_CYCLE_PREV;
+            case VK_DOWN:  return HK_CYCLE_NEXT;
+            case '1':      return HK_SNAP_ZONE_1;
+            case '2':      return HK_SNAP_ZONE_2;
+            case '3':      return HK_SNAP_ZONE_3;
+            case '4':      return HK_SNAP_ZONE_4;
+            case 'L':      return HK_CYCLE_LAYOUT;
+            case 'Q':      return HK_QUIT;
+            default:       return HK_NONE;
+        }
+    }
+
+    if (g_override_win_snap) {
+        switch (vk) {
+            case VK_LEFT:  return HK_SNAP_LEFT;
+            case VK_RIGHT: return HK_SNAP_RIGHT;
+            case VK_UP:    return HK_CYCLE_PREV;
+            case VK_DOWN:  return HK_CYCLE_NEXT;
+            default:       return HK_NONE;
+        }
+    }
+
+    return HK_NONE;
+}
+
+static LRESULT CALLBACK low_level_kbd_proc(int code, WPARAM wparam, LPARAM lparam) {
+    if (code == HC_ACTION && lparam != 0) {
+        const KBDLLHOOKSTRUCT *kb = (const KBDLLHOOKSTRUCT *)lparam;
+        if (kb->dwExtraInfo == WMSTACK_SYNTHETIC_TAG) {
+            return CallNextHookEx(nullptr, code, wparam, lparam);
+        }
+
+        DWORD vk        = kb->vkCode;
+        bool is_keydown = (wparam == WM_KEYDOWN || wparam == WM_SYSKEYDOWN);
+        bool is_keyup   = (wparam == WM_KEYUP || wparam == WM_SYSKEYUP);
+
+        if (is_keyup) {
+            if (vk == VK_LWIN || vk == VK_RWIN) {
+                bool other_win_down = (vk == VK_LWIN)
+                    ? ((GetAsyncKeyState(VK_RWIN) & 0x8000) != 0)
+                    : ((GetAsyncKeyState(VK_LWIN) & 0x8000) != 0);
+                if (!other_win_down) {
+                    memset(g_swallowed_vk, 0, sizeof(g_swallowed_vk));
+                }
+            } else if (vk < 256 && g_swallowed_vk[vk]) {
+                g_swallowed_vk[vk] = false;
+                return 1;
+            }
+        } else if (is_keydown && vk < 256) {
+            bool win_held   = (GetAsyncKeyState(VK_LWIN) & 0x8000) != 0 ||
+                              (GetAsyncKeyState(VK_RWIN) & 0x8000) != 0;
+            bool alt_held   = (GetAsyncKeyState(VK_MENU) & 0x8000) != 0 ||
+                              (kb->flags & LLKHF_ALTDOWN) != 0;
+            bool ctrl_held  = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
+            bool shift_held = (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
+
+            if (win_held && !ctrl_held && !shift_held) {
+                HotkeyId hk = match_hooked_chord(vk, alt_held);
+                if (hk != HK_NONE) {
+                    if (!g_swallowed_vk[vk]) {
+                        g_swallowed_vk[vk] = true;
+                        suppress_start_menu_trigger();
+
+                        HWND dst = overlay_get_hwnd();
+                        if (dst != nullptr) {
+                            PostMessageW(dst, WM_WMSTACK_HOTKEY, (WPARAM)hk, 0);
+                        }
+                    }
+                    return 1; // Swallow key before Explorer / Windows Snap sees it
+                }
+            }
+        }
+    }
+
+    return CallNextHookEx(nullptr, code, wparam, lparam);
+}
+
+static void stop_drag_tracking(void) {
+    if (g_drag_timer_id != 0) {
+        KillTimer(nullptr, g_drag_timer_id);
+        g_drag_timer_id = 0;
+    }
+
+    overlay_hide();
+
+    g_drag_hwnd      = nullptr;
+    g_is_dragging    = false;
+    g_saw_mouse_down = false;
+    g_released_ticks = 0;
+}
+
+static void update_drag_overlay(void) {
+    if (!g_is_dragging || g_drag_hwnd == nullptr || !IsWindow(g_drag_hwnd)) {
+        stop_drag_tracking();
+        return;
+    }
+
+    if (is_any_mouse_button_down()) {
+        g_saw_mouse_down = true;
+        g_released_ticks = 0;
+    } else if (g_saw_mouse_down) {
+        g_released_ticks++;
+        if (g_released_ticks > STALE_RELEASE_TICK_LIMIT) {
+            stop_drag_tracking();
+            return;
+        }
+    }
+
+    if (!is_drag_modifier_held()) {
+        if (overlay_is_visible()) {
+            overlay_hide();
+        }
+        return;
+    }
+
+    POINT pt = {};
+    if (!GetCursorPos(&pt)) {
+        return;
+    }
+
+    HMONITOR hmon   = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+    size_t zone_idx = 0;
+    int hovered     = zones_hit_test(hmon, pt, &zone_idx) ? (int)zone_idx : -1;
+
+    overlay_show_zones(hmon, hovered);
+}
+
+static VOID CALLBACK drag_timer_proc(
+    [[maybe_unused]] HWND hwnd,
+    [[maybe_unused]] UINT msg,
+    [[maybe_unused]] UINT_PTR timer_id,
+    [[maybe_unused]] DWORD tick_ms
+) {
+    update_drag_overlay();
+}
+
+static void handle_movesize_start(HWND hwnd) {
+    if (!zones_is_manageable_window(hwnd)) {
+        return;
+    }
+
+    stop_drag_tracking();
+
+    g_drag_hwnd      = hwnd;
+    g_is_dragging    = true;
+    g_saw_mouse_down = is_any_mouse_button_down();
+    g_released_ticks = 0;
+
+    g_drag_timer_id = SetTimer(nullptr, 0, DRAG_POLL_INTERVAL_MS, drag_timer_proc);
+    update_drag_overlay();
+}
+
+static void handle_movesize_end(HWND hwnd) {
+    HWND target       = (g_is_dragging && g_drag_hwnd != nullptr) ? g_drag_hwnd : hwnd;
+    bool modifier_active = is_drag_modifier_held();
+
+    POINT pt = {};
+    bool have_cursor = GetCursorPos(&pt) != 0;
+
+    stop_drag_tracking();
+
+    if (!modifier_active || !have_cursor || !zones_is_manageable_window(target)) {
+        return;
+    }
+
+    HMONITOR hmon   = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+    size_t zone_idx = 0;
+    if (zones_hit_test(hmon, pt, &zone_idx)) {
+        zones_add_window(hmon, zone_idx, target);
+    }
+}
+
+static VOID CALLBACK win_event_proc(
+    [[maybe_unused]] HWINEVENTHOOK hook,
+    DWORD event,
+    HWND hwnd,
+    LONG id_object,
+    LONG id_child,
+    [[maybe_unused]] DWORD event_thread,
+    [[maybe_unused]] DWORD event_time_ms
+) {
+    if (hwnd == nullptr || id_object != OBJID_WINDOW || id_child != CHILDID_SELF) {
+        return;
+    }
+
+    switch (event) {
+        case EVENT_OBJECT_DESTROY:
+            if (g_is_dragging && hwnd == g_drag_hwnd) {
+                stop_drag_tracking();
+            }
+            zones_on_window_destroyed(hwnd);
+            break;
+
+        case EVENT_SYSTEM_MOVESIZESTART:
+            handle_movesize_start(hwnd);
+            break;
+
+        case EVENT_SYSTEM_MOVESIZEEND:
+            handle_movesize_end(hwnd);
+            break;
+
+        case EVENT_SYSTEM_FOREGROUND:
+            zones_on_window_foreground(hwnd);
+            break;
+
+        default:
+            break;
+    }
+}
+
+bool hooks_init(bool override_windows_snap, UINT drag_modifier_vk) {
+    g_override_win_snap = override_windows_snap;
+    hooks_set_drag_modifier(drag_modifier_vk);
+    memset(g_swallowed_vk, 0, sizeof(g_swallowed_vk));
+
+    DWORD flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
+
+    g_hook_destroy = SetWinEventHook(
+        EVENT_OBJECT_DESTROY, EVENT_OBJECT_DESTROY,
+        nullptr, win_event_proc, 0, 0, flags
+    );
+
+    g_hook_movesize = SetWinEventHook(
+        EVENT_SYSTEM_MOVESIZESTART, EVENT_SYSTEM_MOVESIZEEND,
+        nullptr, win_event_proc, 0, 0, flags
+    );
+
+    g_hook_foreground = SetWinEventHook(
+        EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND,
+        nullptr, win_event_proc, 0, 0, flags
+    );
+
+    g_hook_keyboard = SetWindowsHookExW(
+        WH_KEYBOARD_LL,
+        low_level_kbd_proc,
+        GetModuleHandleW(nullptr),
+        0
+    );
+
+    if (g_hook_destroy == nullptr ||
+        g_hook_movesize == nullptr ||
+        g_hook_foreground == nullptr ||
+        g_hook_keyboard == nullptr) {
+        hooks_shutdown();
+        return false;
+    }
+
+    if (g_override_win_snap) {
+        hooks_disable_windows_snap();
+    }
+
+    return true;
+}
+
+void hooks_shutdown(void) {
+    stop_drag_tracking();
+    hooks_restore_windows_snap();
+
+    if (g_hook_keyboard != nullptr) {
+        UnhookWindowsHookEx(g_hook_keyboard);
+        g_hook_keyboard = nullptr;
+    }
+    if (g_hook_destroy != nullptr) {
+        UnhookWinEvent(g_hook_destroy);
+        g_hook_destroy = nullptr;
+    }
+    if (g_hook_movesize != nullptr) {
+        UnhookWinEvent(g_hook_movesize);
+        g_hook_movesize = nullptr;
+    }
+    if (g_hook_foreground != nullptr) {
+        UnhookWinEvent(g_hook_foreground);
+        g_hook_foreground = nullptr;
+    }
+
+    memset(g_swallowed_vk, 0, sizeof(g_swallowed_vk));
+}

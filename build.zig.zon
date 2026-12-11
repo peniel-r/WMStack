@@ -1,0 +1,14 @@
+.{
+    .name = .wmstack,
+    .fingerprint = 0x8743a12834743b64,
+    .version = "0.1.0",
+    .minimum_zig_version = "0.17.1",
+    .dependencies = .{
+        .tomlc17 = .{
+            .url = "https://codeload.github.com/cktan/tomlc17/tar.gz/refs/tags/R261116",
+            .hash = "N-V-__8AAG31BAA28xgQ0ke7bbXLW8gT6IFo17Lijc-uhEup",
+        },
+    },
+    .paths = .{ "build.zig", "build.zig.zon", "build-support", "src", "scripts", "wmstack.toml", "README.md", "LICENSE" },
+}
+

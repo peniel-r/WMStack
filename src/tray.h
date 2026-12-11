@@ -1,0 +1,27 @@
+#ifndef WMSTACK_TRAY_H
+#define WMSTACK_TRAY_H
+
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef _WIN32_WINNT
+#define _WIN32_WINNT 0x0A00
+#endif
+
+#include <windows.h>
+
+typedef struct {
+    void (*on_reload_config)(void);
+    void (*on_emergency_restore)(void);
+} TrayCallbacks;
+
+bool tray_init(HINSTANCE hinstance, const char *version, TrayCallbacks callbacks);
+void tray_shutdown(void);
+
+HWND tray_get_hwnd(void);
+void tray_notify(const wchar_t *title, const wchar_t *message, bool is_error);
+
+#endif // WMSTACK_TRAY_H
