@@ -4,6 +4,7 @@
 #include <dwmapi.h>
 #include <math.h>
 #include <wchar.h>
+#include <wctype.h>
 
 typedef struct {
     wchar_t name[64];
@@ -108,9 +109,15 @@ static LayoutId resolve_layout_by_name(const char *name) {
     return LAYOUT_SPLIT_50_50;
 }
 
-static MonitorZones g_monitors[MAX_MONITORS] = {};
-static size_t       g_monitor_count          = 0;
-static HWND         g_excluded_hwnd          = nullptr;
+constexpr size_t MAX_INTERNAL_WINDOWS = 8;
+
+static MonitorZones g_monitors[MAX_MONITORS]            = {};
+static size_t       g_monitor_count                     = 0;
+static HWND         g_internal_hwnds[MAX_INTERNAL_WINDOWS] = {};
+static size_t       g_internal_count                    = 0;
+static HMONITOR     g_selected_hmon                     = nullptr;
+static size_t       g_selected_zone_idx                 = 0;
+static bool         g_has_selection                     = false;
 
 static void apply_layout_geometry(MonitorZones *mon, LayoutId layout) {
     if (g_layout_count == 0) {
@@ -295,18 +302,106 @@ void zones_apply_config(const WMStackConfig *cfg, bool apply_default_to_existing
     }
 }
 
-void zones_set_excluded_window(HWND hwnd) {
-    g_excluded_hwnd = hwnd;
+void zones_add_internal_window(HWND hwnd) {
+    if (hwnd == nullptr) {
+        return;
+    }
+    for (size_t i = 0; i < g_internal_count; i++) {
+        if (g_internal_hwnds[i] == hwnd) {
+            return;
+        }
+    }
+    if (g_internal_count < MAX_INTERNAL_WINDOWS) {
+        g_internal_hwnds[g_internal_count++] = hwnd;
+    }
+}
+
+void zones_remove_internal_window(HWND hwnd) {
+    for (size_t i = 0; i < g_internal_count; i++) {
+        if (g_internal_hwnds[i] == hwnd) {
+            for (size_t j = i; j + 1 < g_internal_count; j++) {
+                g_internal_hwnds[j] = g_internal_hwnds[j + 1];
+            }
+            g_internal_count--;
+            return;
+        }
+    }
+}
+
+static bool is_internal_window(HWND hwnd) {
+    for (size_t i = 0; i < g_internal_count; i++) {
+        if (g_internal_hwnds[i] == hwnd) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool wcs_icontains(const wchar_t *haystack, const wchar_t *needle) {
+    if (haystack == nullptr || needle == nullptr || needle[0] == L'\0') {
+        return false;
+    }
+    size_t nlen = wcslen(needle);
+    for (const wchar_t *p = haystack; *p != L'\0'; p++) {
+        size_t i = 0;
+        while (i < nlen && p[i] != L'\0' && towlower(p[i]) == towlower(needle[i])) {
+            i++;
+        }
+        if (i == nlen) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool get_window_process_basename(HWND hwnd, wchar_t *out_name, size_t out_cap) {
+    if (out_name == nullptr || out_cap == 0) {
+        return false;
+    }
+    out_name[0] = L'\0';
+
+    DWORD pid = 0;
+    GetWindowThreadProcessId(hwnd, &pid);
+    if (pid == 0) {
+        return false;
+    }
+
+    HANDLE proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (proc == nullptr) {
+        return false;
+    }
+
+    wchar_t full_path[MAX_PATH] = {};
+    DWORD len = MAX_PATH;
+    bool ok   = QueryFullProcessImageNameW(proc, 0, full_path, &len) != 0 && len > 0;
+    CloseHandle(proc);
+
+    if (!ok) {
+        return false;
+    }
+
+    const wchar_t *base = wcsrchr(full_path, L'\\');
+    base = (base != nullptr) ? (base + 1) : full_path;
+    wcsncpy(out_name, base, out_cap - 1);
+    out_name[out_cap - 1] = L'\0';
+    return true;
 }
 
 bool zones_is_manageable_window(HWND hwnd) {
     if (hwnd == nullptr || !IsWindow(hwnd)) {
         return false;
     }
-    if (hwnd == g_excluded_hwnd || hwnd == GetDesktopWindow() || hwnd == GetShellWindow()) {
+    if (is_internal_window(hwnd) || hwnd == GetDesktopWindow() || hwnd == GetShellWindow()) {
         return false;
     }
     if (GetAncestor(hwnd, GA_ROOT) != hwnd) {
+        return false;
+    }
+
+    // Reject DWM-cloaked windows (suspended UWP apps / other virtual desktops)
+    DWORD cloaked = 0;
+    if (SUCCEEDED(DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) &&
+        cloaked != 0) {
         return false;
     }
 
@@ -322,13 +417,71 @@ bool zones_is_manageable_window(HWND hwnd) {
         return false;
     }
 
-    wchar_t class_name[64] = {};
-    if (GetClassNameW(hwnd, class_name, 64) > 0) {
+    wchar_t class_name[128] = {};
+    bool has_class = GetClassNameW(hwnd, class_name, 128) > 0;
+    if (has_class) {
         if (wcscmp(class_name, L"Shell_TrayWnd") == 0 ||
             wcscmp(class_name, L"Shell_SecondaryTrayWnd") == 0 ||
             wcscmp(class_name, L"Progman") == 0 ||
-            wcscmp(class_name, L"WorkerW") == 0) {
+            wcscmp(class_name, L"WorkerW") == 0 ||
+            wcscmp(class_name, L"TaskListThumbnailWnd") == 0 ||
+            wcscmp(class_name, L"NotifyIconOverflowWindow") == 0 ||
+            wcscmp(class_name, L"TopLevelWindowForOverflowXamlIsland") == 0 ||
+            wcscmp(class_name, L"Windows.UI.Core.CoreWindow") == 0 ||
+            wcscmp(class_name, L"#32768") == 0 ||
+            wcscmp(class_name, L"tooltips_class32") == 0) {
             return false;
+        }
+    }
+
+    const WMStackConfig *cfg = config_get();
+
+    // Built-in exclusion of Windows dialogs, owned modal/modeless popups, and flyouts
+    if (cfg->exclusions.exclude_dialogs) {
+        if (has_class && wcscmp(class_name, L"#32770") == 0) {
+            return false;
+        }
+        if ((exstyle & WS_EX_DLGMODALFRAME) != 0) {
+            return false;
+        }
+        if (GetWindow(hwnd, GW_OWNER) != nullptr && (exstyle & WS_EX_APPWINDOW) == 0) {
+            return false;
+        }
+        if ((style & WS_POPUP) != 0 && (style & WS_THICKFRAME) == 0) {
+            return false;
+        }
+    }
+
+    // User-configured TOML exclusions: window classes
+    if (has_class && cfg->exclusions.class_count > 0) {
+        for (size_t i = 0; i < cfg->exclusions.class_count; i++) {
+            if (_wcsicmp(class_name, cfg->exclusions.classes[i]) == 0) {
+                return false;
+            }
+        }
+    }
+
+    // User-configured TOML exclusions: window title substrings
+    if (cfg->exclusions.title_count > 0) {
+        wchar_t title[256] = {};
+        if (GetWindowTextW(hwnd, title, 256) > 0) {
+            for (size_t i = 0; i < cfg->exclusions.title_count; i++) {
+                if (wcs_icontains(title, cfg->exclusions.titles[i])) {
+                    return false;
+                }
+            }
+        }
+    }
+
+    // User-configured TOML exclusions: process executable names
+    if (cfg->exclusions.process_count > 0) {
+        wchar_t proc_name[MAX_PATH] = {};
+        if (get_window_process_basename(hwnd, proc_name, MAX_PATH)) {
+            for (size_t i = 0; i < cfg->exclusions.process_count; i++) {
+                if (_wcsicmp(proc_name, cfg->exclusions.processes[i]) == 0) {
+                    return false;
+                }
+            }
         }
     }
 
@@ -611,9 +764,164 @@ void zones_add_window(HMONITOR hmon, size_t zone_idx, HWND hwnd) {
 
     zones_snap_window(hwnd, mon->handle, target_zone->rect);
     SetForegroundWindow(hwnd);
+    zones_set_selected_zone(mon->handle, zone_idx);
 }
 
-void zones_snap_relative(HWND hwnd, int direction) {
+static size_t find_edge_zone(const MonitorZones *mon, int dx, int dy) {
+    if (mon == nullptr || mon->zone_count <= 1) {
+        return 0;
+    }
+
+    size_t best_idx = 0;
+    double best_key = 0.0;
+    bool have_best  = false;
+
+    for (size_t i = 0; i < mon->zone_count; i++) {
+        Zone z    = mon->zones[i].rect;
+        double cx = z.x + z.w * 0.5;
+        double cy = z.y + z.h * 0.5;
+        double key = 0.0;
+        if (dx < 0)      key = cx;        // Leftmost
+        else if (dx > 0) key = -cx;       // Rightmost
+        else if (dy < 0) key = cy;        // Topmost
+        else             key = -cy;       // Bottommost
+
+        if (!have_best || key < best_key) {
+            have_best = true;
+            best_key  = key;
+            best_idx  = i;
+        }
+    }
+    return best_idx;
+}
+
+static size_t find_neighbor_zone(const MonitorZones *mon, size_t from_idx, int dx, int dy) {
+    if (mon == nullptr || mon->zone_count <= 1) {
+        return 0;
+    }
+    if (from_idx >= mon->zone_count) {
+        from_idx = 0;
+    }
+
+    constexpr double EPS = 1e-4;
+    Zone cur   = mon->zones[from_idx].rect;
+    double cx0 = cur.x + cur.w * 0.5;
+    double cy0 = cur.y + cur.h * 0.5;
+
+    bool found        = false;
+    size_t best_idx   = from_idx;
+    double best_score = 1e9;
+
+    for (size_t i = 0; i < mon->zone_count; i++) {
+        if (i == from_idx) {
+            continue;
+        }
+        Zone z     = mon->zones[i].rect;
+        double cx  = z.x + z.w * 0.5;
+        double cy  = z.y + z.h * 0.5;
+        double ddx = cx - cx0;
+        double ddy = cy - cy0;
+
+        double primary   = 0.0;
+        double secondary = 0.0;
+        bool in_dir      = false;
+
+        if (dx < 0 && ddx < -EPS) {
+            in_dir    = true;
+            primary   = -ddx;
+            secondary = fabs(ddy);
+        } else if (dx > 0 && ddx > EPS) {
+            in_dir    = true;
+            primary   = ddx;
+            secondary = fabs(ddy);
+        } else if (dy < 0 && ddy < -EPS) {
+            in_dir    = true;
+            primary   = -ddy;
+            secondary = fabs(ddx);
+        } else if (dy > 0 && ddy > EPS) {
+            in_dir    = true;
+            primary   = ddy;
+            secondary = fabs(ddx);
+        }
+
+        if (in_dir) {
+            double score = primary + secondary * 2.5;
+            if (!found || score < best_score) {
+                found      = true;
+                best_score = score;
+                best_idx   = i;
+            }
+        }
+    }
+
+    if (found) {
+        return best_idx;
+    }
+
+    // Wrap around to the opposite edge along the requested axis
+    if (dx != 0) {
+        return find_edge_zone(mon, -dx, 0);
+    }
+    if (dy != 0) {
+        // Only wrap vertically if zones actually span different Y centers
+        bool has_vertical_split = false;
+        for (size_t i = 0; i < mon->zone_count; i++) {
+            double cy = mon->zones[i].rect.y + mon->zones[i].rect.h * 0.5;
+            if (fabs(cy - cy0) > EPS) {
+                has_vertical_split = true;
+                break;
+            }
+        }
+        if (has_vertical_split) {
+            return find_edge_zone(mon, 0, -dy);
+        }
+    }
+
+    return from_idx;
+}
+
+void zones_set_selected_zone(HMONITOR hmon, size_t zone_idx) {
+    MonitorZones *mon = zones_get_monitor(hmon);
+    if (mon == nullptr || mon->zone_count == 0) {
+        g_has_selection = false;
+        return;
+    }
+    if (zone_idx >= mon->zone_count) {
+        zone_idx = mon->zone_count - 1;
+    }
+    g_selected_hmon     = mon->handle;
+    g_selected_zone_idx = zone_idx;
+    g_has_selection     = true;
+}
+
+bool zones_get_selected_zone(HMONITOR *out_hmon, size_t *out_zone_idx, RECT *out_rect) {
+    if (!g_has_selection || g_selected_hmon == nullptr) {
+        return false;
+    }
+
+    MonitorZones *mon = zones_get_monitor(g_selected_hmon);
+    if (mon == nullptr || mon->zone_count == 0) {
+        g_has_selection = false;
+        return false;
+    }
+
+    if (g_selected_zone_idx >= mon->zone_count) {
+        g_selected_zone_idx = mon->zone_count - 1;
+    }
+
+    if (out_hmon != nullptr) {
+        *out_hmon = mon->handle;
+    }
+    if (out_zone_idx != nullptr) {
+        *out_zone_idx = g_selected_zone_idx;
+    }
+    if (out_rect != nullptr) {
+        *out_rect = zones_compute_pixel_rect(mon->work_area, mon->zones[g_selected_zone_idx].rect);
+    }
+    return true;
+}
+
+void zones_move_window_direction(HWND hwnd, int dx, int dy) {
     if (!zones_is_manageable_window(hwnd)) {
         return;
     }
@@ -623,12 +931,7 @@ void zones_snap_relative(HWND hwnd, int direction) {
     if (zones_find_window(hwnd, &cur_mon, &cur_zone, nullptr)) {
         MonitorZones *mon = zones_get_monitor(cur_mon);
         if (mon != nullptr && mon->zone_count > 0) {
-            size_t next_zone = 0;
-            if (direction >= 0) {
-                next_zone = (cur_zone + 1) % mon->zone_count;
-            } else {
-                next_zone = (cur_zone == 0) ? (mon->zone_count - 1) : (cur_zone - 1);
-            }
+            size_t next_zone = find_neighbor_zone(mon, cur_zone, dx, dy);
             zones_add_window(mon->handle, next_zone, hwnd);
             return;
         }
@@ -640,8 +943,51 @@ void zones_snap_relative(HWND hwnd, int direction) {
         return;
     }
 
-    size_t target_zone = (direction < 0) ? 0 : (mon->zone_count - 1);
+    size_t target_zone = find_edge_zone(mon, dx, dy);
     zones_add_window(mon->handle, target_zone, hwnd);
+}
+
+void zones_select_direction(int dx, int dy) {
+    HMONITOR hmon    = nullptr;
+    size_t cur_zone  = 0;
+    bool have_cur    = false;
+
+    if (g_has_selection && g_selected_hmon != nullptr) {
+        MonitorZones *sel_mon = zones_get_monitor(g_selected_hmon);
+        if (sel_mon != nullptr && sel_mon->zone_count > 0) {
+            hmon     = sel_mon->handle;
+            cur_zone = (g_selected_zone_idx < sel_mon->zone_count) ? g_selected_zone_idx : 0;
+            have_cur = true;
+        }
+    }
+
+    if (!have_cur) {
+        HWND fg = GetForegroundWindow();
+        if (fg != nullptr && zones_find_window(fg, &hmon, &cur_zone, nullptr)) {
+            have_cur = true;
+        } else {
+            hmon = zones_get_target_monitor(fg);
+        }
+    }
+
+    MonitorZones *mon = zones_get_monitor(hmon);
+    if (mon == nullptr || mon->zone_count == 0) {
+        return;
+    }
+
+    size_t next_zone = have_cur ? find_neighbor_zone(mon, cur_zone, dx, dy)
+                                : find_edge_zone(mon, dx, dy);
+    zones_set_selected_zone(mon->handle, next_zone);
+
+    prune_dead_windows(mon, next_zone, false);
+    ZoneStack *z = &mon->zones[next_zone];
+    if (z->count > 0) {
+        HWND active = z->windows[z->active_idx];
+        if (active != nullptr && IsWindow(active)) {
+            ShowWindow(active, SW_SHOW);
+            SetForegroundWindow(active);
+        }
+    }
 }
 
 bool zones_find_window(
@@ -714,6 +1060,7 @@ void zones_cycle_stack(HMONITOR hmon, size_t zone_idx, int delta) {
     zones_snap_window(next, mon->handle, z->rect);
     ShowWindow(next, SW_SHOW);
     SetForegroundWindow(next);
+    zones_set_selected_zone(mon->handle, zone_idx);
 }
 
 void zones_cycle_active_stack(HWND active_hwnd, int delta) {
@@ -721,6 +1068,11 @@ void zones_cycle_active_stack(HWND active_hwnd, int delta) {
     size_t zone_idx = 0;
 
     if (active_hwnd != nullptr && zones_find_window(active_hwnd, &hmon, &zone_idx, nullptr)) {
+        zones_cycle_stack(hmon, zone_idx, delta);
+        return;
+    }
+
+    if (zones_get_selected_zone(&hmon, &zone_idx, nullptr)) {
         zones_cycle_stack(hmon, zone_idx, delta);
         return;
     }
@@ -850,6 +1202,7 @@ void zones_on_window_foreground(HWND hwnd) {
                     if (!IsWindowVisible(hwnd)) {
                         ShowWindow(hwnd, SW_SHOW);
                     }
+                    zones_set_selected_zone(mon->handle, z_idx);
                     return;
                 }
             }

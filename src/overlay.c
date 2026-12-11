@@ -2,11 +2,13 @@
 #include "config.h"
 #include "zones.h"
 
+#include <dwmapi.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 
 static const wchar_t *OVERLAY_CLASS_NAME = L"WMStackZoneOverlayClass";
+static const wchar_t *BORDER_CLASS_NAME  = L"WMStackSelectionBorderClass";
 constexpr UINT_PTR    TIMER_LAYOUT_FLASH = 101;
 
 static HWND      g_overlay_hwnd  = nullptr;
@@ -25,6 +27,19 @@ static HBITMAP   g_old_bmp       = nullptr;
 static uint32_t *g_dib_pixels    = nullptr;
 static int       g_dib_w         = 0;
 static int       g_dib_h         = 0;
+
+// Dedicated 2px zone selection border window & DIB surface
+static HWND      g_border_hwnd       = nullptr;
+static bool      g_border_visible    = false;
+static RECT      g_border_cached_rc  = {};
+static uint32_t  g_border_cached_col = 0;
+static int       g_border_cached_thk = 0;
+static HDC       g_border_dc         = nullptr;
+static HBITMAP   g_border_bmp        = nullptr;
+static HBITMAP   g_border_old_bmp    = nullptr;
+static uint32_t *g_border_pixels     = nullptr;
+static int       g_border_w          = 0;
+static int       g_border_h          = 0;
 
 static inline uint32_t make_premul_argb(uint8_t a, uint8_t r, uint8_t g, uint8_t b) {
     uint32_t pr = ((uint32_t)r * a + 127u) / 255u;
@@ -327,6 +342,162 @@ static void render_and_present(MonitorZones *mon, int hovered_zone_idx) {
     }
 }
 
+static void free_border_surface(void) {
+    if (g_border_dc != nullptr) {
+        if (g_border_old_bmp != nullptr) {
+            SelectObject(g_border_dc, g_border_old_bmp);
+            g_border_old_bmp = nullptr;
+        }
+        DeleteDC(g_border_dc);
+        g_border_dc = nullptr;
+    }
+    if (g_border_bmp != nullptr) {
+        DeleteObject(g_border_bmp);
+        g_border_bmp = nullptr;
+    }
+    g_border_pixels = nullptr;
+    g_border_w      = 0;
+    g_border_h      = 0;
+}
+
+static bool ensure_border_surface(int width, int height) {
+    if (width <= 0 || height <= 0) {
+        return false;
+    }
+    if (g_border_dc != nullptr && g_border_bmp != nullptr &&
+        g_border_w == width && g_border_h == height) {
+        return true;
+    }
+
+    free_border_surface();
+
+    HDC screen_dc = GetDC(nullptr);
+    if (screen_dc == nullptr) {
+        return false;
+    }
+
+    g_border_dc = CreateCompatibleDC(screen_dc);
+    if (g_border_dc == nullptr) {
+        ReleaseDC(nullptr, screen_dc);
+        return false;
+    }
+
+    BITMAPINFO bmi = {};
+    bmi.bmiHeader.biSize        = sizeof(BITMAPINFOHEADER);
+    bmi.bmiHeader.biWidth       = width;
+    bmi.bmiHeader.biHeight      = -height;
+    bmi.bmiHeader.biPlanes      = 1;
+    bmi.bmiHeader.biBitCount    = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+
+    void *bits = nullptr;
+    g_border_bmp = CreateDIBSection(screen_dc, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0);
+    ReleaseDC(nullptr, screen_dc);
+
+    if (g_border_bmp == nullptr || bits == nullptr) {
+        free_border_surface();
+        return false;
+    }
+
+    g_border_old_bmp = (HBITMAP)SelectObject(g_border_dc, g_border_bmp);
+    g_border_pixels  = (uint32_t *)bits;
+    g_border_w       = width;
+    g_border_h       = height;
+    return true;
+}
+
+static uint32_t resolve_selection_border_argb(void) {
+    const WMStackConfig *cfg = config_get();
+    uint8_t r = cfg->selection_border.custom_color.r;
+    uint8_t g = cfg->selection_border.custom_color.g;
+    uint8_t b = cfg->selection_border.custom_color.b;
+    uint8_t a = cfg->selection_border.alpha;
+
+    if (cfg->selection_border.use_accent_color) {
+        bool got_accent = false;
+
+        // Windows 10/11 stores the live System Accent Color as ABGR DWORD here
+        HKEY key = nullptr;
+        if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\DWM", 0, KEY_QUERY_VALUE, &key) == ERROR_SUCCESS) {
+            DWORD abgr = 0;
+            DWORD size = sizeof(abgr);
+            DWORD type = 0;
+            if (RegQueryValueExW(key, L"AccentColor", nullptr, &type, (LPBYTE)&abgr, &size) == ERROR_SUCCESS &&
+                type == REG_DWORD) {
+                r          = (uint8_t)(abgr & 0xFFu);
+                g          = (uint8_t)((abgr >> 8) & 0xFFu);
+                b          = (uint8_t)((abgr >> 16) & 0xFFu);
+                got_accent = true;
+            }
+            RegCloseKey(key);
+        }
+
+        if (!got_accent) {
+            DWORD colorization = 0;
+            BOOL opaque        = FALSE;
+            if (SUCCEEDED(DwmGetColorizationColor(&colorization, &opaque))) {
+                r = (uint8_t)((colorization >> 16) & 0xFFu);
+                g = (uint8_t)((colorization >> 8) & 0xFFu);
+                b = (uint8_t)(colorization & 0xFFu);
+            } else {
+                r = 0;
+                g = 120;
+                b = 215;
+            }
+        }
+    }
+
+    return make_premul_argb(a, r, g, b);
+}
+
+static void fill_buf_rect(uint32_t *buf, int bw, int bh, RECT rc, uint32_t color) {
+    int x0 = (rc.left < 0) ? 0 : rc.left;
+    int y0 = (rc.top < 0) ? 0 : rc.top;
+    int x1 = (rc.right > bw) ? bw : rc.right;
+    int y1 = (rc.bottom > bh) ? bh : rc.bottom;
+    if (x0 >= x1 || y0 >= y1) {
+        return;
+    }
+    for (int y = y0; y < y1; y++) {
+        uint32_t *row = buf + (size_t)y * (size_t)bw;
+        for (int x = x0; x < x1; x++) {
+            row[x] = color;
+        }
+    }
+}
+
+static void stroke_buf_rect(uint32_t *buf, int bw, int bh, RECT rc, int thickness, uint32_t color) {
+    if (thickness <= 0) {
+        return;
+    }
+    fill_buf_rect(buf, bw, bh, (RECT){ rc.left, rc.top, rc.right, rc.top + thickness }, color);
+    fill_buf_rect(buf, bw, bh, (RECT){ rc.left, rc.bottom - thickness, rc.right, rc.bottom }, color);
+    fill_buf_rect(buf, bw, bh, (RECT){ rc.left, rc.top + thickness, rc.left + thickness, rc.bottom - thickness }, color);
+    fill_buf_rect(buf, bw, bh, (RECT){ rc.right - thickness, rc.top + thickness, rc.right, rc.bottom - thickness }, color);
+}
+
+static LRESULT CALLBACK border_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
+    switch (msg) {
+        case WM_NCHITTEST:
+            return HTTRANSPARENT;
+
+        case WM_MOUSEACTIVATE:
+            return MA_NOACTIVATE;
+
+        case WM_ERASEBKGND:
+            return 1;
+
+        case WM_DWMCOLORIZATIONCOLORCHANGED:
+            g_border_cached_col = 0;
+            overlay_update_selection_border();
+            return 0;
+
+        default:
+            break;
+    }
+    return DefWindowProcW(hwnd, msg, wparam, lparam);
+}
+
 static LRESULT CALLBACK overlay_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
     switch (msg) {
         case WM_NCHITTEST:
@@ -396,21 +567,53 @@ bool overlay_init(HINSTANCE hinstance) {
         return false;
     }
 
-    zones_set_excluded_window(g_overlay_hwnd);
+    zones_add_internal_window(g_overlay_hwnd);
+
+    WNDCLASSEXW bwc = {
+        .cbSize        = sizeof(WNDCLASSEXW),
+        .style         = CS_HREDRAW | CS_VREDRAW,
+        .lpfnWndProc   = border_wnd_proc,
+        .hInstance     = g_overlay_hinst,
+        .hCursor       = LoadCursorW(nullptr, (LPCWSTR)IDC_ARROW),
+        .lpszClassName = BORDER_CLASS_NAME,
+    };
+    if (RegisterClassExW(&bwc) || GetLastError() == ERROR_CLASS_ALREADY_EXISTS) {
+        g_border_hwnd = CreateWindowExW(
+            ex_style,
+            BORDER_CLASS_NAME,
+            L"WMStack Selection Border",
+            WS_POPUP,
+            0, 0, 1, 1,
+            nullptr, nullptr, g_overlay_hinst, nullptr
+        );
+        if (g_border_hwnd != nullptr) {
+            zones_add_internal_window(g_border_hwnd);
+        }
+    }
+
     return true;
 }
 
 void overlay_shutdown(void) {
     overlay_hide();
+    overlay_hide_selection_border();
     free_dib_surface();
+    free_border_surface();
+
+    if (g_border_hwnd != nullptr) {
+        zones_remove_internal_window(g_border_hwnd);
+        DestroyWindow(g_border_hwnd);
+        g_border_hwnd = nullptr;
+    }
 
     if (g_overlay_hwnd != nullptr) {
-        zones_set_excluded_window(nullptr);
+        zones_remove_internal_window(g_overlay_hwnd);
         DestroyWindow(g_overlay_hwnd);
         g_overlay_hwnd = nullptr;
     }
 
     if (g_overlay_hinst != nullptr) {
+        UnregisterClassW(BORDER_CLASS_NAME, g_overlay_hinst);
         UnregisterClassW(OVERLAY_CLASS_NAME, g_overlay_hinst);
     }
 }
@@ -467,9 +670,99 @@ void overlay_flash_layout(HMONITOR hmon) {
     SetTimer(g_overlay_hwnd, TIMER_LAYOUT_FLASH, config_get()->overlay_flash_ms, nullptr);
 }
 
+void overlay_hide_selection_border(void) {
+    if (g_border_hwnd == nullptr) {
+        return;
+    }
+    if (g_border_visible) {
+        ShowWindow(g_border_hwnd, SW_HIDE);
+        g_border_visible = false;
+    }
+    g_border_cached_rc  = (RECT){};
+    g_border_cached_col = 0;
+    g_border_cached_thk = 0;
+}
+
+void overlay_update_selection_border(void) {
+    if (g_border_hwnd == nullptr) {
+        return;
+    }
+
+    const WMStackConfig *cfg = config_get();
+    if (!cfg->selection_border.enabled) {
+        overlay_hide_selection_border();
+        return;
+    }
+
+    RECT rc = {};
+    if (!zones_get_selected_zone(nullptr, nullptr, &rc)) {
+        overlay_hide_selection_border();
+        return;
+    }
+
+    int width  = rc.right - rc.left;
+    int height = rc.bottom - rc.top;
+    int thick  = cfg->selection_border.thickness_px;
+    if (thick < 1) {
+        thick = 1;
+    }
+    uint32_t col = resolve_selection_border_argb();
+
+    if (g_border_visible &&
+        EqualRect(&g_border_cached_rc, &rc) &&
+        g_border_cached_col == col &&
+        g_border_cached_thk == thick) {
+        return;
+    }
+
+    if (!ensure_border_surface(width, height)) {
+        return;
+    }
+
+    memset(g_border_pixels, 0, (size_t)width * (size_t)height * sizeof(uint32_t));
+    stroke_buf_rect(g_border_pixels, width, height, (RECT){ 0, 0, width, height }, thick, col);
+
+    HDC screen_dc = GetDC(nullptr);
+    if (screen_dc != nullptr) {
+        POINT pt_dst = { rc.left, rc.top };
+        SIZE  sz_wnd = { width, height };
+        POINT pt_src = { 0, 0 };
+        BLENDFUNCTION blend = {
+            .BlendOp             = AC_SRC_OVER,
+            .BlendFlags          = 0,
+            .SourceConstantAlpha = 255,
+            .AlphaFormat         = AC_SRC_ALPHA,
+        };
+        UpdateLayeredWindow(
+            g_border_hwnd, screen_dc,
+            &pt_dst, &sz_wnd,
+            g_border_dc, &pt_src,
+            0, &blend, ULW_ALPHA
+        );
+        ReleaseDC(nullptr, screen_dc);
+    }
+
+    if (!g_border_visible) {
+        ShowWindow(g_border_hwnd, SW_SHOWNOACTIVATE);
+        g_border_visible = true;
+    }
+    SetWindowPos(
+        g_border_hwnd, HWND_TOPMOST,
+        0, 0, 0, 0,
+        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE
+    );
+
+    g_border_cached_rc  = rc;
+    g_border_cached_col = col;
+    g_border_cached_thk = thick;
+}
+
 void overlay_invalidate_cache(void) {
-    g_cached_hmon  = nullptr;
-    g_cached_hover = -99;
+    g_cached_hmon       = nullptr;
+    g_cached_hover      = -99;
+    g_border_cached_col = 0;
+    g_border_cached_thk = 0;
+    overlay_update_selection_border();
 }
 
 void overlay_hide(void) {

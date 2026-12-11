@@ -30,13 +30,48 @@ static const char *DEFAULT_TOML_TEMPLATE =
     "#   \"shift\", \"ctrl\", or \"alt\"\n"
     "drag_modifier = \"shift\"\n"
     "\n"
-    "[overlay]\n"
-    "# Duration (ms) to briefly preview a layout after switching with Win+Alt+L\n"
-    "flash_duration_ms = 850\n"
+    "[selection_border]\n"
+    "# Draw a crisp border around the currently selected zone\n"
+    "enabled = true\n"
+    "thickness_px = 2\n"
+    "# Use \"accent\" for the current Windows accent color, or a hex color like \"#38BDF8\"\n"
+    "color = \"accent\"\n"
+    "alpha = 255\n"
     "\n"
+    "[keybindings]\n"
+    "# Format: Modifier+...+Key (Win, Alt, Ctrl, Shift + key name, or \"none\" to unbind)\n"
+    "move_left    = \"Win+Left\"\n"
+    "move_right   = \"Win+Right\"\n"
+    "move_up      = \"Win+Up\"\n"
+    "move_down    = \"Win+Down\"\n"
+    "select_left  = \"Win+Alt+Left\"\n"
+    "select_right = \"Win+Alt+Right\"\n"
+    "select_up    = \"Win+Alt+Up\"\n"
+    "select_down  = \"Win+Alt+Down\"\n"
+    "cycle_prev   = \"Win+PgUp\"\n"
+    "cycle_next   = \"Win+PgDn\"\n"
+    "cycle_layout = \"Win+Alt+L\"\n"
+    "snap_zone_1  = \"Win+Alt+1\"\n"
+    "snap_zone_2  = \"Win+Alt+2\"\n"
+    "snap_zone_3  = \"Win+Alt+3\"\n"
+    "snap_zone_4  = \"Win+Alt+4\"\n"
+    "quit         = \"Win+Alt+Q\"\n"
+    "\n"
+    "[exclusions]\n"
+    "# Automatically exclude Windows dialogs, popups, tooltips, and flyouts\n"
+    "exclude_dialogs = true\n"
+    "# Exclude by executable filename (case-insensitive), e.g. [\"Taskmgr.exe\", \"SnippingTool.exe\"]\n"
+    "processes = []\n"
+    "# Exclude by Win32 window class name (case-insensitive)\n"
+    "classes = []\n"
+    "# Exclude by window title substring (case-insensitive), e.g. [\"Picture-in-Picture\"]\n"
+    "titles = []\n"
+    "\n"
+    "[overlay]\n"
+    "# Duration (ms) to briefly preview a layout after switching\n"
+    "flash_duration_ms = 850\n"
     "# Card inset margin (96-DPI scaled px) for zero-padding layouts\n"
     "card_margin_px = 7\n"
-    "\n"
     "# Zone preview colors (#RRGGBB) and opacity (0..255)\n"
     "inactive_fill   = \"#141A24\"\n"
     "inactive_alpha  = 108\n"
@@ -45,7 +80,7 @@ static const char *DEFAULT_TOML_TEMPLATE =
     "active_alpha    = 158\n"
     "active_border   = \"#66D0FF\"\n"
     "\n"
-    "# Example custom layout (uncomment to add to the Win+Alt+L layout cycle):\n"
+    "# Example custom layout (uncomment to add to the layout cycle):\n"
     "# [[layouts]]\n"
     "# name = \"Ultrawide Focus\"\n"
     "# zones = [\n"
@@ -117,14 +152,12 @@ static bool resolve_config_path(const wchar_t *explicit_path, wchar_t *out_path,
     }
     out_path[0] = L'\0';
 
-    // 1. Explicit CLI path
     if (explicit_path != nullptr && explicit_path[0] != L'\0') {
         wcsncpy(out_path, explicit_path, out_cap - 1);
         out_path[out_cap - 1] = L'\0';
         return true;
     }
 
-    // 2. Portable config next to wmstack.exe
     wchar_t exe_dir[MAX_PATH] = {};
     DWORD exe_len = GetModuleFileNameW(nullptr, exe_dir, MAX_PATH);
     if (exe_len > 0 && exe_len < MAX_PATH) {
@@ -141,7 +174,6 @@ static bool resolve_config_path(const wchar_t *explicit_path, wchar_t *out_path,
         }
     }
 
-    // 3. Primary user config: %APPDATA%\wmstack\wmstack.toml
     wchar_t appdata[MAX_PATH] = {};
     DWORD appdata_len = GetEnvironmentVariableW(L"APPDATA", appdata, MAX_PATH);
     wchar_t primary_path[MAX_PATH] = {};
@@ -154,7 +186,6 @@ static bool resolve_config_path(const wchar_t *explicit_path, wchar_t *out_path,
         }
     }
 
-    // 4. Fallback: %USERPROFILE%\.config\wmstack\wmstack.toml
     wchar_t profile[MAX_PATH] = {};
     DWORD profile_len = GetEnvironmentVariableW(L"USERPROFILE", profile, MAX_PATH);
     if (profile_len > 0 && profile_len < MAX_PATH) {
@@ -167,7 +198,6 @@ static bool resolve_config_path(const wchar_t *explicit_path, wchar_t *out_path,
         }
     }
 
-    // No existing config found; default to %APPDATA%\wmstack\wmstack.toml (or exe_dir)
     if (primary_path[0] != L'\0') {
         wcsncpy(out_path, primary_path, out_cap - 1);
         out_path[out_cap - 1] = L'\0';
@@ -246,6 +276,136 @@ static uint8_t clamp_u8(int64_t val) {
     return (uint8_t)val;
 }
 
+static UINT parse_vk_token(const char *tok) {
+    if (tok == nullptr || tok[0] == '\0') {
+        return 0;
+    }
+
+    if (tok[1] == '\0') {
+        unsigned char c = (unsigned char)tok[0];
+        if (c >= 'a' && c <= 'z') return (UINT)toupper(c);
+        if (c >= 'A' && c <= 'Z') return (UINT)c;
+        if (c >= '0' && c <= '9') return (UINT)c;
+        switch (c) {
+            case '[': return VK_OEM_4;
+            case ']': return VK_OEM_6;
+            case ';': return VK_OEM_1;
+            case '\'': return VK_OEM_7;
+            case ',': return VK_OEM_COMMA;
+            case '.': return VK_OEM_PERIOD;
+            case '/': return VK_OEM_2;
+            case '\\': return VK_OEM_5;
+            case '-': return VK_OEM_MINUS;
+            case '=': return VK_OEM_PLUS;
+            case '`': return VK_OEM_3;
+            default:  return 0;
+        }
+    }
+
+    if (ascii_iequals(tok, "left"))   return VK_LEFT;
+    if (ascii_iequals(tok, "right"))  return VK_RIGHT;
+    if (ascii_iequals(tok, "up"))     return VK_UP;
+    if (ascii_iequals(tok, "down"))   return VK_DOWN;
+    if (ascii_iequals(tok, "pgup") || ascii_iequals(tok, "pageup") || ascii_iequals(tok, "page_up") || ascii_iequals(tok, "prior")) {
+        return VK_PRIOR;
+    }
+    if (ascii_iequals(tok, "pgdn") || ascii_iequals(tok, "pagedown") || ascii_iequals(tok, "page_down") || ascii_iequals(tok, "next")) {
+        return VK_NEXT;
+    }
+    if (ascii_iequals(tok, "home"))      return VK_HOME;
+    if (ascii_iequals(tok, "end"))       return VK_END;
+    if (ascii_iequals(tok, "insert") || ascii_iequals(tok, "ins")) return VK_INSERT;
+    if (ascii_iequals(tok, "delete") || ascii_iequals(tok, "del")) return VK_DELETE;
+    if (ascii_iequals(tok, "space"))     return VK_SPACE;
+    if (ascii_iequals(tok, "tab"))       return VK_TAB;
+    if (ascii_iequals(tok, "enter") || ascii_iequals(tok, "return")) return VK_RETURN;
+    if (ascii_iequals(tok, "esc") || ascii_iequals(tok, "escape"))   return VK_ESCAPE;
+    if (ascii_iequals(tok, "backspace") || ascii_iequals(tok, "back")) return VK_BACK;
+
+    if ((tok[0] == 'f' || tok[0] == 'F') && isdigit((unsigned char)tok[1])) {
+        char *end = nullptr;
+        long fnum = strtol(tok + 1, &end, 10);
+        if (end != nullptr && *end == '\0' && fnum >= 1 && fnum <= 24) {
+            return (UINT)(VK_F1 + (fnum - 1));
+        }
+    }
+
+    return 0;
+}
+
+bool config_parse_keychord(const char *str, KeyChord *out_chord) {
+    if (out_chord == nullptr) {
+        return false;
+    }
+    *out_chord = (KeyChord){};
+
+    if (str == nullptr) {
+        return false;
+    }
+
+    while (*str != '\0' && isspace((unsigned char)*str)) {
+        str++;
+    }
+    if (*str == '\0' || ascii_iequals(str, "none") || ascii_iequals(str, "unbound")) {
+        return true; // Explicitly unbound
+    }
+
+    UINT mods = 0;
+    UINT vk   = 0;
+
+    char copy[128] = {};
+    snprintf(copy, sizeof(copy), "%s", str);
+
+    char *p = copy;
+    while (*p != '\0') {
+        char *plus = strchr(p, '+');
+        if (plus != nullptr) {
+            *plus = '\0';
+        }
+
+        // Trim whitespace around token
+        while (*p != '\0' && isspace((unsigned char)*p)) {
+            p++;
+        }
+        size_t len = strlen(p);
+        while (len > 0 && isspace((unsigned char)p[len - 1])) {
+            p[--len] = '\0';
+        }
+
+        if (len > 0) {
+            if (ascii_iequals(p, "win") || ascii_iequals(p, "super") || ascii_iequals(p, "meta")) {
+                mods |= MOD_WIN;
+            } else if (ascii_iequals(p, "alt") || ascii_iequals(p, "menu")) {
+                mods |= MOD_ALT;
+            } else if (ascii_iequals(p, "ctrl") || ascii_iequals(p, "control")) {
+                mods |= MOD_CONTROL;
+            } else if (ascii_iequals(p, "shift")) {
+                mods |= MOD_SHIFT;
+            } else {
+                UINT parsed = parse_vk_token(p);
+                if (parsed == 0 || vk != 0) {
+                    return false;
+                }
+                vk = parsed;
+            }
+        }
+
+        if (plus == nullptr) {
+            break;
+        }
+        p = plus + 1;
+    }
+
+    if (vk == 0) {
+        return false;
+    }
+
+    out_chord->modifiers = mods;
+    out_chord->vk        = vk;
+    out_chord->bound     = true;
+    return true;
+}
+
 void config_set_defaults(WMStackConfig *cfg) {
     if (cfg == nullptr) {
         return;
@@ -262,8 +422,35 @@ void config_set_defaults(WMStackConfig *cfg) {
         .inactive_border        = { 115, 138, 168, 185 },
         .active_fill            = { 12, 112, 212, 158 },
         .active_border          = { 102, 208, 255, 248 },
+        .selection_border       = {
+            .enabled          = true,
+            .thickness_px     = 2,
+            .use_accent_color = true,
+            .custom_color     = { 0, 120, 215, 255 },
+            .alpha            = 255,
+        },
+        .exclusions             = {
+            .exclude_dialogs = true,
+        },
         .custom_layout_count    = 0,
     };
+
+    cfg->keybindings[ACTION_MOVE_LEFT]    = (KeyChord){ MOD_WIN,           VK_LEFT,  true };
+    cfg->keybindings[ACTION_MOVE_RIGHT]   = (KeyChord){ MOD_WIN,           VK_RIGHT, true };
+    cfg->keybindings[ACTION_MOVE_UP]      = (KeyChord){ MOD_WIN,           VK_UP,    true };
+    cfg->keybindings[ACTION_MOVE_DOWN]    = (KeyChord){ MOD_WIN,           VK_DOWN,  true };
+    cfg->keybindings[ACTION_SELECT_LEFT]  = (KeyChord){ MOD_WIN | MOD_ALT, VK_LEFT,  true };
+    cfg->keybindings[ACTION_SELECT_RIGHT] = (KeyChord){ MOD_WIN | MOD_ALT, VK_RIGHT, true };
+    cfg->keybindings[ACTION_SELECT_UP]    = (KeyChord){ MOD_WIN | MOD_ALT, VK_UP,    true };
+    cfg->keybindings[ACTION_SELECT_DOWN]  = (KeyChord){ MOD_WIN | MOD_ALT, VK_DOWN,  true };
+    cfg->keybindings[ACTION_CYCLE_PREV]   = (KeyChord){ MOD_WIN,           VK_PRIOR, true };
+    cfg->keybindings[ACTION_CYCLE_NEXT]   = (KeyChord){ MOD_WIN,           VK_NEXT,  true };
+    cfg->keybindings[ACTION_CYCLE_LAYOUT] = (KeyChord){ MOD_WIN | MOD_ALT, 'L',      true };
+    cfg->keybindings[ACTION_SNAP_ZONE_1]  = (KeyChord){ MOD_WIN | MOD_ALT, '1',      true };
+    cfg->keybindings[ACTION_SNAP_ZONE_2]  = (KeyChord){ MOD_WIN | MOD_ALT, '2',      true };
+    cfg->keybindings[ACTION_SNAP_ZONE_3]  = (KeyChord){ MOD_WIN | MOD_ALT, '3',      true };
+    cfg->keybindings[ACTION_SNAP_ZONE_4]  = (KeyChord){ MOD_WIN | MOD_ALT, '4',      true };
+    cfg->keybindings[ACTION_QUIT]         = (KeyChord){ MOD_WIN | MOD_ALT, 'Q',      true };
 }
 
 static void parse_general_section(toml_datum_t root, WMStackConfig *cfg) {
@@ -290,6 +477,118 @@ static void parse_general_section(toml_datum_t root, WMStackConfig *cfg) {
             cfg->drag_modifier_vk = VK_CONTROL;
         } else if (ascii_iequals(d.u.s, "alt") || ascii_iequals(d.u.s, "menu")) {
             cfg->drag_modifier_vk = VK_MENU;
+        }
+    }
+}
+
+static void parse_selection_border_section(toml_datum_t root, WMStackConfig *cfg) {
+    toml_datum_t d = toml_seek(root, "selection_border.enabled");
+    if (d.type == TOML_BOOLEAN) {
+        cfg->selection_border.enabled = d.u.boolean;
+    }
+
+    d = toml_seek(root, "selection_border.thickness_px");
+    if (d.type == TOML_INT64 && d.u.int64 >= 1 && d.u.int64 <= 16) {
+        cfg->selection_border.thickness_px = (int)d.u.int64;
+    }
+
+    d = toml_seek(root, "selection_border.color");
+    if (d.type == TOML_STRING && d.u.s != nullptr) {
+        if (ascii_iequals(d.u.s, "accent") || ascii_iequals(d.u.s, "system")) {
+            cfg->selection_border.use_accent_color = true;
+        } else if (parse_hex_rgb(d.u.s,
+                                 &cfg->selection_border.custom_color.r,
+                                 &cfg->selection_border.custom_color.g,
+                                 &cfg->selection_border.custom_color.b)) {
+            cfg->selection_border.use_accent_color = false;
+        }
+    }
+
+    d = toml_seek(root, "selection_border.alpha");
+    if (d.type == TOML_INT64) {
+        cfg->selection_border.alpha = clamp_u8(d.u.int64);
+    }
+}
+
+static void parse_string_array_w(
+    toml_datum_t arr,
+    wchar_t out[][CONFIG_EXCLUSION_LEN],
+    size_t *out_count
+) {
+    if (arr.type != TOML_ARRAY || out == nullptr || out_count == nullptr) {
+        return;
+    }
+    *out_count = 0;
+
+    for (int32_t i = 0; i < arr.u.arr.size && *out_count < CONFIG_MAX_EXCLUSIONS; i++) {
+        toml_datum_t item = arr.u.arr.elem[i];
+        if (item.type != TOML_STRING || item.u.s == nullptr || item.u.s[0] == '\0') {
+            continue;
+        }
+        MultiByteToWideChar(
+            CP_UTF8, 0, item.u.s, -1,
+            out[*out_count], (int)CONFIG_EXCLUSION_LEN
+        );
+        out[*out_count][CONFIG_EXCLUSION_LEN - 1] = L'\0';
+        (*out_count)++;
+    }
+}
+
+static void parse_exclusions_section(toml_datum_t root, WMStackConfig *cfg) {
+    toml_datum_t d = toml_seek(root, "exclusions.exclude_dialogs");
+    if (d.type == TOML_BOOLEAN) {
+        cfg->exclusions.exclude_dialogs = d.u.boolean;
+    }
+
+    parse_string_array_w(
+        toml_seek(root, "exclusions.processes"),
+        cfg->exclusions.processes,
+        &cfg->exclusions.process_count
+    );
+    parse_string_array_w(
+        toml_seek(root, "exclusions.classes"),
+        cfg->exclusions.classes,
+        &cfg->exclusions.class_count
+    );
+    parse_string_array_w(
+        toml_seek(root, "exclusions.titles"),
+        cfg->exclusions.titles,
+        &cfg->exclusions.title_count
+    );
+}
+
+static void parse_keybindings_section(toml_datum_t root, WMStackConfig *cfg) {
+    typedef struct {
+        const char  *key;
+        HotkeyAction action;
+    } KeybindingEntry;
+
+    static const KeybindingEntry map[] = {
+        { "keybindings.move_left",    ACTION_MOVE_LEFT    },
+        { "keybindings.move_right",   ACTION_MOVE_RIGHT   },
+        { "keybindings.move_up",      ACTION_MOVE_UP      },
+        { "keybindings.move_down",    ACTION_MOVE_DOWN    },
+        { "keybindings.select_left",  ACTION_SELECT_LEFT  },
+        { "keybindings.select_right", ACTION_SELECT_RIGHT },
+        { "keybindings.select_up",    ACTION_SELECT_UP    },
+        { "keybindings.select_down",  ACTION_SELECT_DOWN  },
+        { "keybindings.cycle_prev",   ACTION_CYCLE_PREV   },
+        { "keybindings.cycle_next",   ACTION_CYCLE_NEXT   },
+        { "keybindings.cycle_layout", ACTION_CYCLE_LAYOUT },
+        { "keybindings.snap_zone_1",  ACTION_SNAP_ZONE_1  },
+        { "keybindings.snap_zone_2",  ACTION_SNAP_ZONE_2  },
+        { "keybindings.snap_zone_3",  ACTION_SNAP_ZONE_3  },
+        { "keybindings.snap_zone_4",  ACTION_SNAP_ZONE_4  },
+        { "keybindings.quit",         ACTION_QUIT         },
+    };
+
+    for (size_t i = 0; i < sizeof(map) / sizeof(map[0]); i++) {
+        toml_datum_t d = toml_seek(root, map[i].key);
+        if (d.type == TOML_STRING && d.u.s != nullptr) {
+            KeyChord parsed = {};
+            if (config_parse_keychord(d.u.s, &parsed)) {
+                cfg->keybindings[map[i].action] = parsed;
+            }
         }
     }
 }
@@ -419,7 +718,6 @@ bool config_load(const wchar_t *explicit_path, WMStackConfig *out_cfg, char *err
             }
             return false;
         }
-        // Auto-create default wmstack.toml on first launch
         write_default_config_file(cfg.config_path);
     }
 
@@ -445,6 +743,9 @@ bool config_load(const wchar_t *explicit_path, WMStackConfig *out_cfg, char *err
     }
 
     parse_general_section(parsed.toptab, &cfg);
+    parse_selection_border_section(parsed.toptab, &cfg);
+    parse_exclusions_section(parsed.toptab, &cfg);
+    parse_keybindings_section(parsed.toptab, &cfg);
     parse_overlay_section(parsed.toptab, &cfg);
     parse_custom_layouts(parsed.toptab, &cfg);
 

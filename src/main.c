@@ -23,30 +23,6 @@
 #define WMSTACK_VERSION "0.1.0"
 #endif
 
-typedef struct {
-    HotkeyId    id;
-    UINT        modifiers;
-    UINT        vk;
-    const char *label;
-} HotkeyBinding;
-
-// Kernel-level hotkeys complement WH_KEYBOARD_LL (which intercepts Win+Arrows,
-// Win+Alt+Arrows, and Win+Alt+1..4 directly before Explorer sees them).
-static const HotkeyBinding g_hotkeys[] = {
-    { HK_SNAP_LEFT,    MOD_CONTROL | MOD_WIN | MOD_ALT | MOD_NOREPEAT, VK_LEFT,  "Ctrl+Win+Alt+Left"  },
-    { HK_SNAP_RIGHT,   MOD_CONTROL | MOD_WIN | MOD_ALT | MOD_NOREPEAT, VK_RIGHT, "Ctrl+Win+Alt+Right" },
-    { HK_CYCLE_PREV,   MOD_CONTROL | MOD_WIN | MOD_ALT | MOD_NOREPEAT, VK_UP,    "Ctrl+Win+Alt+Up"    },
-    { HK_CYCLE_NEXT,   MOD_CONTROL | MOD_WIN | MOD_ALT | MOD_NOREPEAT, VK_DOWN,  "Ctrl+Win+Alt+Down"  },
-    { HK_CYCLE_LAYOUT, MOD_WIN | MOD_ALT | MOD_NOREPEAT,               'L',      "Win+Alt+L"          },
-    { HK_SNAP_ZONE_1,  MOD_CONTROL | MOD_WIN | MOD_ALT | MOD_NOREPEAT, '1',      "Ctrl+Win+Alt+1"     },
-    { HK_SNAP_ZONE_2,  MOD_CONTROL | MOD_WIN | MOD_ALT | MOD_NOREPEAT, '2',      "Ctrl+Win+Alt+2"     },
-    { HK_SNAP_ZONE_3,  MOD_CONTROL | MOD_WIN | MOD_ALT | MOD_NOREPEAT, '3',      "Ctrl+Win+Alt+3"     },
-    { HK_SNAP_ZONE_4,  MOD_CONTROL | MOD_WIN | MOD_ALT | MOD_NOREPEAT, '4',      "Ctrl+Win+Alt+4"     },
-    { HK_QUIT,         MOD_WIN | MOD_ALT | MOD_NOREPEAT,               'Q',      "Win+Alt+Q"          },
-};
-
-constexpr size_t HOTKEY_COUNT = sizeof(g_hotkeys) / sizeof(g_hotkeys[0]);
-
 static DWORD   g_main_thread_id         = 0;
 static wchar_t g_explicit_cfg[MAX_PATH] = {};
 static bool    g_cli_keep_win_snap      = false;
@@ -83,6 +59,29 @@ static LONG WINAPI unhandled_exception_filter([[maybe_unused]] EXCEPTION_POINTER
     return EXCEPTION_EXECUTE_HANDLER;
 }
 
+static void unregister_all_hotkeys(void) {
+    for (int i = 1; i < (int)ACTION_COUNT; i++) {
+        UnregisterHotKey(nullptr, i);
+    }
+}
+
+// Register non-conflicting fallback hotkeys from TOML so keybindings like quit/layout
+// continue working even when an elevated (UAC Admin) window has foreground focus.
+static void register_fallback_hotkeys(const WMStackConfig *cfg) {
+    unregister_all_hotkeys();
+    if (cfg == nullptr) {
+        return;
+    }
+
+    for (int i = 1; i < (int)ACTION_COUNT; i++) {
+        KeyChord kc = cfg->keybindings[i];
+        if (!kc.bound || kc.vk == 0) {
+            continue;
+        }
+        RegisterHotKey(nullptr, i, kc.modifiers | MOD_NOREPEAT, kc.vk);
+    }
+}
+
 static void reload_config_live(void) {
     WMStackConfig next_cfg = {};
     char err_msg[256]      = {};
@@ -100,66 +99,91 @@ static void reload_config_live(void) {
     zones_apply_config(&next_cfg, false);
     hooks_set_drag_modifier(next_cfg.drag_modifier_vk);
     hooks_set_override_windows_snap(g_cli_keep_win_snap ? false : next_cfg.override_windows_snap);
+    register_fallback_hotkeys(&next_cfg);
     overlay_invalidate_cache();
 
     tray_notify(L"WMStack", L"Configuration reloaded from wmstack.toml.", false);
 }
 
-static void register_all_hotkeys(void) {
-    for (size_t i = 0; i < HOTKEY_COUNT; i++) {
-        const HotkeyBinding *hk = &g_hotkeys[i];
-        RegisterHotKey(nullptr, (int)hk->id, hk->modifiers, hk->vk);
-    }
-}
-
-static void unregister_all_hotkeys(void) {
-    for (size_t i = 0; i < HOTKEY_COUNT; i++) {
-        UnregisterHotKey(nullptr, (int)g_hotkeys[i].id);
-    }
-}
-
-static void handle_hotkey(WPARAM hotkey_id) {
+static void handle_hotkey(WPARAM action_id) {
     HWND active = GetForegroundWindow();
 
-    switch ((HotkeyId)hotkey_id) {
-        case HK_SNAP_LEFT:
-            zones_snap_relative(active, -1);
+    switch ((HotkeyAction)action_id) {
+        case ACTION_MOVE_LEFT:
+            zones_move_window_direction(active, -1, 0);
+            overlay_update_selection_border();
             break;
 
-        case HK_SNAP_RIGHT:
-            zones_snap_relative(active, 1);
+        case ACTION_MOVE_RIGHT:
+            zones_move_window_direction(active, 1, 0);
+            overlay_update_selection_border();
             break;
 
-        case HK_SNAP_ZONE_1:
-        case HK_SNAP_ZONE_2:
-        case HK_SNAP_ZONE_3:
-        case HK_SNAP_ZONE_4: {
-            size_t idx    = (size_t)((int)hotkey_id - (int)HK_SNAP_ZONE_1);
+        case ACTION_MOVE_UP:
+            zones_move_window_direction(active, 0, -1);
+            overlay_update_selection_border();
+            break;
+
+        case ACTION_MOVE_DOWN:
+            zones_move_window_direction(active, 0, 1);
+            overlay_update_selection_border();
+            break;
+
+        case ACTION_SELECT_LEFT:
+            zones_select_direction(-1, 0);
+            overlay_update_selection_border();
+            break;
+
+        case ACTION_SELECT_RIGHT:
+            zones_select_direction(1, 0);
+            overlay_update_selection_border();
+            break;
+
+        case ACTION_SELECT_UP:
+            zones_select_direction(0, -1);
+            overlay_update_selection_border();
+            break;
+
+        case ACTION_SELECT_DOWN:
+            zones_select_direction(0, 1);
+            overlay_update_selection_border();
+            break;
+
+        case ACTION_CYCLE_PREV:
+            zones_cycle_active_stack(active, -1);
+            overlay_update_selection_border();
+            break;
+
+        case ACTION_CYCLE_NEXT:
+            zones_cycle_active_stack(active, 1);
+            overlay_update_selection_border();
+            break;
+
+        case ACTION_SNAP_ZONE_1:
+        case ACTION_SNAP_ZONE_2:
+        case ACTION_SNAP_ZONE_3:
+        case ACTION_SNAP_ZONE_4: {
+            size_t idx    = (size_t)((int)action_id - (int)ACTION_SNAP_ZONE_1);
             HMONITOR hmon = zones_get_target_monitor(active);
             zones_add_window(hmon, idx, active);
+            overlay_update_selection_border();
             break;
         }
 
-        case HK_CYCLE_PREV:
-            zones_cycle_active_stack(active, -1);
-            break;
-
-        case HK_CYCLE_NEXT:
-            zones_cycle_active_stack(active, 1);
-            break;
-
-        case HK_CYCLE_LAYOUT: {
+        case ACTION_CYCLE_LAYOUT: {
             HMONITOR hmon = zones_get_target_monitor(active);
             zones_cycle_layout(hmon);
+            overlay_update_selection_border();
             overlay_flash_layout(hmon);
             break;
         }
 
-        case HK_QUIT:
+        case ACTION_QUIT:
             PostQuitMessage(0);
             break;
 
-        case HK_NONE:
+        case ACTION_NONE:
+        case ACTION_COUNT:
         default:
             break;
     }
@@ -169,18 +193,19 @@ static void print_help(const WMStackConfig *cfg) {
     printf(
         "WMStack v%s (System Tray Window Manager)\n"
         "Config: %ls\n"
-        "Controls:\n"
-        "  Shift + Drag Window          : Show zone overlay on cursor monitor & drop to stack\n"
-        "  Win+Left/Right (or +Alt)     : Snap active window to previous/next zone stack\n"
-        "  Win+Up/Down    (or +Alt)     : Cycle stacked windows in active/hovered zone\n"
-        "  Win+Alt+1..4 (or +Ctrl)      : Snap active window directly into Zone 1..4\n"
-        "  Win+Alt+L                    : Cycle preset & custom TOML layouts & re-snap\n"
-        "  Win+Alt+Q / Tray -> Exit     : Restore hidden windows + Windows Snap and quit\n"
+        "Default Controls (all configurable in [keybindings] of wmstack.toml):\n"
+        "  Shift + Drag Window : Show zone overlay on cursor monitor & drop to stack\n"
+        "  Win + Arrow Keys    : Move focused window between zones\n"
+        "  Win + Alt + Arrows  : Select zone (2px accent border) & focus its active window\n"
+        "  Win + PgUp / PgDn   : Cycle stacked windows in active/selected zone\n"
+        "  Win + Alt + 1..4    : Snap focused window directly into Zone 1..4\n"
+        "  Win + Alt + L       : Cycle preset & custom TOML layouts & re-snap\n"
+        "  Win + Alt + Q       : Restore hidden windows + Windows Snap and quit\n"
         "Options:\n"
-        "  --config <path>              : Load a specific wmstack.toml file\n"
-        "  --keep-windows-snap          : Do not disable native Windows Snap / Win+Arrows\n"
-        "  --version, -v                : Print version and exit\n"
-        "  --help, -h                   : Print help and exit\n",
+        "  --config <path>     : Load a specific wmstack.toml file\n"
+        "  --keep-windows-snap : Do not disable native Windows Snap / Win+Arrows\n"
+        "  --version, -v       : Print version and exit\n"
+        "  --help, -h          : Print help and exit\n",
         WMSTACK_VERSION,
         (cfg != nullptr && cfg->config_path[0] != L'\0') ? cfg->config_path : L"(defaults)"
     );
@@ -277,7 +302,12 @@ int main(int argc, char *argv[]) {
         return 1;
     }
 
-    register_all_hotkeys();
+    register_fallback_hotkeys(&cfg);
+
+    // Initialize selection border on the active monitor's first zone
+    HMONITOR start_mon = zones_get_target_monitor(GetForegroundWindow());
+    zones_set_selected_zone(start_mon, 0);
+    overlay_update_selection_border();
 
     if (!cfg_ok && cfg_err[0] != '\0') {
         wchar_t werr[256] = {};

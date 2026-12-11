@@ -273,6 +273,7 @@ static void handle_menu_command(UINT cmd_id) {
         GetCursorPos(&pt);
         HMONITOR hmon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
         zones_set_layout(hmon, selected);
+        overlay_update_selection_border();
         overlay_flash_layout(hmon);
         return;
     }
@@ -337,6 +338,7 @@ static LRESULT CALLBACK tray_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM
                     GetCursorPos(&pt);
                     HMONITOR hmon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
                     zones_cycle_layout(hmon);
+                    overlay_update_selection_border();
                     overlay_flash_layout(hmon);
                     return 0;
                 }
@@ -407,6 +409,7 @@ bool tray_init(HINSTANCE hinstance, const char *version, TrayCallbacks callbacks
     if (g_tray_hwnd == nullptr) {
         return false;
     }
+    zones_add_internal_window(g_tray_hwnd);
 
     g_tray_icon = create_tray_icon();
     if (g_tray_icon == nullptr) {
@@ -425,6 +428,7 @@ void tray_shutdown(void) {
         g_tray_icon = nullptr;
     }
     if (g_tray_hwnd != nullptr) {
+        zones_remove_internal_window(g_tray_hwnd);
         DestroyWindow(g_tray_hwnd);
         g_tray_hwnd = nullptr;
     }

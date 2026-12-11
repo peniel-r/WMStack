@@ -19,8 +19,45 @@ uniwindow_padding_px = 20
 #   "shift", "ctrl", or "alt"
 drag_modifier = "shift"
 
+[selection_border]
+# Draw a crisp 2px border around the currently selected zone
+enabled = true
+thickness_px = 2
+# Use "accent" for the current Windows accent color, or a hex color like "#38BDF8"
+color = "accent"
+alpha = 255
+
+[keybindings]
+# Format: Modifier+...+Key (Win, Alt, Ctrl, Shift + key name, or "none" to unbind)
+move_left    = "Win+Left"
+move_right   = "Win+Right"
+move_up      = "Win+Up"
+move_down    = "Win+Down"
+select_left  = "Win+Alt+Left"
+select_right = "Win+Alt+Right"
+select_up    = "Win+Alt+Up"
+select_down  = "Win+Alt+Down"
+cycle_prev   = "Win+PgUp"
+cycle_next   = "Win+PgDn"
+cycle_layout = "Win+Alt+L"
+snap_zone_1  = "Win+Alt+1"
+snap_zone_2  = "Win+Alt+2"
+snap_zone_3  = "Win+Alt+3"
+snap_zone_4  = "Win+Alt+4"
+quit         = "Win+Alt+Q"
+
+[exclusions]
+# Automatically exclude Windows dialogs, popups, tooltips, and flyouts
+exclude_dialogs = true
+# Exclude by executable filename (case-insensitive), e.g. ["Taskmgr.exe", "SnippingTool.exe"]
+processes = []
+# Exclude by Win32 window class name (case-insensitive)
+classes = []
+# Exclude by window title substring (case-insensitive), e.g. ["Picture-in-Picture"]
+titles = []
+
 [overlay]
-# Duration (ms) to briefly preview a layout after switching with Win+Alt+L
+# Duration (ms) to briefly preview a layout after switching
 flash_duration_ms = 850
 
 # Card inset margin (96-DPI scaled px) for zero-padding layouts
@@ -34,7 +71,7 @@ active_fill     = "#0C70D4"
 active_alpha    = 158
 active_border   = "#66D0FF"
 
-# Example custom layout (uncomment to add to the Win+Alt+L layout cycle):
+# Example custom layout (uncomment to add to the layout cycle):
 # [[layouts]]
 # name = "Ultrawide Focus"
 # zones = [

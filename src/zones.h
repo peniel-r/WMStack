@@ -60,7 +60,8 @@ typedef struct {
 void zones_init(void);
 void zones_apply_config(const WMStackConfig *cfg, bool apply_default_to_existing);
 void zones_refresh_monitors(void);
-void zones_set_excluded_window(HWND hwnd);
+void zones_add_internal_window(HWND hwnd);
+void zones_remove_internal_window(HWND hwnd);
 
 bool zones_is_manageable_window(HWND hwnd);
 HMONITOR zones_get_target_monitor(HWND active_hwnd);
@@ -76,7 +77,11 @@ bool zones_hit_test(HMONITOR hmon, POINT pt_screen, size_t *out_zone_idx);
 
 bool zones_snap_window(HWND hwnd, HMONITOR hmon, Zone zone);
 void zones_add_window(HMONITOR hmon, size_t zone_idx, HWND hwnd);
-void zones_snap_relative(HWND hwnd, int direction);
+void zones_move_window_direction(HWND hwnd, int dx, int dy);
+void zones_select_direction(int dx, int dy);
+
+bool zones_get_selected_zone(HMONITOR *out_hmon, size_t *out_zone_idx, RECT *out_rect);
+void zones_set_selected_zone(HMONITOR hmon, size_t zone_idx);
 
 bool zones_find_window(
     HWND hwnd,

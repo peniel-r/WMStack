@@ -1,4 +1,5 @@
 #include "hooks.h"
+#include "config.h"
 #include "overlay.h"
 #include "zones.h"
 
@@ -118,34 +119,22 @@ static void suppress_start_menu_trigger(void) {
     SendInput(2, inputs, sizeof(INPUT));
 }
 
-static HotkeyId match_hooked_chord(DWORD vk, bool alt_held) {
-    if (alt_held) {
-        switch (vk) {
-            case VK_LEFT:  return HK_SNAP_LEFT;
-            case VK_RIGHT: return HK_SNAP_RIGHT;
-            case VK_UP:    return HK_CYCLE_PREV;
-            case VK_DOWN:  return HK_CYCLE_NEXT;
-            case '1':      return HK_SNAP_ZONE_1;
-            case '2':      return HK_SNAP_ZONE_2;
-            case '3':      return HK_SNAP_ZONE_3;
-            case '4':      return HK_SNAP_ZONE_4;
-            case 'L':      return HK_CYCLE_LAYOUT;
-            case 'Q':      return HK_QUIT;
-            default:       return HK_NONE;
-        }
+static HotkeyAction match_configured_keybinding(DWORD vk, UINT active_mods) {
+    const WMStackConfig *cfg = config_get();
+
+    // Respect --keep-windows-snap for bare Win+Arrow chords
+    if (!g_override_win_snap && active_mods == MOD_WIN &&
+        (vk == VK_LEFT || vk == VK_RIGHT || vk == VK_UP || vk == VK_DOWN)) {
+        return ACTION_NONE;
     }
 
-    if (g_override_win_snap) {
-        switch (vk) {
-            case VK_LEFT:  return HK_SNAP_LEFT;
-            case VK_RIGHT: return HK_SNAP_RIGHT;
-            case VK_UP:    return HK_CYCLE_PREV;
-            case VK_DOWN:  return HK_CYCLE_NEXT;
-            default:       return HK_NONE;
+    for (int i = 1; i < (int)ACTION_COUNT; i++) {
+        KeyChord kc = cfg->keybindings[i];
+        if (kc.bound && kc.vk == (UINT)vk && kc.modifiers == active_mods) {
+            return (HotkeyAction)i;
         }
     }
-
-    return HK_NONE;
+    return ACTION_NONE;
 }
 
 static LRESULT CALLBACK low_level_kbd_proc(int code, WPARAM wparam, LPARAM lparam) {
@@ -172,27 +161,36 @@ static LRESULT CALLBACK low_level_kbd_proc(int code, WPARAM wparam, LPARAM lpara
                 return 1;
             }
         } else if (is_keydown && vk < 256) {
-            bool win_held   = (GetAsyncKeyState(VK_LWIN) & 0x8000) != 0 ||
-                              (GetAsyncKeyState(VK_RWIN) & 0x8000) != 0;
-            bool alt_held   = (GetAsyncKeyState(VK_MENU) & 0x8000) != 0 ||
-                              (kb->flags & LLKHF_ALTDOWN) != 0;
-            bool ctrl_held  = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
-            bool shift_held = (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
+            UINT active_mods = 0;
+            if ((GetAsyncKeyState(VK_LWIN) & 0x8000) != 0 ||
+                (GetAsyncKeyState(VK_RWIN) & 0x8000) != 0) {
+                active_mods |= MOD_WIN;
+            }
+            if ((GetAsyncKeyState(VK_MENU) & 0x8000) != 0 ||
+                (kb->flags & LLKHF_ALTDOWN) != 0) {
+                active_mods |= MOD_ALT;
+            }
+            if ((GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0) {
+                active_mods |= MOD_CONTROL;
+            }
+            if ((GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0) {
+                active_mods |= MOD_SHIFT;
+            }
 
-            if (win_held && !ctrl_held && !shift_held) {
-                HotkeyId hk = match_hooked_chord(vk, alt_held);
-                if (hk != HK_NONE) {
-                    if (!g_swallowed_vk[vk]) {
-                        g_swallowed_vk[vk] = true;
+            HotkeyAction action = match_configured_keybinding(vk, active_mods);
+            if (action != ACTION_NONE) {
+                if (!g_swallowed_vk[vk]) {
+                    g_swallowed_vk[vk] = true;
+                    if ((active_mods & MOD_WIN) != 0) {
                         suppress_start_menu_trigger();
-
-                        HWND dst = overlay_get_hwnd();
-                        if (dst != nullptr) {
-                            PostMessageW(dst, WM_WMSTACK_HOTKEY, (WPARAM)hk, 0);
-                        }
                     }
-                    return 1; // Swallow key before Explorer / Windows Snap sees it
+
+                    HWND dst = overlay_get_hwnd();
+                    if (dst != nullptr) {
+                        PostMessageW(dst, WM_WMSTACK_HOTKEY, (WPARAM)action, 0);
+                    }
                 }
+                return 1; // Swallow key before Explorer / Windows Snap sees it
             }
         }
     }
@@ -292,6 +290,7 @@ static void handle_movesize_end(HWND hwnd) {
     size_t zone_idx = 0;
     if (zones_hit_test(hmon, pt, &zone_idx)) {
         zones_add_window(hmon, zone_idx, target);
+        overlay_update_selection_border();
     }
 }
 
@@ -326,6 +325,7 @@ static VOID CALLBACK win_event_proc(
 
         case EVENT_SYSTEM_FOREGROUND:
             zones_on_window_foreground(hwnd);
+            overlay_update_selection_border();
             break;
 
         default:
