@@ -313,6 +313,7 @@ static VOID CALLBACK win_event_proc(
                 stop_drag_tracking();
             }
             zones_on_window_destroyed(hwnd);
+            overlay_update_selection_border();
             break;
 
         case EVENT_SYSTEM_MOVESIZESTART:
@@ -323,10 +324,20 @@ static VOID CALLBACK win_event_proc(
             handle_movesize_end(hwnd);
             break;
 
-        case EVENT_SYSTEM_FOREGROUND:
+        case EVENT_SYSTEM_FOREGROUND: {
+            HWND root = GetAncestor(hwnd, GA_ROOT);
+            if (root != nullptr) {
+                hwnd = root;
+            }
             zones_on_window_foreground(hwnd);
-            overlay_update_selection_border();
+            if (zones_find_window(hwnd, nullptr, nullptr, nullptr)) {
+                overlay_update_selection_border();
+            } else {
+                // Hide border while an unmanaged/floating/dialog/Start Menu window is focused
+                overlay_hide_selection_border();
+            }
             break;
+        }
 
         default:
             break;

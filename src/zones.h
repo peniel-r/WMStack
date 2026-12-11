@@ -82,6 +82,7 @@ void zones_move_window_direction(HWND hwnd, int dx, int dy);
 void zones_select_direction(int dx, int dy);
 
 bool zones_get_selected_zone(HMONITOR *out_hmon, size_t *out_zone_idx, RECT *out_rect);
+HWND zones_get_selected_window(void);
 void zones_set_selected_zone(HMONITOR hmon, size_t zone_idx);
 
 bool zones_find_window(

@@ -758,7 +758,7 @@ bool zones_snap_window(HWND hwnd, HMONITOR hmon, Zone zone) {
     return SetWindowPos(
         hwnd, HWND_TOP,
         target_x, target_y, target_w, target_h,
-        SWP_SHOWWINDOW
+        SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW
     ) != 0;
 }
 
@@ -1017,6 +1017,25 @@ bool zones_get_selected_zone(HMONITOR *out_hmon, size_t *out_zone_idx, RECT *out
         *out_rect = zones_compute_pixel_rect(mon->work_area, mon->zones[g_selected_zone_idx].rect);
     }
     return true;
+}
+
+HWND zones_get_selected_window(void) {
+    if (!g_has_selection || g_selected_hmon == nullptr) {
+        return nullptr;
+    }
+
+    MonitorZones *mon = zones_get_monitor(g_selected_hmon);
+    if (mon == nullptr || mon->zone_count == 0 || g_selected_zone_idx >= mon->zone_count) {
+        return nullptr;
+    }
+
+    ZoneStack *z = &mon->zones[g_selected_zone_idx];
+    if (z->count == 0 || z->active_idx >= z->count) {
+        return nullptr;
+    }
+
+    HWND h = z->windows[z->active_idx];
+    return (h != nullptr && IsWindow(h)) ? h : nullptr;
 }
 
 void zones_move_window_direction(HWND hwnd, int dx, int dy) {
@@ -1407,6 +1426,11 @@ void zones_on_window_destroyed(HWND hwnd) {
 void zones_on_window_foreground(HWND hwnd) {
     if (hwnd == nullptr || !IsWindow(hwnd)) {
         return;
+    }
+
+    HWND root = GetAncestor(hwnd, GA_ROOT);
+    if (root != nullptr) {
+        hwnd = root;
     }
 
     for (size_t m_idx = 0; m_idx < g_monitor_count; m_idx++) {
