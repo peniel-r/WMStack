@@ -58,6 +58,7 @@ It is a single native executable with no runtime dependencies. It runs from the 
    (Get-FileHash .\wmstack-0.1.0-windows-x86_64.zip -Algorithm SHA256).Hash
    ```
 3. Extract it anywhere and run `wmstack.exe`. A WMStack icon appears in the system tray.
+   The zip also contains `wmstack.example.toml`, a fully commented config you can copy to `wmstack.toml`.
 4. Optionally turn on **Start with Windows** from the tray menu.
 
 ### Build and install from source
@@ -68,7 +69,7 @@ cd WMStack
 pwsh -File ./build.ps1 -Install
 ```
 
-This builds a release package and copies it to `%LOCALAPPDATA%\Programs\wmstack`, then adds that folder to your user `PATH` (use `-NoPath` to skip that step, or `-InstallDir <path>` to install somewhere else).
+This builds a release package, copies it to `%LOCALAPPDATA%\Programs\wmstack`, adds that folder to your user `PATH` and creates a **WMStack** Start menu shortcut. Use `-NoPath` or `-NoShortcut` to skip those steps, or `-InstallDir <path>` to install somewhere else.
 
 ## Usage
 
@@ -80,7 +81,7 @@ This builds a release package and copies it to `%LOCALAPPDATA%\Programs\wmstack`
 | <kbd>Win</kbd> + <kbd>←</kbd> <kbd>→</kbd> <kbd>↑</kbd> <kbd>↓</kbd> | Move the focused window to the neighboring zone |
 | <kbd>Win</kbd> + <kbd>Alt</kbd> + <kbd>←</kbd> <kbd>→</kbd> <kbd>↑</kbd> <kbd>↓</kbd> | Select a neighboring zone and focus its active window |
 | <kbd>Win</kbd> + <kbd>PgUp</kbd> / <kbd>PgDn</kbd> | Cycle through the windows stacked in the current zone |
-| <kbd>Win</kbd> + <kbd>Alt</kbd> + <kbd>1</kbd> … <kbd>4</kbd> | Snap the focused window into zone 1–4 |
+| <kbd>Win</kbd> + <kbd>Alt</kbd> + <kbd>1</kbd> … <kbd>8</kbd> | Snap the focused window into zone 1–8 |
 | <kbd>Win</kbd> + <kbd>Alt</kbd> + <kbd>L</kbd> | Switch to the next layout on the active monitor and re-snap its windows |
 | <kbd>Win</kbd> + <kbd>Alt</kbd> + <kbd>Q</kbd> | Restore all hidden windows and Windows Snap, then quit |
 
@@ -191,8 +192,14 @@ snap_zone_1  = "Win+Alt+1"
 snap_zone_2  = "Win+Alt+2"
 snap_zone_3  = "Win+Alt+3"
 snap_zone_4  = "Win+Alt+4"
+snap_zone_5  = "Win+Alt+5"   # snap_zone_5..8 are for layouts with more than 4 zones
+snap_zone_6  = "Win+Alt+6"
+snap_zone_7  = "Win+Alt+7"
+snap_zone_8  = "Win+Alt+8"
 quit         = "Win+Alt+Q"
 ```
+
+If a shortcut can't be registered as a backup hotkey because Windows or another app already uses it, WMStack shows a notification listing it. The shortcut still works, except while an administrator window is focused.
 </details>
 
 <details>
@@ -279,7 +286,8 @@ src/
 
 - **Window events** (`SetWinEventHook`) report window move/resize start and end, focus changes and window destruction. WMStack uses them to track drags and keep its stacks up to date.
 - A **low-level keyboard hook** catches your configured shortcuts before Explorer does, so <kbd>Win</kbd>+arrow keys reach WMStack instead of Windows Snap. `RegisterHotKey` is registered as a backup for when an elevated window has focus.
-- **Hidden stack windows** are hidden with `ShowWindow(SW_HIDE)` and shown again when you cycle to them or when WMStack exits.
+- **Hidden stack windows** are hidden with `ShowWindow(SW_HIDE)` and shown again when you cycle to them or when WMStack exits. Each hidden window is also recorded on disk (handle, process ID and window class), so the next run can show them if WMStack was killed. A window is shown only if its process ID and class still match, because Windows reuses window handles.
+- **Monitor geometry** is cached and refreshed when the display or taskbar changes and when a drag starts, instead of on every 16 ms drag poll.
 - **Placement** reads `DWMWA_EXTENDED_FRAME_BOUNDS` to account for invisible window borders, so windows fit their zones exactly on any DPI.
 - **Snap override** changes `SPI_SETWINARRANGING` / `DOCKMOVING` / `SNAPSIZING` only for the current session, without writing to the registry, and restores the previous values on exit.
 
@@ -289,6 +297,8 @@ src/
 <summary><b>Some windows disappeared!</b></summary>
 
 They are probably hidden in a stack. Right-click the tray icon and choose **Restore All Windows**, or quit with <kbd>Win</kbd>+<kbd>Alt</kbd>+<kbd>Q</kbd>. WMStack also shows all hidden windows again if it crashes or when you log off.
+
+If WMStack was ended without a chance to clean up (for example from Task Manager), start it again. It keeps a list of the windows it hid in `%APPDATA%\wmstack\hidden-windows.bin` and shows any that are still hidden when it starts.
 </details>
 
 <details>

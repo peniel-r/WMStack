@@ -356,6 +356,13 @@ static LRESULT CALLBACK tray_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM
             zones_refresh_monitors();
             return 0;
 
+        case WM_SETTINGCHANGE:
+            // Taskbar moved/resized or auto-hide toggled: refresh cached work areas
+            if (wparam == SPI_SETWORKAREA) {
+                zones_refresh_monitors();
+            }
+            break;
+
         case WM_QUERYENDSESSION:
             return TRUE;
 

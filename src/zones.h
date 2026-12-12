@@ -101,4 +101,9 @@ void zones_on_window_foreground(HWND hwnd);
 
 void restore_all_windows(void);
 
+// Show windows that a previous WMStack process hid but never restored (it was killed or lost
+// power). Reads and deletes %APPDATA%\wmstack\hidden-windows.bin. Returns how many were shown.
+// Call only after the single-instance check, before any window is arranged.
+size_t zones_recover_orphaned_windows(void);
+
 #endif // WMSTACK_ZONES_H

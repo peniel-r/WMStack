@@ -37,9 +37,16 @@ typedef enum HotkeyAction : int {
     ACTION_SNAP_ZONE_2  = 13,
     ACTION_SNAP_ZONE_3  = 14,
     ACTION_SNAP_ZONE_4  = 15,
-    ACTION_QUIT         = 16,
-    ACTION_COUNT        = 17
+    ACTION_SNAP_ZONE_5  = 16,
+    ACTION_SNAP_ZONE_6  = 17,
+    ACTION_SNAP_ZONE_7  = 18,
+    ACTION_SNAP_ZONE_8  = 19,
+    ACTION_QUIT         = 20,
+    ACTION_COUNT        = 21
 } HotkeyAction;
+
+static_assert(ACTION_SNAP_ZONE_8 - ACTION_SNAP_ZONE_1 + 1 == CONFIG_MAX_ZONES,
+              "one snap_zone_N action per zone");
 
 typedef struct {
     UINT modifiers; // Bitmask of MOD_WIN | MOD_ALT | MOD_CONTROL | MOD_SHIFT
@@ -120,6 +127,7 @@ typedef struct {
 
 void config_set_defaults(WMStackConfig *cfg);
 bool config_parse_keychord(const char *str, KeyChord *out_chord);
+const char *config_action_name(HotkeyAction action); // TOML key, e.g. "cycle_layout"
 bool config_load(const wchar_t *explicit_path, WMStackConfig *out_cfg, char *err_buf, size_t err_cap);
 
 const WMStackConfig *config_get(void);

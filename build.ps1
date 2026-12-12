@@ -4,7 +4,8 @@
 .PARAMETER Release
     Build and validate a release zip and SHA256 file in dist.
 .PARAMETER Install
-    Build the release package (as -Release) and install it by running install.ps1 from the staged package.
+    Build the release package (as -Release) and copy it to -InstallDir, add that folder to the
+    user PATH and create a Start menu shortcut.
 .PARAMETER InstallDir
     Install location for -Install. Defaults to %LOCALAPPDATA%\Programs\wmstack.
 .PARAMETER NoPath

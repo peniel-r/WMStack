@@ -65,21 +65,66 @@ static void unregister_all_hotkeys(void) {
     }
 }
 
+// Bare Win+Arrow is always owned by Windows Snap, so RegisterHotKey failing there is expected
+// and not worth a notification. The low-level hook still handles it normally.
+static bool is_reserved_win_arrow(KeyChord kc) {
+    return kc.modifiers == MOD_WIN &&
+           (kc.vk == VK_LEFT || kc.vk == VK_RIGHT || kc.vk == VK_UP || kc.vk == VK_DOWN);
+}
+
 // Register non-conflicting fallback hotkeys from TOML so keybindings like quit/layout
 // continue working even when an elevated (UAC Admin) window has foreground focus.
-static void register_fallback_hotkeys(const WMStackConfig *cfg) {
+// Writes a comma-separated list of unexpected failures to `failed` (empty if none).
+static void register_fallback_hotkeys(const WMStackConfig *cfg, wchar_t *failed, size_t failed_cap) {
     unregister_all_hotkeys();
+    if (failed != nullptr && failed_cap > 0) {
+        failed[0] = L'\0';
+    }
     if (cfg == nullptr) {
         return;
     }
 
+    size_t used      = 0;
+    bool   list_full = false;
     for (int i = 1; i < (int)ACTION_COUNT; i++) {
         KeyChord kc = cfg->keybindings[i];
         if (!kc.bound || kc.vk == 0) {
             continue;
         }
-        RegisterHotKey(nullptr, i, kc.modifiers | MOD_NOREPEAT, kc.vk);
+        if (RegisterHotKey(nullptr, i, kc.modifiers | MOD_NOREPEAT, kc.vk)) {
+            continue;
+        }
+        DWORD err = GetLastError();
+
+        const char *name = config_action_name((HotkeyAction)i);
+        wchar_t line[128] = {};
+        swprintf(line, 128, L"WMStack: fallback hotkey for %hs not registered (error %lu)\n",
+                 name, err);
+        OutputDebugStringW(line);
+
+        if (failed == nullptr || list_full || is_reserved_win_arrow(kc)) {
+            continue;
+        }
+        int n = swprintf(failed + used, failed_cap - used, L"%ls%hs", used > 0 ? L", " : L"", name);
+        if (n < 0) {
+            failed[used] = L'\0'; // List full; keep what fits but keep registering
+            list_full    = true;
+            continue;
+        }
+        used += (size_t)n;
     }
+}
+
+static void notify_hotkey_failures(const wchar_t *failed) {
+    if (failed == nullptr || failed[0] == L'\0') {
+        return;
+    }
+    wchar_t msg[256] = {};
+    swprintf(msg, 256,
+             L"In use by Windows or another app: %ls. "
+             L"These still work, except while an administrator window is focused.",
+             failed);
+    tray_notify(L"WMStack: some shortcuts are limited", msg, true);
 }
 
 static void reload_config_live(void) {
@@ -99,10 +144,15 @@ static void reload_config_live(void) {
     zones_apply_config(&next_cfg, false);
     hooks_set_drag_modifier(next_cfg.drag_modifier_vk);
     hooks_set_override_windows_snap(g_cli_keep_win_snap ? false : next_cfg.override_windows_snap);
-    register_fallback_hotkeys(&next_cfg);
+    wchar_t failed[160] = {};
+    register_fallback_hotkeys(&next_cfg, failed, 160);
     overlay_invalidate_cache();
 
-    tray_notify(L"WMStack", L"Configuration reloaded from wmstack.toml.", false);
+    if (failed[0] != L'\0') {
+        notify_hotkey_failures(failed);
+    } else {
+        tray_notify(L"WMStack", L"Configuration reloaded from wmstack.toml.", false);
+    }
 }
 
 static void handle_hotkey(WPARAM action_id) {
@@ -162,7 +212,11 @@ static void handle_hotkey(WPARAM action_id) {
         case ACTION_SNAP_ZONE_1:
         case ACTION_SNAP_ZONE_2:
         case ACTION_SNAP_ZONE_3:
-        case ACTION_SNAP_ZONE_4: {
+        case ACTION_SNAP_ZONE_4:
+        case ACTION_SNAP_ZONE_5:
+        case ACTION_SNAP_ZONE_6:
+        case ACTION_SNAP_ZONE_7:
+        case ACTION_SNAP_ZONE_8: {
             size_t idx    = (size_t)((int)action_id - (int)ACTION_SNAP_ZONE_1);
             HMONITOR hmon = zones_get_target_monitor(active);
             zones_add_window(hmon, idx, active);
@@ -198,7 +252,7 @@ static void print_help(const WMStackConfig *cfg) {
         "  Win + Arrow Keys    : Move focused window between zones\n"
         "  Win + Alt + Arrows  : Select zone (2px accent border) & focus its active window\n"
         "  Win + PgUp / PgDn   : Cycle stacked windows in active/selected zone\n"
-        "  Win + Alt + 1..4    : Snap focused window directly into Zone 1..4\n"
+        "  Win + Alt + 1..8    : Snap focused window directly into Zone 1..8\n"
         "  Win + Alt + L       : Cycle preset & custom TOML layouts & re-snap\n"
         "  Win + Alt + Q       : Restore hidden windows + Windows Snap and quit\n"
         "Options:\n"
@@ -275,6 +329,9 @@ int main(int argc, char *argv[]) {
     SetConsoleCtrlHandler(console_ctrl_handler, TRUE);
     atexit(atexit_restore_handler);
 
+    // Must run before auto-arrange, which only considers visible windows
+    size_t recovered = zones_recover_orphaned_windows();
+
     zones_init();
 
     HINSTANCE hinst = GetModuleHandleW(nullptr);
@@ -304,7 +361,8 @@ int main(int argc, char *argv[]) {
         return 1;
     }
 
-    register_fallback_hotkeys(&cfg);
+    wchar_t hotkey_failures[160] = {};
+    register_fallback_hotkeys(&cfg, hotkey_failures, 160);
 
     // Ensure selection border is shown on the active monitor's selected zone
     if (!zones_get_selected_zone(nullptr, nullptr, nullptr)) {
@@ -318,6 +376,13 @@ int main(int argc, char *argv[]) {
         MultiByteToWideChar(CP_UTF8, 0, cfg_err, -1, werr, 256);
         werr[255] = L'\0';
         tray_notify(L"WMStack Config Warning (using defaults)", werr, true);
+    } else if (recovered > 0) {
+        wchar_t msg[128] = {};
+        swprintf(msg, 128, L"Showed %zu window%ls left hidden when WMStack last stopped unexpectedly.",
+                 recovered, recovered == 1 ? L"" : L"s");
+        tray_notify(L"WMStack", msg, false);
+    } else {
+        notify_hotkey_failures(hotkey_failures);
     }
 
     MSG msg = {};

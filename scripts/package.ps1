@@ -26,10 +26,10 @@ $zig = Resolve-WMStackZig -Project $project -ZigPath $ZigPath
 New-Item -ItemType Directory -Path $OutputDir -Force | Out-Null
 $stage = Join-Path $OutputDir ('.wmstack-stage-' + [guid]::NewGuid().ToString('N'))
 try {
-    $args = @('build', '-Drelease=true', "-Doptimize=$Optimize", "-Dsanitize=$($Sanitize.ToString().ToLowerInvariant())", '--prefix', $stage)
-    if ($Target) { $args += "-Dtarget=$Target" }
+    $buildArgs = @('build', '-Drelease=true', "-Doptimize=$Optimize", "-Dsanitize=$($Sanitize.ToString().ToLowerInvariant())", '--prefix', $stage)
+    if ($Target) { $buildArgs += "-Dtarget=$Target" }
     Write-Host '==> Zig build (release)' -ForegroundColor Cyan
-    & $zig @args
+    & $zig @buildArgs
     if ($LASTEXITCODE -ne 0) { throw "zig build failed ($LASTEXITCODE)." }
     $version = ([regex]::Match((Get-Content build.zig.zon -Raw), '\.version\s*=\s*"([^"]+)"')).Groups[1].Value
     $arch = if ($Target -match '^aarch64') { 'aarch64' } else { 'x86_64' }
@@ -39,6 +39,9 @@ try {
     Copy-Item (Join-Path $stage 'bin/wmstack.exe') $pkg
     Set-Content (Join-Path $pkg 'VERSION') $version
     foreach ($f in 'README.md', 'LICENSE') { Copy-Item $f $pkg }
+    # Example config (installed by zig build) and third-party licenses
+    Copy-Item (Join-Path $stage 'wmstack.example.toml') $pkg
+    Copy-Item (Join-Path $stage 'licenses') $pkg -Recurse
     $zip = Join-Path $OutputDir "$name.zip"
     Remove-Item $zip -ErrorAction Ignore
     Compress-Archive -Path $pkg -DestinationPath $zip
@@ -51,7 +54,26 @@ try {
         Copy-Item (Join-Path $pkg '*') $dest -Recurse -Force
         if (-not $NoPath) {
             $p = [Environment]::GetEnvironmentVariable('Path', 'User')
-            if (($p -split ';') -notcontains $dest) { [Environment]::SetEnvironmentVariable('Path', "$p;$dest", 'User') }
+            if (($p -split ';') -notcontains $dest) {
+                $newPath = if ([string]::IsNullOrEmpty($p)) { $dest } else { "$($p.TrimEnd(';'));$dest" }
+                [Environment]::SetEnvironmentVariable('Path', $newPath, 'User')
+                Write-Host "==> Added $dest to user PATH" -ForegroundColor Green
+            }
+        }
+        if (-not $NoShortcut) {
+            $programs = [Environment]::GetFolderPath('Programs')
+            $lnk = Join-Path $programs 'WMStack.lnk'
+            $shell = New-Object -ComObject WScript.Shell
+            try {
+                $shortcut = $shell.CreateShortcut($lnk)
+                $shortcut.TargetPath = Join-Path $dest 'wmstack.exe'
+                $shortcut.WorkingDirectory = $dest
+                $shortcut.Description = 'WMStack zone-based stacking window manager'
+                $shortcut.Save()
+            } finally {
+                [void][Runtime.InteropServices.Marshal]::ReleaseComObject($shell)
+            }
+            Write-Host "==> Created Start menu shortcut $lnk" -ForegroundColor Green
         }
         Write-Host "==> Installed to $dest" -ForegroundColor Green
     }

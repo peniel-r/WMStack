@@ -264,6 +264,9 @@ static void handle_movesize_start(HWND hwnd) {
 
     stop_drag_tracking();
 
+    // Refresh cached monitor work areas once per drag instead of on every 16ms poll
+    zones_refresh_monitors();
+
     g_drag_hwnd      = hwnd;
     g_is_dragging    = true;
     g_saw_mouse_down = is_any_mouse_button_down();

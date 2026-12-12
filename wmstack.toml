@@ -69,6 +69,10 @@ snap_zone_1  = "Win+Alt+1"
 snap_zone_2  = "Win+Alt+2"
 snap_zone_3  = "Win+Alt+3"
 snap_zone_4  = "Win+Alt+4"
+snap_zone_5  = "Win+Alt+5"
+snap_zone_6  = "Win+Alt+6"
+snap_zone_7  = "Win+Alt+7"
+snap_zone_8  = "Win+Alt+8"
 quit         = "Win+Alt+Q"
 
 [exclusions]

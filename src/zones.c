@@ -119,6 +119,196 @@ static HMONITOR     g_selected_hmon                     = nullptr;
 static size_t       g_selected_zone_idx                 = 0;
 static bool         g_has_selection                     = false;
 
+// ---------------------------------------------------------------------------
+// Hidden-window journal
+//
+// Stacked windows are hidden with SW_HIDE, which also removes them from the taskbar and
+// Alt+Tab. The crash handlers show them again, but nothing runs if WMStack is killed
+// (Task Manager, power loss). Every window WMStack hides is therefore recorded in
+// %APPDATA%\wmstack\hidden-windows.bin, and the next run shows any that are still hidden.
+// ---------------------------------------------------------------------------
+
+constexpr size_t   MAX_HIDDEN        = 1024;
+constexpr uint32_t JOURNAL_MAGIC     = 0x48534D57u; // 'WMSH'
+constexpr uint32_t JOURNAL_VERSION   = 1;
+constexpr size_t   JOURNAL_CLASS_LEN = 64;
+
+typedef struct {
+    uint32_t magic;
+    uint32_t version;
+    uint32_t count;
+    uint32_t reserved;
+} JournalHeader;
+
+typedef struct {
+    uint64_t hwnd;
+    uint32_t pid;
+    uint32_t reserved;
+    wchar_t  class_name[JOURNAL_CLASS_LEN];
+} JournalEntry;
+
+static JournalEntry g_hidden[MAX_HIDDEN] = {};
+static size_t       g_hidden_count       = 0;
+
+static bool journal_path(wchar_t *out, size_t cap, bool create_dir) {
+    wchar_t appdata[MAX_PATH] = {};
+    DWORD len = GetEnvironmentVariableW(L"APPDATA", appdata, MAX_PATH);
+    if (len == 0 || len >= MAX_PATH) {
+        return false;
+    }
+    if (create_dir) {
+        wchar_t dir[MAX_PATH] = {};
+        if (swprintf(dir, MAX_PATH, L"%ls\\wmstack", appdata) < 0) {
+            return false;
+        }
+        CreateDirectoryW(dir, nullptr); // Fails harmlessly if it already exists
+    }
+    return swprintf(out, cap, L"%ls\\wmstack\\hidden-windows.bin", appdata) > 0;
+}
+
+static void journal_save(void) {
+    wchar_t path[MAX_PATH] = {};
+    if (!journal_path(path, MAX_PATH, g_hidden_count > 0)) {
+        return;
+    }
+
+    // Drop entries for windows that no longer exist
+    size_t write = 0;
+    for (size_t i = 0; i < g_hidden_count; i++) {
+        if (IsWindow((HWND)(uintptr_t)g_hidden[i].hwnd)) {
+            g_hidden[write++] = g_hidden[i];
+        }
+    }
+    g_hidden_count = write;
+
+    if (g_hidden_count == 0) {
+        DeleteFileW(path);
+        return;
+    }
+
+    // Write to a temp file and rename it over the journal so a crash never leaves a torn file
+    wchar_t tmp[MAX_PATH] = {};
+    if (swprintf(tmp, MAX_PATH, L"%ls.tmp", path) < 0) {
+        return;
+    }
+    HANDLE f = CreateFileW(tmp, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                           FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (f == INVALID_HANDLE_VALUE) {
+        return;
+    }
+
+    JournalHeader hdr = {
+        .magic   = JOURNAL_MAGIC,
+        .version = JOURNAL_VERSION,
+        .count   = (uint32_t)g_hidden_count,
+    };
+    DWORD bytes = 0;
+    DWORD body  = (DWORD)(g_hidden_count * sizeof(JournalEntry));
+    bool ok = WriteFile(f, &hdr, sizeof(hdr), &bytes, nullptr) && bytes == sizeof(hdr) &&
+              WriteFile(f, g_hidden, body, &bytes, nullptr) && bytes == body;
+    CloseHandle(f);
+
+    if (!ok || !MoveFileExW(tmp, path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        DeleteFileW(tmp);
+    }
+}
+
+static void hidden_track(HWND hwnd) {
+    uint64_t key = (uint64_t)(uintptr_t)hwnd;
+    for (size_t i = 0; i < g_hidden_count; i++) {
+        if (g_hidden[i].hwnd == key) {
+            return;
+        }
+    }
+    if (g_hidden_count >= MAX_HIDDEN) {
+        return;
+    }
+
+    JournalEntry *e = &g_hidden[g_hidden_count++];
+    *e = (JournalEntry){ .hwnd = key };
+    DWORD pid = 0;
+    GetWindowThreadProcessId(hwnd, &pid);
+    e->pid = pid;
+    GetClassNameW(hwnd, e->class_name, (int)JOURNAL_CLASS_LEN);
+    journal_save();
+}
+
+static void hidden_untrack(HWND hwnd) {
+    uint64_t key = (uint64_t)(uintptr_t)hwnd;
+    for (size_t i = 0; i < g_hidden_count; i++) {
+        if (g_hidden[i].hwnd == key) {
+            g_hidden[i] = g_hidden[--g_hidden_count];
+            journal_save();
+            return;
+        }
+    }
+}
+
+static void stack_hide(HWND hwnd) {
+    if (hwnd == nullptr || !IsWindow(hwnd)) {
+        return;
+    }
+    // Record before hiding so the window is never hidden without a journal entry
+    hidden_track(hwnd);
+    ShowWindow(hwnd, SW_HIDE);
+}
+
+static void stack_show(HWND hwnd, int show_cmd) {
+    if (hwnd == nullptr) {
+        return;
+    }
+    ShowWindow(hwnd, show_cmd);
+    hidden_untrack(hwnd);
+}
+
+size_t zones_recover_orphaned_windows(void) {
+    wchar_t path[MAX_PATH] = {};
+    if (!journal_path(path, MAX_PATH, false)) {
+        return 0;
+    }
+
+    HANDLE f = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                           FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (f == INVALID_HANDLE_VALUE) {
+        return 0;
+    }
+
+    size_t restored   = 0;
+    JournalHeader hdr = {};
+    DWORD bytes       = 0;
+    if (ReadFile(f, &hdr, sizeof(hdr), &bytes, nullptr) && bytes == sizeof(hdr) &&
+        hdr.magic == JOURNAL_MAGIC && hdr.version == JOURNAL_VERSION && hdr.count <= MAX_HIDDEN) {
+        for (uint32_t i = 0; i < hdr.count; i++) {
+            JournalEntry e = {};
+            if (!ReadFile(f, &e, sizeof(e), &bytes, nullptr) || bytes != sizeof(e)) {
+                break;
+            }
+            e.class_name[JOURNAL_CLASS_LEN - 1] = L'\0';
+
+            HWND hwnd = (HWND)(uintptr_t)e.hwnd;
+            if (!IsWindow(hwnd) || IsWindowVisible(hwnd)) {
+                continue;
+            }
+
+            // Window handles are recycled: only touch the window if it is still the same one
+            DWORD pid = 0;
+            GetWindowThreadProcessId(hwnd, &pid);
+            wchar_t cls[JOURNAL_CLASS_LEN] = {};
+            GetClassNameW(hwnd, cls, (int)JOURNAL_CLASS_LEN);
+            if (pid != e.pid || wcscmp(cls, e.class_name) != 0) {
+                continue;
+            }
+
+            ShowWindow(hwnd, SW_SHOWNA);
+            restored++;
+        }
+    }
+
+    CloseHandle(f);
+    DeleteFileW(path);
+    return restored;
+}
+
 static void apply_layout_geometry(MonitorZones *mon, LayoutId layout) {
     if (g_layout_count == 0) {
         init_builtin_layouts(UNIWINDOW_PADDING_PX);
@@ -172,7 +362,7 @@ static void prune_dead_windows(MonitorZones *mon, size_t zone_idx, bool reveal_o
 
     if (active_died && reveal_on_active_loss) {
         HWND next = z->windows[z->active_idx];
-        ShowWindow(next, SW_SHOW);
+        stack_show(next, SW_SHOW);
         zones_snap_window(next, mon->handle, z->rect);
     }
 }
@@ -241,7 +431,7 @@ void zones_refresh_monitors(void) {
                 ZoneStack *z = &g_monitors[i].zones[z_idx];
                 for (size_t w_idx = 0; w_idx < z->count; w_idx++) {
                     if (z->windows[w_idx] != nullptr && IsWindow(z->windows[w_idx])) {
-                        ShowWindow(z->windows[w_idx], SW_SHOW);
+                        stack_show(z->windows[w_idx], SW_SHOW);
                     }
                 }
                 z->count      = 0;
@@ -279,7 +469,7 @@ static void release_excluded_windows(void) {
                     z->windows[write++] = h;
                 } else {
                     if (h != nullptr && IsWindow(h)) {
-                        ShowWindow(h, SW_SHOW);
+                        stack_show(h, SW_SHOW);
                     }
                     if (i == old_active) {
                         active_removed = true;
@@ -299,7 +489,7 @@ static void release_excluded_windows(void) {
                 z->active_idx = new_active;
                 if (active_removed) {
                     HWND next = z->windows[z->active_idx];
-                    ShowWindow(next, SW_SHOW);
+                    stack_show(next, SW_SHOW);
                     zones_snap_window(next, mon->handle, z->rect);
                 }
             }
@@ -560,12 +750,8 @@ MonitorZones *zones_get_monitor(HMONITOR hmon) {
 
     for (size_t i = 0; i < g_monitor_count; i++) {
         if (g_monitors[i].connected && g_monitors[i].handle == hmon) {
-            // Keep work area fresh in case taskbar auto-hide/size changed
-            MONITORINFO mi = { .cbSize = sizeof(MONITORINFO) };
-            if (GetMonitorInfoW(hmon, &mi)) {
-                g_monitors[i].monitor_area = mi.rcMonitor;
-                g_monitors[i].work_area    = mi.rcWork;
-            }
+            // Work areas are cached; zones_refresh_monitors() updates them on
+            // WM_DISPLAYCHANGE, WM_SETTINGCHANGE(SPI_SETWORKAREA) and drag start.
             return &g_monitors[i];
         }
     }
@@ -755,11 +941,15 @@ bool zones_snap_window(HWND hwnd, HMONITOR hmon, Zone zone) {
         target_h += border_top  + border_bottom;
     }
 
-    return SetWindowPos(
+    bool placed = SetWindowPos(
         hwnd, HWND_TOP,
         target_x, target_y, target_w, target_h,
         SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW
     ) != 0;
+
+    // SWP_SHOWWINDOW makes the window visible, so it is no longer hidden by WMStack
+    hidden_untrack(hwnd);
+    return placed;
 }
 
 static bool remove_window_from_all_zones_ex(HWND hwnd, bool focus_replacement) {
@@ -800,7 +990,7 @@ static bool remove_window_from_all_zones_ex(HWND hwnd, bool focus_replacement) {
                         }
                         if (was_active) {
                             HWND next = z->windows[z->active_idx];
-                            ShowWindow(next, SW_SHOW);
+                            stack_show(next, SW_SHOW);
                             zones_snap_window(next, mon->handle, z->rect);
                             if (focus_replacement) {
                                 SetForegroundWindow(next);
@@ -852,7 +1042,7 @@ void zones_add_window(HMONITOR hmon, size_t zone_idx, HWND hwnd) {
     if (target_zone->count > 0) {
         HWND prev = target_zone->windows[target_zone->active_idx];
         if (prev != nullptr && IsWindow(prev) && prev != hwnd) {
-            ShowWindow(prev, SW_HIDE);
+            stack_hide(prev);
         }
     }
 
@@ -1101,7 +1291,7 @@ void zones_select_direction(int dx, int dy) {
     if (z->count > 0) {
         HWND active = z->windows[z->active_idx];
         if (active != nullptr && IsWindow(active)) {
-            ShowWindow(active, SW_SHOW);
+            stack_show(active, SW_SHOW);
             SetForegroundWindow(active);
         }
     }
@@ -1156,7 +1346,7 @@ void zones_cycle_stack(HMONITOR hmon, size_t zone_idx, int delta) {
     ZoneStack *z = &mon->zones[zone_idx];
     if (z->count <= 1) {
         if (z->count == 1) {
-            ShowWindow(z->windows[0], SW_SHOW);
+            stack_show(z->windows[0], SW_SHOW);
             SetForegroundWindow(z->windows[0]);
         }
         return;
@@ -1164,7 +1354,7 @@ void zones_cycle_stack(HMONITOR hmon, size_t zone_idx, int delta) {
 
     HWND current = z->windows[z->active_idx];
     if (current != nullptr && IsWindow(current)) {
-        ShowWindow(current, SW_HIDE);
+        stack_hide(current);
     }
 
     if (delta >= 0) {
@@ -1175,7 +1365,7 @@ void zones_cycle_stack(HMONITOR hmon, size_t zone_idx, int delta) {
 
     HWND next = z->windows[z->active_idx];
     zones_snap_window(next, mon->handle, z->rect);
-    ShowWindow(next, SW_SHOW);
+    stack_show(next, SW_SHOW);
     SetForegroundWindow(next);
     zones_set_selected_zone(mon->handle, zone_idx);
 }
@@ -1278,10 +1468,10 @@ void zones_arrange_existing_windows(HMONITOR target_hmon) {
         if (was_empty) {
             z->active_idx = 0;
             zones_snap_window(hwnd, mon->handle, z->rect);
-            ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            stack_show(hwnd, SW_SHOWNOACTIVATE);
         } else {
             // Higher Z-order window is already active in this zone; stack behind it
-            ShowWindow(hwnd, SW_HIDE);
+            stack_hide(hwnd);
         }
     }
 
@@ -1334,11 +1524,11 @@ LayoutId zones_set_layout(HMONITOR hmon, LayoutId next_layout) {
                     if (dest_was_empty || w == fg_hwnd) {
                         dest->active_idx = new_idx;
                     } else {
-                        ShowWindow(w, SW_HIDE);
+                        stack_hide(w);
                     }
                 } else {
                     // Never strand overflow windows hidden
-                    ShowWindow(w, SW_SHOW);
+                    stack_show(w, SW_SHOW);
                 }
             }
             src->count      = 0;
@@ -1393,13 +1583,13 @@ LayoutId zones_set_layout(HMONITOR hmon, LayoutId next_layout) {
 
         for (size_t i = 0; i < z->count; i++) {
             if (i != z->active_idx) {
-                ShowWindow(z->windows[i], SW_HIDE);
+                stack_hide(z->windows[i]);
             }
         }
 
         HWND active = z->windows[z->active_idx];
         zones_snap_window(active, mon->handle, z->rect);
-        ShowWindow(active, SW_SHOW);
+        stack_show(active, SW_SHOW);
     }
 
     // Also arrange any newly opened untracked windows on this monitor
@@ -1421,6 +1611,7 @@ LayoutId zones_cycle_layout(HMONITOR hmon) {
 
 void zones_on_window_destroyed(HWND hwnd) {
     remove_window_from_all_zones_ex(hwnd, true);
+    hidden_untrack(hwnd);
 }
 
 void zones_on_window_foreground(HWND hwnd) {
@@ -1448,12 +1639,12 @@ void zones_on_window_foreground(HWND hwnd) {
                     if (z->active_idx != i) {
                         HWND prev = z->windows[z->active_idx];
                         if (prev != nullptr && prev != hwnd && IsWindow(prev)) {
-                            ShowWindow(prev, SW_HIDE);
+                            stack_hide(prev);
                         }
                         z->active_idx = i;
                     }
                     if (!IsWindowVisible(hwnd)) {
-                        ShowWindow(hwnd, SW_SHOW);
+                        stack_show(hwnd, SW_SHOW);
                     }
                     zones_set_selected_zone(mon->handle, z_idx);
                     return;
@@ -1478,4 +1669,14 @@ void restore_all_windows(void) {
             }
         }
     }
+
+    // Also show anything hidden that is no longer in a stack, then clear the journal once
+    for (size_t i = 0; i < g_hidden_count; i++) {
+        HWND h = (HWND)(uintptr_t)g_hidden[i].hwnd;
+        if (IsWindow(h) && !IsWindowVisible(h)) {
+            ShowWindow(h, SW_SHOW);
+        }
+    }
+    g_hidden_count = 0;
+    journal_save();
 }

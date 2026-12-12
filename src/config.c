@@ -64,7 +64,11 @@ static const char *DEFAULT_TOML_TEMPLATE =
     "snap_zone_2  = \"Win+Alt+2\"\n"
     "snap_zone_3  = \"Win+Alt+3\"\n"
     "snap_zone_4  = \"Win+Alt+4\"\n"
-    "quit         = \"Win+Alt+Q\"\n"
+    "snap_zone_5  = \"Win+Alt+5\"\n"
+    "snap_zone_6  = \"Win+Alt+6\"\n"
+    "snap_zone_7  = \"Win+Alt+7\"\n"
+    "snap_zone_8  = \"Win+Alt+8\"\n"
+    "quit        = \"Win+Alt+Q\"\n"
     "\n"
     "[exclusions]\n"
     "# Automatically exclude Windows dialogs, popups, tooltips, and flyouts\n"
@@ -464,6 +468,10 @@ void config_set_defaults(WMStackConfig *cfg) {
     cfg->keybindings[ACTION_SNAP_ZONE_2]  = (KeyChord){ MOD_WIN | MOD_ALT, '2',      true };
     cfg->keybindings[ACTION_SNAP_ZONE_3]  = (KeyChord){ MOD_WIN | MOD_ALT, '3',      true };
     cfg->keybindings[ACTION_SNAP_ZONE_4]  = (KeyChord){ MOD_WIN | MOD_ALT, '4',      true };
+    cfg->keybindings[ACTION_SNAP_ZONE_5]  = (KeyChord){ MOD_WIN | MOD_ALT, '5',      true };
+    cfg->keybindings[ACTION_SNAP_ZONE_6]  = (KeyChord){ MOD_WIN | MOD_ALT, '6',      true };
+    cfg->keybindings[ACTION_SNAP_ZONE_7]  = (KeyChord){ MOD_WIN | MOD_ALT, '7',      true };
+    cfg->keybindings[ACTION_SNAP_ZONE_8]  = (KeyChord){ MOD_WIN | MOD_ALT, '8',      true };
     cfg->keybindings[ACTION_QUIT]         = (KeyChord){ MOD_WIN | MOD_ALT, 'Q',      true };
 }
 
@@ -665,37 +673,53 @@ static void parse_exclusions_section(toml_datum_t root, WMStackConfig *cfg) {
     );
 }
 
+typedef struct {
+    const char  *key;
+    HotkeyAction action;
+} KeybindingEntry;
+
+static const KeybindingEntry g_keybinding_map[] = {
+    { "keybindings.move_left",    ACTION_MOVE_LEFT    },
+    { "keybindings.move_right",   ACTION_MOVE_RIGHT   },
+    { "keybindings.move_up",      ACTION_MOVE_UP      },
+    { "keybindings.move_down",    ACTION_MOVE_DOWN    },
+    { "keybindings.select_left",  ACTION_SELECT_LEFT  },
+    { "keybindings.select_right", ACTION_SELECT_RIGHT },
+    { "keybindings.select_up",    ACTION_SELECT_UP    },
+    { "keybindings.select_down",  ACTION_SELECT_DOWN  },
+    { "keybindings.cycle_prev",   ACTION_CYCLE_PREV   },
+    { "keybindings.cycle_next",   ACTION_CYCLE_NEXT   },
+    { "keybindings.cycle_layout", ACTION_CYCLE_LAYOUT },
+    { "keybindings.snap_zone_1",  ACTION_SNAP_ZONE_1  },
+    { "keybindings.snap_zone_2",  ACTION_SNAP_ZONE_2  },
+    { "keybindings.snap_zone_3",  ACTION_SNAP_ZONE_3  },
+    { "keybindings.snap_zone_4",  ACTION_SNAP_ZONE_4  },
+    { "keybindings.snap_zone_5",  ACTION_SNAP_ZONE_5  },
+    { "keybindings.snap_zone_6",  ACTION_SNAP_ZONE_6  },
+    { "keybindings.snap_zone_7",  ACTION_SNAP_ZONE_7  },
+    { "keybindings.snap_zone_8",  ACTION_SNAP_ZONE_8  },
+    { "keybindings.quit",         ACTION_QUIT         },
+};
+
+constexpr size_t KEYBINDING_MAP_COUNT = sizeof(g_keybinding_map) / sizeof(g_keybinding_map[0]);
+static_assert(KEYBINDING_MAP_COUNT == ACTION_COUNT - 1, "every HotkeyAction needs a TOML key");
+
+const char *config_action_name(HotkeyAction action) {
+    for (size_t i = 0; i < KEYBINDING_MAP_COUNT; i++) {
+        if (g_keybinding_map[i].action == action) {
+            return g_keybinding_map[i].key + sizeof("keybindings.") - 1;
+        }
+    }
+    return "unknown";
+}
+
 static void parse_keybindings_section(toml_datum_t root, WMStackConfig *cfg) {
-    typedef struct {
-        const char  *key;
-        HotkeyAction action;
-    } KeybindingEntry;
-
-    static const KeybindingEntry map[] = {
-        { "keybindings.move_left",    ACTION_MOVE_LEFT    },
-        { "keybindings.move_right",   ACTION_MOVE_RIGHT   },
-        { "keybindings.move_up",      ACTION_MOVE_UP      },
-        { "keybindings.move_down",    ACTION_MOVE_DOWN    },
-        { "keybindings.select_left",  ACTION_SELECT_LEFT  },
-        { "keybindings.select_right", ACTION_SELECT_RIGHT },
-        { "keybindings.select_up",    ACTION_SELECT_UP    },
-        { "keybindings.select_down",  ACTION_SELECT_DOWN  },
-        { "keybindings.cycle_prev",   ACTION_CYCLE_PREV   },
-        { "keybindings.cycle_next",   ACTION_CYCLE_NEXT   },
-        { "keybindings.cycle_layout", ACTION_CYCLE_LAYOUT },
-        { "keybindings.snap_zone_1",  ACTION_SNAP_ZONE_1  },
-        { "keybindings.snap_zone_2",  ACTION_SNAP_ZONE_2  },
-        { "keybindings.snap_zone_3",  ACTION_SNAP_ZONE_3  },
-        { "keybindings.snap_zone_4",  ACTION_SNAP_ZONE_4  },
-        { "keybindings.quit",         ACTION_QUIT         },
-    };
-
-    for (size_t i = 0; i < sizeof(map) / sizeof(map[0]); i++) {
-        toml_datum_t d = toml_seek(root, map[i].key);
+    for (size_t i = 0; i < KEYBINDING_MAP_COUNT; i++) {
+        toml_datum_t d = toml_seek(root, g_keybinding_map[i].key);
         if (d.type == TOML_STRING && d.u.s != nullptr) {
             KeyChord parsed = {};
             if (config_parse_keychord(d.u.s, &parsed)) {
-                cfg->keybindings[map[i].action] = parsed;
+                cfg->keybindings[g_keybinding_map[i].action] = parsed;
             }
         }
     }
