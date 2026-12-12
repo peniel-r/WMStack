@@ -1,1 +1,322 @@
+<div align="center">
+
 # WMStack
+
+**A lightweight, zone-based stacking window manager for Windows 10/11 that lives in your system tray.**
+
+[![Platform](https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-0078D6?logo=windows&logoColor=white)](#requirements)
+[![Language](https://img.shields.io/badge/language-C23-A8B9CC?logo=c&logoColor=white)](src)
+[![Build](https://img.shields.io/badge/build-Zig%200.17.1-F7A41D?logo=zig&logoColor=white)](build.zig)
+[![Version](https://img.shields.io/badge/version-0.1.0-blue)](https://github.com/peniel-r/WMStack/releases)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
+
+[Features](#features) •
+[Installation](#installation) •
+[Usage](#usage) •
+[Configuration](#configuration) •
+[Building](#building-from-source) •
+[FAQ](#troubleshooting--faq)
+
+</div>
+
+---
+
+WMStack splits each monitor into **zones** using a layout (50/50, three columns, 2×2 grid, or one you define yourself).
+Every zone holds a **stack** of windows: one is shown and the rest stay hidden until you cycle to them.
+Hold <kbd>Shift</kbd> while dragging a window to see the zones and drop it into one, or do everything from the keyboard.
+
+It is a single native executable with no runtime dependencies. It runs from the system tray and is configured with one TOML file that you can reload while it runs.
+
+## Features
+
+- **Zone layouts per monitor**: five built-in layouts and up to 11 custom layouts with up to 8 zones each.
+- **Window stacks**: each zone holds up to 32 windows. Cycle through them with <kbd>Win</kbd>+<kbd>PgUp</kbd> / <kbd>PgDn</kbd>.
+- **Drag-to-zone overlay**: hold a modifier while dragging a window to see the zones on that monitor and drop the window into one.
+- **Keyboard driven**: move windows between zones, select zones, snap to a zone by number and switch layouts. Every binding can be changed.
+- **Multi-monitor and per-monitor DPI aware**: each monitor has its own layout. Windows on a monitor you unplug are shown again.
+- **Selection border**: a click-through border around the selected zone, in your Windows accent color or any color you choose.
+- **Gaps and padding**: gaps between zones and padding at the screen edges, in pixels or as a percentage.
+- **Auto-arrange**: on startup, layout change or config reload, existing windows are placed into zones.
+- **Exclusions**: dialogs and popups are ignored automatically. You can also exclude windows by process name, window class or title.
+- **Takes over Windows Snap** (optional): turns off Aero Snap and the Windows 11 Snap bar while WMStack runs and turns them back on when it exits.
+- **Safe exit**: hidden windows and Snap settings are restored on quit, crash, logoff or from the tray menu.
+- **Live reload**: edit `wmstack.toml` and choose **Reload Config** from the tray menu. A notification reports any errors.
+- **Start with Windows**: a tray menu option. No installer or service needed.
+
+## Requirements
+
+- Windows 10 or Windows 11 (x86_64)
+- To build from source: [Zig 0.17.1](https://ziglang.org/download/) and PowerShell 7+
+
+## Installation
+
+### Prebuilt release
+
+1. Download `wmstack-<version>-windows-x86_64.zip` from [Releases](https://github.com/peniel-r/WMStack/releases).
+2. Optionally check it against the `.sha256` file:
+   ```powershell
+   (Get-FileHash .\wmstack-0.1.0-windows-x86_64.zip -Algorithm SHA256).Hash
+   ```
+3. Extract it anywhere and run `wmstack.exe`. A WMStack icon appears in the system tray.
+4. Optionally turn on **Start with Windows** from the tray menu.
+
+### Build and install from source
+
+```powershell
+git clone https://github.com/peniel-r/WMStack.git
+cd WMStack
+pwsh -File ./build.ps1 -Install
+```
+
+This builds a release package and copies it to `%LOCALAPPDATA%\Programs\wmstack`, then adds that folder to your user `PATH` (use `-NoPath` to skip that step, or `-InstallDir <path>` to install somewhere else).
+
+## Usage
+
+### Default keybindings
+
+| Shortcut | Action |
+| --- | --- |
+| <kbd>Shift</kbd> + drag a window | Show the zone overlay on the cursor's monitor; drop to add the window to that zone's stack |
+| <kbd>Win</kbd> + <kbd>←</kbd> <kbd>→</kbd> <kbd>↑</kbd> <kbd>↓</kbd> | Move the focused window to the neighboring zone |
+| <kbd>Win</kbd> + <kbd>Alt</kbd> + <kbd>←</kbd> <kbd>→</kbd> <kbd>↑</kbd> <kbd>↓</kbd> | Select a neighboring zone and focus its active window |
+| <kbd>Win</kbd> + <kbd>PgUp</kbd> / <kbd>PgDn</kbd> | Cycle through the windows stacked in the current zone |
+| <kbd>Win</kbd> + <kbd>Alt</kbd> + <kbd>1</kbd> … <kbd>4</kbd> | Snap the focused window into zone 1–4 |
+| <kbd>Win</kbd> + <kbd>Alt</kbd> + <kbd>L</kbd> | Switch to the next layout on the active monitor and re-snap its windows |
+| <kbd>Win</kbd> + <kbd>Alt</kbd> + <kbd>Q</kbd> | Restore all hidden windows and Windows Snap, then quit |
+
+All of these can be changed in the [`[keybindings]`](#keybindings) section.
+
+### Built-in layouts
+
+| Config name | Display name | Zones |
+| --- | --- | --- |
+| `split_50_50` | 50/50 Split | Two equal columns |
+| `columns_3` | 3-Column | Three equal columns |
+| `main_60_40` | 60/40 Main + Stacked Side | A 60% main column and two stacked zones on the right |
+| `grid_2x2` | 2x2 Grid | Four equal quadrants |
+| `uniwindow` | Uniwindow | One padded full-screen zone |
+
+### Tray menu
+
+Right-click the tray icon for:
+
+- **Layout (Active Monitor)**: choose a layout for the monitor you are working on
+- **Override Windows Snap**: turn native Snap suppression on or off
+- **Start with Windows**: add or remove WMStack from `HKCU\...\Run`
+- **Open Config** / **Reload Config**
+- **Restore All Windows**: show every hidden window in every stack
+- **Exit WMStack**
+
+### Command-line options
+
+```text
+wmstack.exe [options]
+
+  --config <path>       Load a specific wmstack.toml
+  --keep-windows-snap   Do not disable native Windows Snap / Win+Arrows
+  --version, -v         Print the version and exit
+  --help,    -h         Print help (including the config path in use) and exit
+```
+
+Only one copy of WMStack runs at a time.
+
+## Configuration
+
+WMStack looks for `wmstack.toml` in these places, in order:
+
+1. The path given with `--config <path>`
+2. The folder that contains `wmstack.exe`
+3. `%APPDATA%\wmstack\wmstack.toml` (created with defaults on first run)
+4. `%USERPROFILE%\.config\wmstack\wmstack.toml`
+
+After editing it, choose **Reload Config** from the tray menu. The fully commented reference is [`wmstack.toml`](wmstack.toml). The sections below cover each part.
+
+<details>
+<summary><b><code>[general]</code></b></summary>
+
+```toml
+[general]
+default_layout        = "split_50_50"  # built-in name or a custom layout's `name`
+override_windows_snap = true           # disable Aero Snap + Win+Arrows while running
+auto_arrange          = true           # arrange existing windows on startup/layout change/reload
+uniwindow_padding_px  = 20             # 0..400, used when [spacing].edge_padding is "0px"
+drag_modifier         = "shift"        # "shift" | "ctrl" | "alt"
+```
+</details>
+
+<details>
+<summary><b><code>[spacing]</code></b></summary>
+
+```toml
+[spacing]
+zone_gap_px  = 8      # 0..200, gap between adjacent zones
+edge_padding = "0px"  # "12px" / 12 (0..500) or "2%" (0..45%)
+```
+</details>
+
+<details>
+<summary><b><code>[selection_border]</code></b></summary>
+
+```toml
+[selection_border]
+enabled      = true
+thickness_px = 2         # 1..16
+color        = "accent"  # "accent" / "system" or "#RRGGBB"
+alpha        = 255       # 0..255
+```
+</details>
+
+<details id="keybindings">
+<summary><b><code>[keybindings]</code></b></summary>
+
+Format: `Modifier+...+Key`. Use `"none"` or `""` to remove a binding.
+
+- **Modifiers:** `Win` (`Super`/`Meta`), `Alt`, `Ctrl` (`Control`), `Shift`
+- **Keys:** `A`–`Z`, `0`–`9`, `F1`–`F24`, arrow keys, `PgUp`, `PgDn`, `Home`, `End`, `Insert`, `Delete`, `Space`, `Tab`, `Enter`, `Escape`, `Backspace` and the punctuation keys `` [ ] ; ' , . / \ - = ` ``
+
+```toml
+[keybindings]
+move_left    = "Win+Left"
+move_right   = "Win+Right"
+move_up      = "Win+Up"
+move_down    = "Win+Down"
+select_left  = "Win+Alt+Left"
+select_right = "Win+Alt+Right"
+select_up    = "Win+Alt+Up"
+select_down  = "Win+Alt+Down"
+cycle_prev   = "Win+PgUp"
+cycle_next   = "Win+PgDn"
+cycle_layout = "Win+Alt+L"
+snap_zone_1  = "Win+Alt+1"
+snap_zone_2  = "Win+Alt+2"
+snap_zone_3  = "Win+Alt+3"
+snap_zone_4  = "Win+Alt+4"
+quit         = "Win+Alt+Q"
+```
+</details>
+
+<details>
+<summary><b><code>[exclusions]</code></b></summary>
+
+```toml
+[exclusions]
+exclude_dialogs = true                              # #32770 dialogs, owned popups, tooltips, flyouts
+processes = ["Taskmgr.exe", "SnippingTool.exe"]     # executable names, case-insensitive (max 64)
+classes   = ["ApplicationFrameWindow"]              # Win32 class names, case-insensitive (max 64)
+titles    = ["Picture-in-Picture"]                  # title substrings, case-insensitive (max 64)
+```
+</details>
+
+<details>
+<summary><b><code>[overlay]</code></b></summary>
+
+```toml
+[overlay]
+flash_duration_ms = 850      # 100..5000, how long the layout preview shows after a layout switch
+card_margin_px    = 7        # 0..64, card inset when [spacing] is 0
+inactive_fill     = "#141A24"
+inactive_alpha    = 108
+inactive_border   = "#738AA8"
+active_fill       = "#0C70D4"
+active_alpha      = 158
+active_border     = "#66D0FF"
+```
+</details>
+
+### Custom layouts
+
+Define up to **11** custom layouts with up to **8 zones** each. Coordinates are fractions of the monitor's work area (`0.0`–`1.0`). Custom layouts are added to the <kbd>Win</kbd>+<kbd>Alt</kbd>+<kbd>L</kbd> cycle and to the tray menu, and you can use their `name` as `default_layout`.
+
+```toml
+[[layouts]]
+name = "Ultrawide Focus"
+zones = [
+  { x = 0.0,  y = 0.0, w = 0.25, h = 1.0 },
+  { x = 0.25, y = 0.0, w = 0.50, h = 1.0 },
+  { x = 0.75, y = 0.0, w = 0.25, h = 1.0 },
+]
+```
+
+## Building from source
+
+WMStack is written in C23 and built with Zig, which supplies the C compiler and the Windows SDK, so you do not need Visual Studio. The only third-party dependency is [tomlc17](https://github.com/cktan/tomlc17), which Zig downloads automatically.
+
+```powershell
+# Development build (output in .\zig-out\bin)
+pwsh -File ./build.ps1                     # ReleaseFast by default
+pwsh -File ./build.ps1 -Optimize Debug
+
+# Build and run
+pwsh -File ./run.ps1
+
+# Release package: dist\wmstack-<ver>-windows-x86_64.zip + .sha256
+pwsh -File ./build.ps1 -Release
+
+# Use a specific Zig binary
+pwsh -File ./build.ps1 -ZigPath C:\tools\zig\zig.exe
+```
+
+Or call Zig directly:
+
+```powershell
+zig build -Doptimize=ReleaseFast           # add -Dconsole=true for a console subsystem build
+zig build run -- --config .\wmstack.toml
+```
+
+### Project layout
+
+```text
+src/
+├── main.c      Entry point, CLI parsing, message loop, hotkey dispatch, crash-safe restore
+├── config.c/h  TOML loading, validation, defaults, keybinding parser
+├── zones.c/h   Monitors, layouts, zone stacks, window placement and navigation
+├── hooks.c/h   WinEvent hooks (drag/focus/destroy), low-level keyboard hook, Snap override
+├── overlay.c/h Layered drag overlay, layout flash, selection border
+└── tray.c/h    Notification-area icon, menu, autostart, toast notifications
+```
+
+## How it works
+
+- **Window events** (`SetWinEventHook`) report window move/resize start and end, focus changes and window destruction. WMStack uses them to track drags and keep its stacks up to date.
+- A **low-level keyboard hook** catches your configured shortcuts before Explorer does, so <kbd>Win</kbd>+arrow keys reach WMStack instead of Windows Snap. `RegisterHotKey` is registered as a backup for when an elevated window has focus.
+- **Hidden stack windows** are hidden with `ShowWindow(SW_HIDE)` and shown again when you cycle to them or when WMStack exits.
+- **Placement** reads `DWMWA_EXTENDED_FRAME_BOUNDS` to account for invisible window borders, so windows fit their zones exactly on any DPI.
+- **Snap override** changes `SPI_SETWINARRANGING` / `DOCKMOVING` / `SNAPSIZING` only for the current session, without writing to the registry, and restores the previous values on exit.
+
+## Troubleshooting / FAQ
+
+<details>
+<summary><b>Some windows disappeared!</b></summary>
+
+They are probably hidden in a stack. Right-click the tray icon and choose **Restore All Windows**, or quit with <kbd>Win</kbd>+<kbd>Alt</kbd>+<kbd>Q</kbd>. WMStack also shows all hidden windows again if it crashes or when you log off.
+</details>
+
+<details>
+<summary><b>I want to keep the native Windows Snap.</b></summary>
+
+Set `override_windows_snap = false`, start WMStack with `--keep-windows-snap`, or turn off **Override Windows Snap** in the tray menu. Bare <kbd>Win</kbd>+arrow shortcuts then go to Windows instead of WMStack.
+</details>
+
+<details>
+<summary><b>My shortcuts don't work in some apps.</b></summary>
+
+Windows does not send keyboard hook events from elevated (administrator) windows to programs that are not elevated. The backup hotkeys cover most cases. For full coverage, run WMStack as administrator.
+</details>
+
+<details>
+<summary><b>An app won't tile or behaves strangely.</b></summary>
+
+Add it to `[exclusions]` by process name, window class or title, then reload the config. To find a window's class name, use a tool like Spy++ or WinSpy.
+</details>
+
+## Contributing
+
+Issues and pull requests are welcome. Before opening a PR:
+
+1. Build with `-Optimize Debug` and with `-Sanitize $true` to enable UBSan checks.
+2. Make sure there are no new compiler warnings (`-Wall -Wextra -pedantic`).
+3. If you add a config option, update [`wmstack.toml`](wmstack.toml) and the defaults in `src/config.c`.
+
+## License
+
+[MIT](LICENSE) © 2026 Peniel. Bundles [tomlc17](https://github.com/cktan/tomlc17) (MIT).
