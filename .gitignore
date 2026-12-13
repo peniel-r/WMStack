@@ -62,3 +62,6 @@ zig-out/
 
 # Release zips
 dist/
+
+# Tokensave
+.tokensave/
