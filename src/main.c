@@ -14,6 +14,7 @@
 #include <string.h>
 
 #include "config.h"
+#include "desktops.h"
 #include "hooks.h"
 #include "overlay.h"
 #include "tray.h"
@@ -140,13 +141,29 @@ static void reload_config_live(void) {
         return;
     }
 
+    bool was_enabled = config_get()->virtual_desktops;
+    if (next_cfg.virtual_desktops && !desktops_init()) {
+        tray_notify(L"WMStack Config Error",
+                    L"Virtual desktop isolation could not be initialized. Configuration was not changed.", true);
+        return;
+    }
+
+    hooks_sync_virtual_desktop();
+    if (was_enabled != next_cfg.virtual_desktops) {
+        hooks_cancel_drag();
+        overlay_hide_selection_border();
+    }
     config_set_current(&next_cfg);
     zones_apply_config(&next_cfg, false);
+    if (!next_cfg.virtual_desktops) {
+        desktops_shutdown();
+    }
     hooks_set_drag_modifier(next_cfg.drag_modifier_vk);
     hooks_set_override_windows_snap(g_cli_keep_win_snap ? false : next_cfg.override_windows_snap);
     wchar_t failed[160] = {};
     register_fallback_hotkeys(&next_cfg, failed, 160);
     overlay_invalidate_cache();
+    overlay_update_selection_border();
 
     if (failed[0] != L'\0') {
         notify_hotkey_failures(failed);
@@ -156,6 +173,9 @@ static void reload_config_live(void) {
 }
 
 static void handle_hotkey(WPARAM action_id) {
+    if (!hooks_sync_virtual_desktop() && action_id != ACTION_QUIT) {
+        return;
+    }
     HWND active = GetForegroundWindow();
 
     switch ((HotkeyAction)action_id) {
@@ -323,7 +343,20 @@ int main(int argc, char *argv[]) {
         return 1;
     }
 
+    if (cfg.virtual_desktops && !desktops_init()) {
+        const wchar_t *message = L"Virtual desktop isolation could not be initialized. WMStack will not manage windows.";
+        OutputDebugStringW(message);
+        if (attached_console || GetConsoleWindow() != nullptr) {
+            fputs("WMStack: virtual desktop isolation initialization failed; refusing to manage windows.\n", stderr);
+        } else {
+            MessageBoxW(nullptr, message, L"WMStack Startup Error", MB_OK | MB_ICONERROR);
+        }
+        if (instance_mutex != nullptr) CloseHandle(instance_mutex);
+        return 1;
+    }
+
     g_main_thread_id = GetCurrentThreadId();
+    int exit_code = 1;
 
     SetUnhandledExceptionFilter(unhandled_exception_filter);
     SetConsoleCtrlHandler(console_ctrl_handler, TRUE);
@@ -336,8 +369,7 @@ int main(int argc, char *argv[]) {
 
     HINSTANCE hinst = GetModuleHandleW(nullptr);
     if (!overlay_init(hinst)) {
-        if (instance_mutex != nullptr) CloseHandle(instance_mutex);
-        return 1;
+        goto shutdown;
     }
 
     TrayCallbacks tray_cbs = {
@@ -345,27 +377,23 @@ int main(int argc, char *argv[]) {
         .on_emergency_restore = emergency_restore_all,
     };
     if (!tray_init(hinst, WMSTACK_VERSION, tray_cbs)) {
-        overlay_shutdown();
-        if (instance_mutex != nullptr) CloseHandle(instance_mutex);
-        return 1;
+        goto shutdown;
     }
 
     // Apply config & auto-arrange existing windows after internal windows are registered
+    hooks_sync_virtual_desktop();
     zones_apply_config(&cfg, true);
 
     bool effective_override = g_cli_keep_win_snap ? false : cfg.override_windows_snap;
     if (!hooks_init(effective_override, cfg.drag_modifier_vk)) {
-        tray_shutdown();
-        overlay_shutdown();
-        if (instance_mutex != nullptr) CloseHandle(instance_mutex);
-        return 1;
+        goto shutdown;
     }
 
     wchar_t hotkey_failures[160] = {};
     register_fallback_hotkeys(&cfg, hotkey_failures, 160);
 
     // Ensure selection border is shown on the active monitor's selected zone
-    if (!zones_get_selected_zone(nullptr, nullptr, nullptr)) {
+    if (hooks_sync_virtual_desktop() && !zones_get_selected_zone(nullptr, nullptr, nullptr)) {
         HMONITOR start_mon = zones_get_target_monitor(GetForegroundWindow());
         zones_set_selected_zone(start_mon, 0);
     }
@@ -395,16 +423,23 @@ int main(int argc, char *argv[]) {
         }
     }
 
+    exit_code = 0;
+
+shutdown:
     unregister_all_hotkeys();
     hooks_shutdown();
     tray_shutdown();
     overlay_shutdown();
-    emergency_restore_all();
+    zones_shutdown();
+    SetConsoleCtrlHandler(console_ctrl_handler, FALSE);
+    SetUnhandledExceptionFilter(nullptr);
+    g_main_thread_id = 0;
+    desktops_shutdown();
 
     if (instance_mutex != nullptr) {
         ReleaseMutex(instance_mutex);
         CloseHandle(instance_mutex);
     }
 
-    return 0;
+    return exit_code;
 }

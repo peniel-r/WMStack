@@ -14,8 +14,10 @@ static const wchar_t *TRAY_CLASS_NAME = L"WMStackTrayServiceClass";
 static const wchar_t *RUN_REG_SUBKEY  = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 static const wchar_t *RUN_REG_VALUE   = L"WMStack";
 
-constexpr UINT WM_TRAY_ICON = WM_APP + 0x50;
-constexpr UINT TRAY_ICON_ID = 1;
+constexpr UINT WM_TRAY_ICON        = WM_APP + 0x50;
+constexpr UINT WM_MENU_COMMAND     = WM_APP + 0x51;
+constexpr UINT WM_REFRESH_MONITORS = WM_APP + 0x52;
+constexpr UINT TRAY_ICON_ID        = 1;
 
 enum TrayMenuId : UINT {
     IDM_HEADER               = 1000,
@@ -209,6 +211,7 @@ void tray_notify(const wchar_t *title, const wchar_t *message, bool is_error) {
 }
 
 static void show_context_menu(void) {
+    bool ready = hooks_sync_virtual_desktop();
     HMENU menu = CreatePopupMenu();
     if (menu == nullptr) {
         return;
@@ -220,7 +223,7 @@ static void show_context_menu(void) {
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
 
     // Layout submenu for the monitor currently under the cursor
-    HMENU layout_menu = CreatePopupMenu();
+    HMENU layout_menu = ready ? CreatePopupMenu() : nullptr;
     if (layout_menu != nullptr) {
         POINT pt = {};
         GetCursorPos(&pt);
@@ -234,6 +237,8 @@ static void show_context_menu(void) {
         }
 
         AppendMenuW(menu, MF_POPUP, (UINT_PTR)layout_menu, L"Layout (Active Monitor)");
+    } else if (!ready) {
+        AppendMenuW(menu, MF_STRING | MF_DISABLED | MF_GRAYED, 0, L"Layout unavailable (desktop unknown)");
     }
 
     UINT snap_flags = MF_STRING | (hooks_get_override_windows_snap() ? MF_CHECKED : MF_UNCHECKED);
@@ -267,7 +272,11 @@ static void show_context_menu(void) {
 }
 
 static void handle_menu_command(UINT cmd_id) {
+    bool ready = hooks_sync_virtual_desktop();
     if (cmd_id >= IDM_LAYOUT_BASE && cmd_id < IDM_LAYOUT_BASE + (UINT)MAX_LAYOUTS) {
+        if (!ready) {
+            return;
+        }
         LayoutId selected = (LayoutId)(cmd_id - IDM_LAYOUT_BASE);
         POINT pt = {};
         GetCursorPos(&pt);
@@ -327,6 +336,10 @@ static LRESULT CALLBACK tray_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM
 
     switch (msg) {
         case WM_TRAY_ICON:
+            if ((InSendMessageEx(nullptr) & (ISMEX_SEND | ISMEX_CALLBACK)) != 0) {
+                PostMessageW(hwnd, WM_TRAY_ICON, wparam, lparam);
+                return 0;
+            }
             switch (LOWORD(lparam)) {
                 case WM_RBUTTONUP:
                 case WM_CONTEXTMENU:
@@ -334,6 +347,9 @@ static LRESULT CALLBACK tray_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM
                     return 0;
 
                 case WM_LBUTTONDBLCLK: {
+                    if (!hooks_sync_virtual_desktop()) {
+                        return 0;
+                    }
                     POINT pt = {};
                     GetCursorPos(&pt);
                     HMONITOR hmon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
@@ -349,19 +365,38 @@ static LRESULT CALLBACK tray_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM
             return 0;
 
         case WM_COMMAND:
-            handle_menu_command(LOWORD(wparam));
+            // TrackPopupMenu sends WM_COMMAND synchronously; COM must run after it returns.
+            PostMessageW(hwnd, WM_MENU_COMMAND, wparam, 0);
+            return 0;
+
+        case WM_MENU_COMMAND:
+            if ((InSendMessageEx(nullptr) & (ISMEX_SEND | ISMEX_CALLBACK)) != 0) {
+                PostMessageW(hwnd, WM_MENU_COMMAND, wparam, 0);
+            } else {
+                handle_menu_command(LOWORD(wparam));
+            }
             return 0;
 
         case WM_DISPLAYCHANGE:
-            zones_refresh_monitors();
+            PostMessageW(hwnd, WM_REFRESH_MONITORS, 0, 0);
             return 0;
 
         case WM_SETTINGCHANGE:
             // Taskbar moved/resized or auto-hide toggled: refresh cached work areas
             if (wparam == SPI_SETWORKAREA) {
-                zones_refresh_monitors();
+                PostMessageW(hwnd, WM_REFRESH_MONITORS, 0, 0);
+                return 0;
             }
             break;
+
+        case WM_REFRESH_MONITORS:
+            if (hooks_sync_virtual_desktop()) {
+                zones_refresh_monitors();
+                overlay_hide();
+                overlay_invalidate_cache();
+                overlay_update_selection_border();
+            }
+            return 0;
 
         case WM_QUERYENDSESSION:
             return TRUE;

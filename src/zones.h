@@ -58,6 +58,9 @@ typedef struct {
 } MonitorZones;
 
 void zones_init(void);
+void zones_shutdown(void);
+bool zones_sync_virtual_desktop(void);
+bool zones_on_window_desktop_changed(HWND hwnd);
 void zones_apply_config(const WMStackConfig *cfg, bool apply_default_to_existing);
 void zones_arrange_existing_windows(HMONITOR target_hmon);
 void zones_refresh_monitors(void);

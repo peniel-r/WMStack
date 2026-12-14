@@ -1,5 +1,7 @@
 #include "overlay.h"
 #include "config.h"
+#include "desktops.h"
+#include "hooks.h"
 #include "zones.h"
 
 #include <dwmapi.h>
@@ -12,6 +14,8 @@ static const wchar_t *BORDER_CLASS_NAME  = L"WMStackSelectionBorderClass";
 constexpr UINT_PTR    TIMER_LAYOUT_FLASH = 101;
 constexpr UINT_PTR    TIMER_FG_SYNC      = 102;
 constexpr UINT        FG_SYNC_INTERVAL_MS = 80;
+constexpr UINT        WM_REFRESH_BORDER   = WM_APP + 0x43;
+constexpr UINT        WM_REFRESH_MONITORS = WM_APP + 0x44;
 
 static HWND      g_overlay_hwnd  = nullptr;
 static HINSTANCE g_overlay_hinst = nullptr;
@@ -168,6 +172,21 @@ static void fixup_gdi_text_alpha(RECT rc, uint32_t bg_premul) {
             }
         }
     }
+}
+
+static bool prepare_internal_window(HWND hwnd) {
+    if (!config_get()->virtual_desktops) {
+        return true;
+    }
+    GUID current = {};
+    GUID owner = {};
+    if (!desktops_get_current_id(&current)) {
+        return false;
+    }
+    if (desktops_get_window_id(hwnd, &owner) && memcmp(&owner, &current, sizeof(current)) == 0) {
+        return true;
+    }
+    return desktops_move_internal_window(hwnd, &current);
 }
 
 static void render_and_present(MonitorZones *mon, int hovered_zone_idx) {
@@ -418,6 +437,9 @@ static HWND find_bottom_of_topmost_band(void) {
 }
 
 static void sync_border_with_foreground(void) {
+    if (!hooks_sync_virtual_desktop()) {
+        return;
+    }
     HWND fg = GetForegroundWindow();
     if (fg != nullptr) {
         HWND root = GetAncestor(fg, GA_ROOT);
@@ -460,13 +482,6 @@ static LRESULT CALLBACK border_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPAR
         case WM_ERASEBKGND:
             return 1;
 
-        case WM_TIMER:
-            if (wparam == TIMER_FG_SYNC) {
-                sync_border_with_foreground();
-                return 0;
-            }
-            break;
-
         case WM_PAINT: {
             PAINTSTRUCT ps = {};
             HDC hdc = BeginPaint(hwnd, &ps);
@@ -480,6 +495,10 @@ static LRESULT CALLBACK border_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPAR
         }
 
         case WM_DWMCOLORIZATIONCOLORCHANGED:
+            PostMessageW(hwnd, WM_REFRESH_BORDER, 0, 0);
+            return 0;
+
+        case WM_REFRESH_BORDER:
             g_border_cached_rgb = 0xFFFFFFFFu;
             overlay_update_selection_border();
             return 0;
@@ -502,10 +521,23 @@ static LRESULT CALLBACK overlay_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPA
             return 1;
 
         case WM_DISPLAYCHANGE:
-            zones_refresh_monitors();
+            PostMessageW(hwnd, WM_REFRESH_MONITORS, 0, 0);
+            return 0;
+
+        case WM_REFRESH_MONITORS:
+            if (hooks_sync_virtual_desktop()) {
+                zones_refresh_monitors();
+                overlay_hide();
+                overlay_invalidate_cache();
+                overlay_update_selection_border();
+            }
             return 0;
 
         case WM_TIMER:
+            if (wparam == TIMER_FG_SYNC) {
+                sync_border_with_foreground();
+                return 0;
+            }
             if (wparam == TIMER_LAYOUT_FLASH) {
                 KillTimer(hwnd, TIMER_LAYOUT_FLASH);
                 if (g_flashing) {
@@ -585,11 +617,11 @@ bool overlay_init(HINSTANCE hinstance) {
         );
         if (g_border_hwnd != nullptr) {
             zones_add_internal_window(g_border_hwnd);
-            SetTimer(g_border_hwnd, TIMER_FG_SYNC, FG_SYNC_INTERVAL_MS, nullptr);
         }
     }
 
-    return true;
+    // Desktop reconciliation must keep running even when the optional border is unavailable.
+    return SetTimer(g_overlay_hwnd, TIMER_FG_SYNC, FG_SYNC_INTERVAL_MS, nullptr) != 0;
 }
 
 void overlay_shutdown(void) {
@@ -603,13 +635,13 @@ void overlay_shutdown(void) {
     }
 
     if (g_border_hwnd != nullptr) {
-        KillTimer(g_border_hwnd, TIMER_FG_SYNC);
         zones_remove_internal_window(g_border_hwnd);
         DestroyWindow(g_border_hwnd);
         g_border_hwnd = nullptr;
     }
 
     if (g_overlay_hwnd != nullptr) {
+        KillTimer(g_overlay_hwnd, TIMER_FG_SYNC);
         zones_remove_internal_window(g_overlay_hwnd);
         DestroyWindow(g_overlay_hwnd);
         g_overlay_hwnd = nullptr;
@@ -630,7 +662,7 @@ bool overlay_is_visible(void) {
 }
 
 void overlay_show_zones(HMONITOR hmon, int hovered_zone_idx) {
-    if (g_overlay_hwnd == nullptr || hmon == nullptr) {
+    if (!hooks_sync_virtual_desktop() || g_overlay_hwnd == nullptr || hmon == nullptr) {
         return;
     }
 
@@ -652,6 +684,11 @@ void overlay_show_zones(HMONITOR hmon, int hovered_zone_idx) {
         return;
     }
 
+    if (!prepare_internal_window(g_overlay_hwnd)) {
+        overlay_hide();
+        return;
+    }
+
     g_cached_hmon   = hmon;
     g_cached_layout = mon->layout;
     g_cached_hover  = hovered_zone_idx;
@@ -661,13 +698,16 @@ void overlay_show_zones(HMONITOR hmon, int hovered_zone_idx) {
 }
 
 void overlay_flash_layout(HMONITOR hmon) {
-    if (g_overlay_hwnd == nullptr || hmon == nullptr) {
+    if (!hooks_sync_virtual_desktop() || g_overlay_hwnd == nullptr || hmon == nullptr) {
         return;
     }
 
     // Force fresh render so new layout name and geometry always paint immediately
     g_cached_hover = -99;
     overlay_show_zones(hmon, -1);
+    if (!g_visible) {
+        return;
+    }
 
     g_flashing = true;
     SetTimer(g_overlay_hwnd, TIMER_LAYOUT_FLASH, config_get()->overlay_flash_ms, nullptr);
@@ -688,6 +728,10 @@ void overlay_hide_selection_border(void) {
 }
 
 void overlay_update_selection_border(void) {
+    if (!hooks_sync_virtual_desktop()) {
+        overlay_hide_selection_border();
+        return;
+    }
     if (g_border_hwnd == nullptr) {
         return;
     }
@@ -700,6 +744,11 @@ void overlay_update_selection_border(void) {
 
     RECT rc = {};
     if (!zones_get_selected_zone(nullptr, nullptr, &rc)) {
+        overlay_hide_selection_border();
+        return;
+    }
+
+    if (!prepare_internal_window(g_border_hwnd)) {
         overlay_hide_selection_border();
         return;
     }
@@ -787,7 +836,7 @@ void overlay_invalidate_cache(void) {
     g_cached_hover      = -99;
     g_border_cached_rgb = 0xFFFFFFFFu;
     g_border_cached_thk = 0;
-    overlay_update_selection_border();
+    g_last_observed_fg  = nullptr;
 }
 
 void overlay_hide(void) {

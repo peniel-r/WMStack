@@ -16,6 +16,10 @@ default_layout = "split_50_50"
 # Disable native Windows Snap (Aero Snap + Win+Arrows) while WMStack is running
 override_windows_snap = true
 
+# Keep layouts and stacks separate for each Windows Virtual Desktop
+# Set false for shared layouts/stacks; reload resets stack membership safely
+virtual_desktops = true
+
 # Automatically arrange existing visible windows on startup, layout change, or config reload
 auto_arrange = true
 

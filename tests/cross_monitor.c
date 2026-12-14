@@ -1,11 +1,18 @@
-// Compile with Zig cc -std=c23 -luser32 -ldwmapi -ladvapi32.
+// Compile: zig cc -std=c23 tests/cross_monitor.c src/desktops.c -o cross_monitor.exe
+//          -luser32 -ldwmapi -ladvapi32 -lole32 -luuid
 // Include the implementation to exercise navigation with deterministic display geometry.
 #include "../src/zones.c"
+#include "../src/desktops.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-static WMStackConfig test_config = {};
+static WMStackConfig test_config = {.virtual_desktops = true};
+static wchar_t temp_appdata[MAX_PATH];
+static wchar_t *saved_appdata;
+static bool appdata_changed;
+static bool desktops_initialized;
+static bool zones_initialized;
 
 const WMStackConfig *config_get(void) {
     return &test_config;
@@ -17,6 +24,47 @@ const WMStackConfig *config_get(void) {
         exit(1); \
     } \
 } while (0)
+
+static void cleanup(void) {
+    if (zones_initialized) {
+        zones_shutdown();
+    }
+    if (desktops_initialized) {
+        desktops_shutdown();
+    }
+    if (appdata_changed) {
+        SetEnvironmentVariableW(L"APPDATA", saved_appdata);
+    }
+    free(saved_appdata);
+    if (temp_appdata[0] != L'\0') {
+        wchar_t path[MAX_PATH];
+        swprintf(path, MAX_PATH, L"%ls\\wmstack\\hidden-windows.bin.tmp", temp_appdata);
+        DeleteFileW(path);
+        swprintf(path, MAX_PATH, L"%ls\\wmstack\\hidden-windows.bin", temp_appdata);
+        DeleteFileW(path);
+        swprintf(path, MAX_PATH, L"%ls\\wmstack", temp_appdata);
+        RemoveDirectoryW(path);
+        RemoveDirectoryW(temp_appdata);
+    }
+}
+
+static void isolate_journal(void) {
+    DWORD needed = GetEnvironmentVariableW(L"APPDATA", nullptr, 0);
+    if (needed != 0) {
+        saved_appdata = malloc((size_t)needed * sizeof(wchar_t));
+        CHECK(saved_appdata != nullptr);
+        CHECK(GetEnvironmentVariableW(L"APPDATA", saved_appdata, needed) == needed - 1);
+    }
+    wchar_t temp[MAX_PATH];
+    DWORD length = GetTempPathW(MAX_PATH, temp);
+    CHECK(length > 0 && length < MAX_PATH);
+    CHECK(GetTempFileNameW(temp, L"wcm", 0, temp_appdata) != 0);
+    CHECK(DeleteFileW(temp_appdata));
+    CHECK(CreateDirectoryW(temp_appdata, nullptr));
+    CHECK(wcslen(temp_appdata) + wcslen(L"\\wmstack\\hidden-windows.bin.tmp") < MAX_PATH);
+    CHECK(SetEnvironmentVariableW(L"APPDATA", temp_appdata));
+    appdata_changed = true;
+}
 
 static void reset_geometry(size_t count) {
     memset(g_monitors, 0, sizeof(g_monitors));
@@ -113,10 +161,56 @@ static HWND create_test_window(void) {
     HWND hwnd = CreateWindowExW(0, L"STATIC", L"WMStack cross-monitor regression",
         WS_OVERLAPPEDWINDOW, 0, 0, 400, 300, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
     CHECK(hwnd != nullptr);
+    ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+    GUID desktop = {};
+    ULONGLONG deadline = GetTickCount64() + 2000;
+    while (!desktops_get_window_id(hwnd, &desktop) || !desktops_is_window_current(hwnd)) {
+        CHECK(GetTickCount64() < deadline);
+        MSG message;
+        while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) {
+            TranslateMessage(&message);
+            DispatchMessageW(&message);
+        }
+        MsgWaitForMultipleObjectsEx(0, nullptr, 10, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+    }
     return hwnd;
 }
 
+static void test_live_stack_cycling(void) {
+    zones_init();
+    HWND windows[3];
+    for (size_t i = 0; i < 3; i++) windows[i] = create_test_window();
+    HMONITOR hmon = MonitorFromWindow(windows[0], MONITOR_DEFAULTTONEAREST);
+    for (size_t i = 0; i < 3; i++) zones_add_window(hmon, 0, windows[i]);
+    size_t active = 2;
+    for (int direction = -1; direction <= 1; direction += 2) {
+        for (int cycle = 0; cycle < 6; cycle++) {
+            active = direction > 0 ? (active + 1) % 3 : (active == 0 ? 2 : active - 1);
+            zones_cycle_stack(hmon, 0, direction);
+            if (zones_get_selected_window() != windows[active]) {
+                MonitorZones *mon = zones_get_monitor(hmon);
+                fprintf(stderr, "cycle direction=%d step=%d expected=%zu actual=%zu count=%zu hidden=%zu\n",
+                    direction, cycle, active, mon->zones[0].active_idx, mon->zones[0].count, g_hidden_count);
+                for (size_t i = 0; i < 3; i++) {
+                    GUID id = {};
+                    bool known = desktops_get_window_id(windows[i], &id);
+                    fprintf(stderr, "window %zu visible=%d desktop_known=%d owner_matches=%d current=%d cached=%d\n",
+                        i, IsWindowVisible(windows[i]), known,
+                        known && memcmp(&id, &g_active_desktop->id, sizeof(id)) == 0,
+                        desktops_is_window_current(windows[i]), hidden_on_active_desktop(windows[i]));
+                }
+            }
+            CHECK(zones_get_selected_window() == windows[active]);
+            for (size_t i = 0; i < 3; i++) CHECK((IsWindowVisible(windows[i]) != 0) == (i == active));
+        }
+    }
+    zones_shutdown();
+    for (size_t i = 0; i < 3; i++) DestroyWindow(windows[i]);
+    puts("PASS real desktop API stack cycling in both directions with wrap-around (12 switches)");
+}
+
 static void test_full_destination(void) {
+    zones_shutdown();
     zones_init();
     CHECK(g_monitor_count > 0);
     MonitorZones *mon = &g_monitors[0];
@@ -124,22 +218,26 @@ static void test_full_destination(void) {
     HWND source = create_test_window();
     mon->zones[0].windows[0] = source;
     mon->zones[0].count = 1;
+    HWND destination[MAX_STACK];
     for (size_t i = 0; i < MAX_STACK; i++) {
-        mon->zones[1].windows[i] = create_test_window();
+        destination[i] = create_test_window();
+        mon->zones[1].windows[i] = destination[i];
     }
     mon->zones[1].count = MAX_STACK;
     zones_move_window_direction(source, 1, 0);
     CHECK(mon->zones[0].count == 1);
     CHECK(mon->zones[0].windows[0] == source);
     CHECK(mon->zones[1].count == MAX_STACK);
+    zones_shutdown();
     for (size_t i = 0; i < MAX_STACK; i++) {
-        DestroyWindow(mon->zones[1].windows[i]);
+        DestroyWindow(destination[i]);
     }
     DestroyWindow(source);
     puts("PASS full destination preserves source membership");
 }
 
 static void test_live_movement(void) {
+    zones_shutdown();
     zones_init();
     HWND previous = GetForegroundWindow();
     HWND hwnd = create_test_window();
@@ -221,6 +319,7 @@ static void test_live_movement(void) {
             crossings++;
         }
     }
+    zones_shutdown();
     DestroyWindow(other);
     DestroyWindow(hwnd);
     if (previous != nullptr) {
@@ -237,8 +336,16 @@ static void test_live_movement(void) {
 }
 
 int main(void) {
+    CHECK(atexit(cleanup) == 0);
+    isolate_journal();
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    CHECK(desktops_init());
+    desktops_initialized = true;
+    zones_init();
+    zones_initialized = true;
+    CHECK(g_monitor_count > 0);
     test_geometry();
+    test_live_stack_cycling();
     test_full_destination();
     test_live_movement();
     puts("PASS all cross-monitor regression checks");

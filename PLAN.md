@@ -14,7 +14,7 @@ Effort: **S** about a day, **M** a few days, **L** a week or more.
 | 6 | [Stack indicator](#6-stack-indicator) | M | — |
 | 7 | [Resize zones from the keyboard](#7-resize-zones-from-the-keyboard) | M | 4 |
 | 8 | [Command line and IPC](#8-command-line-and-ipc) | M | — |
-| 9 | [Virtual desktop awareness](#9-virtual-desktop-awareness) | L | — |
+| 9 | [Virtual desktop awareness (implemented)](#9-virtual-desktop-awareness) | — | — |
 | 10 | [CI and release automation](#10-ci-and-release-automation) | S | — |
 
 ---
@@ -156,16 +156,11 @@ Effort: **S** about a day, **M** a few days, **L** a week or more.
 
 ## 9. Virtual desktop awareness
 
-**Why:** Windows on other virtual desktops are DWM-cloaked, so `zones_is_manageable_window()` rejects them. Today's stacks mix desktops or drop windows when you switch desktops.
+**Implemented:** `[general] virtual_desktops = true` is the default. Each Windows virtual desktop keeps its own monitor layouts, stacks, active stack windows and zone selection while WMStack runs. Switching desktops, including an empty desktop or a switch with the same foreground window, does not show, hide, focus or reposition another desktop's windows. Cloaked windows remain tracked rather than being treated as closed.
 
-**Design**
-- Use the documented `IVirtualDesktopManager` (`IsWindowOnCurrentVirtualDesktop`, `GetWindowDesktopId`) to tag each stacked window with its desktop GUID.
-- Keep separate `MonitorZones` state for each desktop and monitor. Detect desktop switches through `EVENT_SYSTEM_FOREGROUND` together with a check of the current desktop ID (there is no public "desktop switched" event).
-- When the current desktop changes, swap in that desktop's stacks. Never show or hide windows that belong to another desktop.
-- Pruning must not treat windows that are merely cloaked as dead. Keep `IsWindow` as the only test for a dead window, and use the cloak state only to decide whether a window is eligible.
-- Risk: undocumented internal interfaces (`IVirtualDesktopManagerInternal`) change between Windows builds. Use only the public interface.
+Task View window transfers and desktop deletion detach windows from their old stacks without moving them back. With `auto_arrange` enabled, transferred windows can join the destination's own layout; otherwise they remain floating. WMStack uses the public Windows virtual desktop API, not undocumented desktop-management interfaces. If the current desktop cannot be identified, managed actions pause until it can be identified again.
 
-**Done when:** each desktop keeps its own stacks and layouts through switches, and no window from another desktop is ever shown, hidden or moved.
+Set `virtual_desktops = false` for the shared-state behavior. Reloading a change to this option restores hidden windows without activation, clears stack memberships and resets layouts to the configured default. Desktop state is in-memory only and is not persisted across restarts. Explicit restore and exit restore hidden windows from every desktop without taking focus.
 
 ---
 

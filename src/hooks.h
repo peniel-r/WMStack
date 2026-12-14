@@ -24,4 +24,8 @@ void hooks_set_drag_modifier(UINT vk);
 bool hooks_init(bool override_windows_snap, UINT drag_modifier_vk);
 void hooks_shutdown(void);
 
+// Synchronize desktop state before managed operations; unknown identity fails closed.
+bool hooks_sync_virtual_desktop(void);
+void hooks_cancel_drag(void);
+
 #endif // WMSTACK_HOOKS_H

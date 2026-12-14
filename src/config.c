@@ -23,6 +23,10 @@ static const char *DEFAULT_TOML_TEMPLATE =
     "# Disable native Windows Snap (Aero Snap + Win+Arrows) while WMStack runs\n"
     "override_windows_snap = true\n"
     "\n"
+    "# Keep layouts and stacks separate for each Windows Virtual Desktop\n"
+    "# Set false for shared layouts/stacks; reload resets stack membership safely\n"
+    "virtual_desktops = true\n"
+    "\n"
     "# Automatically arrange existing visible windows on startup, layout change, or config reload\n"
     "auto_arrange = true\n"
     "\n"
@@ -427,6 +431,7 @@ void config_set_defaults(WMStackConfig *cfg) {
     *cfg = (WMStackConfig){
         .default_layout         = "split_50_50",
         .override_windows_snap  = true,
+        .virtual_desktops       = true,
         .auto_arrange           = true,
         .uniwindow_padding_px   = 20,
         .drag_modifier_vk       = VK_SHIFT,
@@ -484,6 +489,11 @@ static void parse_general_section(toml_datum_t root, WMStackConfig *cfg) {
     d = toml_seek(root, "general.override_windows_snap");
     if (d.type == TOML_BOOLEAN) {
         cfg->override_windows_snap = d.u.boolean;
+    }
+
+    d = toml_seek(root, "general.virtual_desktops");
+    if (d.type == TOML_BOOLEAN) {
+        cfg->virtual_desktops = d.u.boolean;
     }
 
     d = toml_seek(root, "general.auto_arrange");

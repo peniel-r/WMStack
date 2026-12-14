@@ -108,6 +108,7 @@ typedef struct {
     wchar_t               config_path[MAX_PATH];
     char                  default_layout[64];
     bool                  override_windows_snap;
+    bool                  virtual_desktops;
     bool                  auto_arrange;
     LONG                  uniwindow_padding_px;
     UINT                  drag_modifier_vk;

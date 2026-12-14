@@ -41,6 +41,7 @@ pub fn build(b: *std.Build) !void {
         .files = &.{
             "src/main.c",
             "src/config.c",
+            "src/desktops.c",
             "src/zones.c",
             "src/overlay.c",
             "src/hooks.c",
@@ -50,12 +51,54 @@ pub fn build(b: *std.Build) !void {
     });
     exe.root_module.addCMacro("WMSTACK_VERSION", b.fmt("\"{s}\"", .{version}));
     exe.subsystem = if (console) .console else .windows;
-    for ([_][]const u8{ "user32", "gdi32", "dwmapi", "shell32", "advapi32" }) |name| {
+    for ([_][]const u8{ "user32", "gdi32", "dwmapi", "shell32", "advapi32", "ole32", "uuid" }) |name| {
         exe.root_module.linkSystemLibrary(name, .{});
     }
     b.installArtifact(exe);
     b.getInstallStep().dependOn(&b.addInstallFile(b.path("wmstack.toml"), "wmstack.example.toml").step);
     b.getInstallStep().dependOn(&b.addInstallFile(toml_dep.path("LICENSE"), "licenses/tomlc17.txt").step);
+
+    const desktop_tests = [_]struct {
+        name: []const u8,
+        sources: []const []const u8,
+        with_config: bool,
+    }{
+        .{ .name = "virtual_desktops", .sources = &.{"tests/virtual_desktops.c"}, .with_config = false },
+        .{ .name = "cross_monitor", .sources = &.{ "tests/cross_monitor.c", "src/desktops.c" }, .with_config = false },
+        .{ .name = "desktop_config", .sources = &.{ "tests/desktop_config.c", "src/config.c" }, .with_config = true },
+    };
+    const test_step = b.step("test-desktops", "Run virtual desktop and configuration regression tests");
+    var previous_test: ?*std.Build.Step = null;
+    for (desktop_tests) |desktop_test| {
+        const test_exe = b.addExecutable(.{
+            .name = desktop_test.name,
+            .root_module = b.createModule(.{
+                .target = target,
+                .optimize = optimize,
+                .link_libc = true,
+                .sanitize_c = if (sanitize) .full else .off,
+            }),
+        });
+        test_exe.subsystem = .console;
+        test_exe.root_module.addIncludePath(b.path("src"));
+        test_exe.root_module.addCSourceFiles(.{
+            .files = desktop_test.sources,
+            .flags = &.{ "-std=c23", "-Wall", "-Wextra", "-pedantic" },
+        });
+        if (desktop_test.with_config) {
+            test_exe.root_module.linkLibrary(toml_lib);
+        }
+        for ([_][]const u8{ "user32", "gdi32", "dwmapi", "shell32", "advapi32", "ole32", "uuid" }) |name| {
+            test_exe.root_module.linkSystemLibrary(name, .{});
+        }
+        const test_run = b.addRunArtifact(test_exe);
+        // Live window tests share the foreground input queue, so run them serially.
+        if (previous_test) |previous| {
+            test_run.step.dependOn(previous);
+        }
+        previous_test = &test_run.step;
+        test_step.dependOn(&test_run.step);
+    }
 
     const run = b.addRunArtifact(exe);
     run.step.dependOn(b.getInstallStep());

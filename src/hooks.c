@@ -1,5 +1,6 @@
 #include "hooks.h"
 #include "config.h"
+#include "desktops.h"
 #include "overlay.h"
 #include "zones.h"
 
@@ -21,6 +22,7 @@ static SavedSnapSettings g_saved_snap = {};
 static HWINEVENTHOOK g_hook_destroy    = nullptr;
 static HWINEVENTHOOK g_hook_movesize   = nullptr;
 static HWINEVENTHOOK g_hook_foreground = nullptr;
+static HWINEVENTHOOK g_hook_cloak      = nullptr;
 static HHOOK         g_hook_keyboard   = nullptr;
 
 static bool g_override_win_snap = true;
@@ -198,7 +200,7 @@ static LRESULT CALLBACK low_level_kbd_proc(int code, WPARAM wparam, LPARAM lpara
     return CallNextHookEx(nullptr, code, wparam, lparam);
 }
 
-static void stop_drag_tracking(void) {
+void hooks_cancel_drag(void) {
     if (g_drag_timer_id != 0) {
         KillTimer(nullptr, g_drag_timer_id);
         g_drag_timer_id = 0;
@@ -212,9 +214,29 @@ static void stop_drag_tracking(void) {
     g_released_ticks = 0;
 }
 
+bool hooks_sync_virtual_desktop(void) {
+    if ((InSendMessageEx(nullptr) & (ISMEX_SEND | ISMEX_CALLBACK)) != 0) {
+        return false;
+    }
+
+    bool changed = zones_sync_virtual_desktop();
+    GUID current = {};
+    bool ready = !config_get()->virtual_desktops || desktops_get_current_id(&current);
+    if (changed || !ready) {
+        overlay_invalidate_cache();
+        hooks_cancel_drag();
+        overlay_hide_selection_border();
+    }
+    return ready;
+}
+
 static void update_drag_overlay(void) {
-    if (!g_is_dragging || g_drag_hwnd == nullptr || !IsWindow(g_drag_hwnd)) {
-        stop_drag_tracking();
+    if (!hooks_sync_virtual_desktop()) {
+        return;
+    }
+    if (!g_is_dragging || g_drag_hwnd == nullptr || !IsWindow(g_drag_hwnd) ||
+        !zones_is_manageable_window(g_drag_hwnd)) {
+        hooks_cancel_drag();
         return;
     }
 
@@ -224,7 +246,7 @@ static void update_drag_overlay(void) {
     } else if (g_saw_mouse_down) {
         g_released_ticks++;
         if (g_released_ticks > STALE_RELEASE_TICK_LIMIT) {
-            stop_drag_tracking();
+            hooks_cancel_drag();
             return;
         }
     }
@@ -258,11 +280,11 @@ static VOID CALLBACK drag_timer_proc(
 }
 
 static void handle_movesize_start(HWND hwnd) {
-    if (!zones_is_manageable_window(hwnd)) {
+    if (!hooks_sync_virtual_desktop() || !zones_is_manageable_window(hwnd)) {
         return;
     }
 
-    stop_drag_tracking();
+    hooks_cancel_drag();
 
     // Refresh cached monitor work areas once per drag instead of on every 16ms poll
     zones_refresh_monitors();
@@ -277,13 +299,17 @@ static void handle_movesize_start(HWND hwnd) {
 }
 
 static void handle_movesize_end(HWND hwnd) {
+    bool was_dragging = g_is_dragging;
+    if (!hooks_sync_virtual_desktop() || (was_dragging && !g_is_dragging)) {
+        return;
+    }
     HWND target       = (g_is_dragging && g_drag_hwnd != nullptr) ? g_drag_hwnd : hwnd;
     bool modifier_active = is_drag_modifier_held();
 
     POINT pt = {};
     bool have_cursor = GetCursorPos(&pt) != 0;
 
-    stop_drag_tracking();
+    hooks_cancel_drag();
 
     if (!modifier_active || !have_cursor || !zones_is_manageable_window(target)) {
         return;
@@ -310,14 +336,32 @@ static VOID CALLBACK win_event_proc(
         return;
     }
 
+    bool ready = hooks_sync_virtual_desktop();
     switch (event) {
         case EVENT_OBJECT_DESTROY:
             if (g_is_dragging && hwnd == g_drag_hwnd) {
-                stop_drag_tracking();
+                hooks_cancel_drag();
             }
             zones_on_window_destroyed(hwnd);
-            overlay_update_selection_border();
+            if (ready) {
+                overlay_update_selection_border();
+            }
             break;
+
+        case EVENT_OBJECT_CLOAKED:
+        case EVENT_OBJECT_UNCLOAKED: {
+            if (g_is_dragging && hwnd == g_drag_hwnd) {
+                hooks_cancel_drag();
+            }
+            if (zones_on_window_desktop_changed(hwnd)) {
+                hooks_cancel_drag();
+                overlay_hide_selection_border();
+            }
+            if (ready) {
+                overlay_update_selection_border();
+            }
+            break;
+        }
 
         case EVENT_SYSTEM_MOVESIZESTART:
             handle_movesize_start(hwnd);
@@ -328,6 +372,9 @@ static VOID CALLBACK win_event_proc(
             break;
 
         case EVENT_SYSTEM_FOREGROUND: {
+            if (!ready) {
+                break;
+            }
             HWND root = GetAncestor(hwnd, GA_ROOT);
             if (root != nullptr) {
                 hwnd = root;
@@ -369,6 +416,11 @@ bool hooks_init(bool override_windows_snap, UINT drag_modifier_vk) {
         nullptr, win_event_proc, 0, 0, flags
     );
 
+    g_hook_cloak = SetWinEventHook(
+        EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED,
+        nullptr, win_event_proc, 0, 0, flags
+    );
+
     g_hook_keyboard = SetWindowsHookExW(
         WH_KEYBOARD_LL,
         low_level_kbd_proc,
@@ -379,6 +431,7 @@ bool hooks_init(bool override_windows_snap, UINT drag_modifier_vk) {
     if (g_hook_destroy == nullptr ||
         g_hook_movesize == nullptr ||
         g_hook_foreground == nullptr ||
+        g_hook_cloak == nullptr ||
         g_hook_keyboard == nullptr) {
         hooks_shutdown();
         return false;
@@ -392,7 +445,7 @@ bool hooks_init(bool override_windows_snap, UINT drag_modifier_vk) {
 }
 
 void hooks_shutdown(void) {
-    stop_drag_tracking();
+    hooks_cancel_drag();
     hooks_restore_windows_snap();
 
     if (g_hook_keyboard != nullptr) {
@@ -410,6 +463,10 @@ void hooks_shutdown(void) {
     if (g_hook_foreground != nullptr) {
         UnhookWinEvent(g_hook_foreground);
         g_hook_foreground = nullptr;
+    }
+    if (g_hook_cloak != nullptr) {
+        UnhookWinEvent(g_hook_cloak);
+        g_hook_cloak = nullptr;
     }
 
     memset(g_swallowed_vk, 0, sizeof(g_swallowed_vk));

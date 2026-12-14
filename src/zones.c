@@ -1,8 +1,11 @@
 #include "zones.h"
+#include "desktops.h"
 
 #include <ctype.h>
 #include <dwmapi.h>
 #include <math.h>
+#include <stdlib.h>
+#include <string.h>
 #include <wchar.h>
 #include <wctype.h>
 
@@ -119,6 +122,52 @@ static HMONITOR     g_selected_hmon                     = nullptr;
 static size_t       g_selected_zone_idx                 = 0;
 static bool         g_has_selection                     = false;
 
+// The active arrays stay in place for callers; snapshots are copied only on a switch.
+typedef struct DesktopState {
+    GUID id;
+    MonitorZones monitors[MAX_MONITORS];
+    size_t monitor_count;
+    HMONITOR selected_hmon;
+    size_t selected_zone_idx;
+    bool has_selection;
+    struct DesktopState *next;
+} DesktopState;
+
+static DesktopState *g_desktops = nullptr;
+static DesktopState *g_active_desktop = nullptr;
+static bool g_desktop_ready = false;
+static bool g_virtual_desktops = true;
+static ULONGLONG g_last_desktop_reconcile = 0;
+
+static bool hidden_on_active_desktop(HWND hwnd);
+
+static bool window_on_active_desktop(HWND hwnd) {
+    if (!g_virtual_desktops) {
+        return true;
+    }
+    if (!g_desktop_ready || g_active_desktop == nullptr) {
+        return false;
+    }
+    GUID id = {};
+    if (desktops_get_window_id(hwnd, &id)) {
+        return memcmp(&id, &g_active_desktop->id, sizeof(id)) == 0 &&
+               (!IsWindowVisible(hwnd) || desktops_is_window_current(hwnd));
+    }
+    // SW_HIDE can remove the shell's desktop view. Use ownership recorded before
+    // WMStack hid this exact window; a successfully queried different GUID still wins.
+    return hidden_on_active_desktop(hwnd);
+}
+
+static bool window_is_cloaked(HWND hwnd) {
+    DWORD cloaked = 0;
+    return SUCCEEDED(DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) &&
+           cloaked != 0;
+}
+
+static bool stack_focus(HWND hwnd) {
+    return window_on_active_desktop(hwnd) && SetForegroundWindow(hwnd) != 0;
+}
+
 // ---------------------------------------------------------------------------
 // Hidden-window journal
 //
@@ -149,6 +198,22 @@ typedef struct {
 
 static JournalEntry g_hidden[MAX_HIDDEN] = {};
 static size_t       g_hidden_count       = 0;
+static GUID         g_hidden_desktops[MAX_HIDDEN] = {};
+
+static bool hidden_on_active_desktop(HWND hwnd) {
+    DWORD pid = 0;
+    GetWindowThreadProcessId(hwnd, &pid);
+    for (size_t i = 0; i < g_hidden_count; i++) {
+        JournalEntry *entry = &g_hidden[i];
+        if (entry->hwnd == (uint64_t)(uintptr_t)hwnd && entry->pid == pid && IsWindow(hwnd) &&
+            memcmp(&g_hidden_desktops[i], &g_active_desktop->id, sizeof(GUID)) == 0) {
+            wchar_t cls[JOURNAL_CLASS_LEN] = {};
+            GetClassNameW(hwnd, cls, (int)JOURNAL_CLASS_LEN);
+            return wcscmp(cls, entry->class_name) == 0;
+        }
+    }
+    return false;
+}
 
 static bool journal_path(wchar_t *out, size_t cap, bool create_dir) {
     wchar_t appdata[MAX_PATH] = {};
@@ -224,6 +289,7 @@ static void hidden_track(HWND hwnd) {
         return;
     }
 
+    g_hidden_desktops[g_hidden_count] = g_active_desktop != nullptr ? g_active_desktop->id : (GUID){};
     JournalEntry *e = &g_hidden[g_hidden_count++];
     *e = (JournalEntry){ .hwnd = key };
     DWORD pid = 0;
@@ -234,10 +300,19 @@ static void hidden_track(HWND hwnd) {
 }
 
 static void hidden_untrack(HWND hwnd) {
+    GUID id = {};
+    // Showing a hidden window does not immediately recreate its shell desktop view.
+    // Retain its validated ownership until that view can be queried again. Visible
+    // journal entries are harmless: crash recovery already skips visible windows.
+    if (g_virtual_desktops && IsWindow(hwnd) && IsWindowVisible(hwnd) &&
+        !desktops_get_window_id(hwnd, &id)) {
+        return;
+    }
     uint64_t key = (uint64_t)(uintptr_t)hwnd;
     for (size_t i = 0; i < g_hidden_count; i++) {
         if (g_hidden[i].hwnd == key) {
             g_hidden[i] = g_hidden[--g_hidden_count];
+            g_hidden_desktops[i] = g_hidden_desktops[g_hidden_count];
             journal_save();
             return;
         }
@@ -245,7 +320,7 @@ static void hidden_untrack(HWND hwnd) {
 }
 
 static void stack_hide(HWND hwnd) {
-    if (hwnd == nullptr || !IsWindow(hwnd)) {
+    if (hwnd == nullptr || !IsWindow(hwnd) || !window_on_active_desktop(hwnd)) {
         return;
     }
     // Record before hiding so the window is never hidden without a journal entry
@@ -254,7 +329,7 @@ static void stack_hide(HWND hwnd) {
 }
 
 static void stack_show(HWND hwnd, int show_cmd) {
-    if (hwnd == nullptr) {
+    if (hwnd == nullptr || !window_on_active_desktop(hwnd)) {
         return;
     }
     ShowWindow(hwnd, show_cmd);
@@ -441,12 +516,178 @@ void zones_refresh_monitors(void) {
     }
 }
 
+static DesktopState *get_desktop_state(const GUID *id) {
+    for (DesktopState *state = g_desktops; state != nullptr; state = state->next) {
+        if (memcmp(&state->id, id, sizeof(*id)) == 0) {
+            return state;
+        }
+    }
+    DesktopState *state = calloc(1, sizeof(*state));
+    if (state == nullptr) {
+        OutputDebugStringW(L"WMStack: could not allocate virtual desktop state.\n");
+        return nullptr;
+    }
+    state->id = *id;
+    state->next = g_desktops;
+    g_desktops = state;
+    return state;
+}
+
 void zones_init(void) {
+    zones_shutdown();
+    g_virtual_desktops = config_get()->virtual_desktops;
     if (g_layout_count == 0) {
         init_builtin_layouts(UNIWINDOW_PADDING_PX);
     }
     g_monitor_count = 0;
+    g_has_selection = false;
+    GUID id = {};
+    g_active_desktop = g_virtual_desktops && desktops_get_current_id(&id) ? get_desktop_state(&id) : nullptr;
+    g_desktop_ready = !g_virtual_desktops || g_active_desktop != nullptr;
     zones_refresh_monitors();
+}
+
+// A changed GUID means a native Task View transfer (or a deleted desktop), not death.
+// Forget the old membership without moving the window back or inheriting its layout.
+static bool reconcile_monitor_windows(
+    MonitorZones *monitors, size_t count, const GUID *owner, bool active, HWND only
+) {
+    bool changed = false;
+    for (size_t m = 0; m < count; m++) {
+        MonitorZones *mon = &monitors[m];
+        for (size_t zi = 0; zi < MAX_ZONES_PER_LAYOUT; zi++) {
+            ZoneStack *z = &mon->zones[zi];
+            size_t old_active = z->active_idx, new_active = old_active, write = 0;
+            bool active_removed = false;
+            for (size_t i = 0; i < z->count; i++) {
+                HWND hwnd = z->windows[i];
+                GUID id = {};
+                bool remove = (only == nullptr || only == hwnd) &&
+                    (!IsWindow(hwnd) ||
+                     (desktops_get_window_id(hwnd, &id) && memcmp(&id, owner, sizeof(id)) != 0));
+                if (!remove) {
+                    z->windows[write++] = hwnd;
+                } else {
+                    changed = true;
+                    if (i == old_active) active_removed = true;
+                    else if (i < old_active && new_active > 0) new_active--;
+                }
+            }
+            z->count = write;
+            z->active_idx = write == 0 ? 0 : (new_active < write ? new_active : write - 1);
+            if (active && active_removed && write > 0 && mon->connected && zi < mon->zone_count) {
+                HWND next = z->windows[z->active_idx];
+                stack_show(next, SW_SHOWNOACTIVATE);
+                zones_snap_window(next, mon->handle, z->rect);
+            }
+        }
+    }
+    return changed;
+}
+
+static bool reconcile_desktop_windows(HWND only) {
+    bool changed = false;
+    if (g_active_desktop != nullptr) {
+        changed = reconcile_monitor_windows(g_monitors, g_monitor_count,
+                                             &g_active_desktop->id, true, only);
+    }
+    for (DesktopState *state = g_desktops; state != nullptr; state = state->next) {
+        if (state != g_active_desktop) {
+            changed |= reconcile_monitor_windows(state->monitors, state->monitor_count,
+                                                  &state->id, false, only);
+        }
+    }
+    return changed;
+}
+
+static void release_transferred_hidden_windows(void) {
+    for (size_t i = 0; i < g_hidden_count;) {
+        HWND hwnd = (HWND)(uintptr_t)g_hidden[i].hwnd;
+        if (window_on_active_desktop(hwnd) && !zones_find_window(hwnd, nullptr, nullptr, nullptr)) {
+            size_t old_count = g_hidden_count;
+            stack_show(hwnd, SW_SHOWNOACTIVATE);
+            // A switch/query failure between the two ownership checks must not stall the poll.
+            if (g_hidden_count == old_count) {
+                i++;
+            }
+        } else {
+            i++;
+        }
+    }
+}
+
+bool zones_sync_virtual_desktop(void) {
+    if (!g_virtual_desktops) {
+        return false;
+    }
+    GUID id = {};
+    if (!desktops_get_current_id(&id)) {
+        bool changed = g_desktop_ready;
+        g_desktop_ready = false;
+        return changed;
+    }
+    bool recovered = !g_desktop_ready;
+    bool switched = g_active_desktop == nullptr ||
+        memcmp(&id, &g_active_desktop->id, sizeof(id)) != 0;
+    if (switched) {
+        DesktopState *next = get_desktop_state(&id);
+        if (next == nullptr) {
+            g_desktop_ready = false;
+            return true;
+        }
+        if (g_active_desktop != nullptr) {
+            memcpy(g_active_desktop->monitors, g_monitors, sizeof(g_monitors));
+            g_active_desktop->monitor_count = g_monitor_count;
+            g_active_desktop->selected_hmon = g_selected_hmon;
+            g_active_desktop->selected_zone_idx = g_selected_zone_idx;
+            g_active_desktop->has_selection = g_has_selection;
+        }
+        memcpy(g_monitors, next->monitors, sizeof(g_monitors));
+        g_monitor_count = next->monitor_count;
+        g_selected_hmon = next->selected_hmon;
+        g_selected_zone_idx = next->selected_zone_idx;
+        g_has_selection = next->has_selection;
+        g_active_desktop = next;
+    }
+    g_desktop_ready = true;
+    ULONGLONG now = GetTickCount64();
+    bool changed = switched || recovered;
+    if (changed || now - g_last_desktop_reconcile >= 1000) {
+        g_last_desktop_reconcile = now;
+        changed |= reconcile_desktop_windows(nullptr);
+        release_transferred_hidden_windows();
+    }
+    if (switched || recovered) {
+        zones_refresh_monitors();
+        HMONITOR selected_hmon = g_selected_hmon;
+        size_t selected_zone = g_selected_zone_idx;
+        bool had_selection = g_has_selection;
+        // Reapply only this desktop's layouts, including any config geometry changes.
+        for (size_t m = 0; m < g_monitor_count; m++) {
+            if (g_monitors[m].connected) {
+                zones_set_layout(g_monitors[m].handle, g_monitors[m].layout);
+            }
+        }
+        if (had_selection) {
+            zones_set_selected_zone(selected_hmon, selected_zone);
+        }
+    } else if (changed) {
+        zones_arrange_existing_windows(nullptr);
+    }
+    return changed;
+}
+
+bool zones_on_window_desktop_changed(HWND hwnd) {
+    if (!g_virtual_desktops) {
+        return false;
+    }
+    bool changed = zones_sync_virtual_desktop();
+    changed |= reconcile_desktop_windows(hwnd);
+    if (g_desktop_ready && changed) {
+        release_transferred_hidden_windows();
+        zones_arrange_existing_windows(nullptr);
+    }
+    return changed;
 }
 
 static void release_excluded_windows(void) {
@@ -465,7 +706,8 @@ static void release_excluded_windows(void) {
 
             for (size_t i = 0; i < z->count; i++) {
                 HWND h = z->windows[i];
-                if (h != nullptr && IsWindow(h) && zones_is_manageable_window(h)) {
+                if (h != nullptr && IsWindow(h) &&
+                    (!window_on_active_desktop(h) || window_is_cloaked(h) || zones_is_manageable_window(h))) {
                     z->windows[write++] = h;
                 } else {
                     if (h != nullptr && IsWindow(h)) {
@@ -502,6 +744,11 @@ void zones_apply_config(const WMStackConfig *cfg, bool apply_default_to_existing
         return;
     }
 
+    bool mode_changed = g_virtual_desktops != cfg->virtual_desktops;
+    if (mode_changed) {
+        zones_init(); // Release hidden windows and discard memberships before changing modes.
+    }
+    zones_sync_virtual_desktop();
     release_excluded_windows();
     init_builtin_layouts(cfg->uniwindow_padding_px);
 
@@ -533,7 +780,7 @@ void zones_apply_config(const WMStackConfig *cfg, bool apply_default_to_existing
         if (!g_monitors[m].connected) {
             continue;
         }
-        LayoutId target = apply_default_to_existing ? g_default_layout : g_monitors[m].layout;
+        LayoutId target = (apply_default_to_existing || mode_changed) ? g_default_layout : g_monitors[m].layout;
         if (target < 0 || (size_t)target >= g_layout_count) {
             target = g_default_layout;
         }
@@ -637,10 +884,8 @@ bool zones_is_manageable_window(HWND hwnd) {
         return false;
     }
 
-    // Reject DWM-cloaked windows (suspended UWP apps / other virtual desktops)
-    DWORD cloaked = 0;
-    if (SUCCEEDED(DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) &&
-        cloaked != 0) {
+    // Desktop membership is authoritative; cloaking alone is not window ownership.
+    if (!window_on_active_desktop(hwnd) || window_is_cloaked(hwnd)) {
         return false;
     }
 
@@ -744,7 +989,7 @@ HMONITOR zones_get_target_monitor(HWND active_hwnd) {
 }
 
 MonitorZones *zones_get_monitor(HMONITOR hmon) {
-    if (hmon == nullptr) {
+    if (hmon == nullptr || !g_desktop_ready) {
         return nullptr;
     }
 
@@ -768,6 +1013,9 @@ MonitorZones *zones_get_monitor(HMONITOR hmon) {
 }
 
 size_t zones_get_connected_monitor_count(void) {
+    if (!g_desktop_ready) {
+        return 0;
+    }
     size_t total = 0;
     for (size_t i = 0; i < g_monitor_count; i++) {
         if (g_monitors[i].connected) {
@@ -891,7 +1139,7 @@ bool zones_hit_test(HMONITOR hmon, POINT pt_screen, size_t *out_zone_idx) {
 }
 
 bool zones_snap_window(HWND hwnd, HMONITOR hmon, Zone zone) {
-    if (hwnd == nullptr || !IsWindow(hwnd)) {
+    if (hwnd == nullptr || !IsWindow(hwnd) || !window_on_active_desktop(hwnd)) {
         return false;
     }
 
@@ -993,7 +1241,7 @@ static bool remove_window_from_all_zones_ex(HWND hwnd, bool focus_replacement) {
                             stack_show(next, SW_SHOW);
                             zones_snap_window(next, mon->handle, z->rect);
                             if (focus_replacement) {
-                                SetForegroundWindow(next);
+                                stack_focus(next);
                             }
                         }
                     }
@@ -1027,7 +1275,7 @@ void zones_add_window(HMONITOR hmon, size_t zone_idx, HWND hwnd) {
     prune_dead_windows(mon, zone_idx, false);
     if (target_zone->count > 0 && target_zone->windows[target_zone->active_idx] == hwnd) {
         zones_snap_window(hwnd, mon->handle, target_zone->rect);
-        SetForegroundWindow(hwnd);
+        stack_focus(hwnd);
         return;
     }
 
@@ -1061,7 +1309,7 @@ void zones_add_window(HMONITOR hmon, size_t zone_idx, HWND hwnd) {
     target_zone->count++;
 
     zones_snap_window(hwnd, mon->handle, target_zone->rect);
-    SetForegroundWindow(hwnd);
+    stack_focus(hwnd);
     zones_set_selected_zone(mon->handle, zone_idx);
 }
 
@@ -1274,7 +1522,7 @@ void zones_set_selected_zone(HMONITOR hmon, size_t zone_idx) {
 }
 
 bool zones_get_selected_zone(HMONITOR *out_hmon, size_t *out_zone_idx, RECT *out_rect) {
-    if (!g_has_selection || g_selected_hmon == nullptr) {
+    if (!g_desktop_ready || !g_has_selection || g_selected_hmon == nullptr) {
         return false;
     }
 
@@ -1316,7 +1564,7 @@ HWND zones_get_selected_window(void) {
     }
 
     HWND h = z->windows[z->active_idx];
-    return (h != nullptr && IsWindow(h)) ? h : nullptr;
+    return (h != nullptr && IsWindow(h) && window_on_active_desktop(h)) ? h : nullptr;
 }
 
 void zones_move_window_direction(HWND hwnd, int dx, int dy) {
@@ -1383,7 +1631,7 @@ void zones_select_direction(int dx, int dy) {
         HWND active = z->windows[z->active_idx];
         if (active != nullptr && IsWindow(active)) {
             stack_show(active, SW_SHOW);
-            SetForegroundWindow(active);
+            stack_focus(active);
         }
     }
 }
@@ -1394,7 +1642,7 @@ bool zones_find_window(
     size_t *out_zone_idx,
     size_t *out_stack_idx
 ) {
-    if (hwnd == nullptr) {
+    if (hwnd == nullptr || !window_on_active_desktop(hwnd)) {
         return false;
     }
 
@@ -1438,27 +1686,32 @@ void zones_cycle_stack(HMONITOR hmon, size_t zone_idx, int delta) {
     if (z->count <= 1) {
         if (z->count == 1) {
             stack_show(z->windows[0], SW_SHOW);
-            SetForegroundWindow(z->windows[0]);
+            stack_focus(z->windows[0]);
         }
         return;
     }
 
-    HWND current = z->windows[z->active_idx];
-    if (current != nullptr && IsWindow(current)) {
+    size_t old_active = z->active_idx;
+    size_t next_idx = old_active;
+    for (size_t i = 1; i < z->count; i++) {
+        next_idx = delta >= 0 ? (next_idx + 1) % z->count
+                             : (next_idx == 0 ? z->count - 1 : next_idx - 1);
+        HWND next = z->windows[next_idx];
+        if (!window_on_active_desktop(next)) {
+            continue;
+        }
+        // Never hide the last visible window until its replacement is actually shown.
+        if (!zones_snap_window(next, mon->handle, z->rect) || !IsWindowVisible(next)) {
+            return;
+        }
+        HWND current = z->windows[old_active];
+        z->active_idx = next_idx;
+        stack_show(next, SW_SHOWNOACTIVATE);
+        stack_focus(next);
         stack_hide(current);
+        zones_set_selected_zone(mon->handle, zone_idx);
+        return;
     }
-
-    if (delta >= 0) {
-        z->active_idx = (z->active_idx + 1) % z->count;
-    } else {
-        z->active_idx = (z->active_idx == 0) ? (z->count - 1) : (z->active_idx - 1);
-    }
-
-    HWND next = z->windows[z->active_idx];
-    zones_snap_window(next, mon->handle, z->rect);
-    stack_show(next, SW_SHOW);
-    SetForegroundWindow(next);
-    zones_set_selected_zone(mon->handle, zone_idx);
 }
 
 void zones_cycle_active_stack(HWND active_hwnd, int delta) {
@@ -1567,7 +1820,7 @@ void zones_arrange_existing_windows(HMONITOR target_hmon) {
     }
 
     if (orig_fg != nullptr && IsWindow(orig_fg) && IsWindowVisible(orig_fg)) {
-        SetForegroundWindow(orig_fg);
+        stack_focus(orig_fg);
         HMONITOR fg_mon = nullptr;
         size_t fg_zone  = 0;
         if (zones_find_window(orig_fg, &fg_mon, &fg_zone, nullptr)) {
@@ -1702,11 +1955,13 @@ LayoutId zones_cycle_layout(HMONITOR hmon) {
 
 void zones_on_window_destroyed(HWND hwnd) {
     remove_window_from_all_zones_ex(hwnd, true);
+    reconcile_desktop_windows(hwnd);
     hidden_untrack(hwnd);
 }
 
 void zones_on_window_foreground(HWND hwnd) {
-    if (hwnd == nullptr || !IsWindow(hwnd)) {
+    zones_on_window_desktop_changed(hwnd);
+    if (hwnd == nullptr || !IsWindow(hwnd) || !window_on_active_desktop(hwnd)) {
         return;
     }
 
@@ -1745,19 +2000,28 @@ void zones_on_window_foreground(HWND hwnd) {
     }
 }
 
-void restore_all_windows(void) {
-    size_t mon_limit = (g_monitor_count <= MAX_MONITORS) ? g_monitor_count : MAX_MONITORS;
+static void restore_monitor_windows(MonitorZones *monitors, size_t count) {
+    size_t mon_limit = count <= MAX_MONITORS ? count : MAX_MONITORS;
     for (size_t m_idx = 0; m_idx < mon_limit; m_idx++) {
-        MonitorZones *mon = &g_monitors[m_idx];
+        MonitorZones *mon = &monitors[m_idx];
         for (size_t z_idx = 0; z_idx < MAX_ZONES_PER_LAYOUT; z_idx++) {
             ZoneStack *z = &mon->zones[z_idx];
             size_t w_limit = (z->count <= MAX_STACK) ? z->count : MAX_STACK;
             for (size_t i = 0; i < w_limit; i++) {
                 HWND h = z->windows[i];
                 if (h != nullptr && IsWindow(h)) {
-                    ShowWindow(h, SW_SHOW);
+                    ShowWindow(h, SW_SHOWNOACTIVATE);
                 }
             }
+        }
+    }
+}
+
+void restore_all_windows(void) {
+    restore_monitor_windows(g_monitors, g_monitor_count);
+    for (DesktopState *state = g_desktops; state != nullptr; state = state->next) {
+        if (state != g_active_desktop) {
+            restore_monitor_windows(state->monitors, state->monitor_count);
         }
     }
 
@@ -1765,9 +2029,26 @@ void restore_all_windows(void) {
     for (size_t i = 0; i < g_hidden_count; i++) {
         HWND h = (HWND)(uintptr_t)g_hidden[i].hwnd;
         if (IsWindow(h) && !IsWindowVisible(h)) {
-            ShowWindow(h, SW_SHOW);
+            ShowWindow(h, SW_SHOWNOACTIVATE);
         }
     }
     g_hidden_count = 0;
     journal_save();
+}
+
+void zones_shutdown(void) {
+    restore_all_windows();
+    while (g_desktops != nullptr) {
+        DesktopState *next = g_desktops->next;
+        free(g_desktops);
+        g_desktops = next;
+    }
+    g_active_desktop = nullptr;
+    g_desktop_ready = false;
+    g_last_desktop_reconcile = 0;
+    memset(g_monitors, 0, sizeof(g_monitors));
+    g_monitor_count = 0;
+    g_selected_hmon = nullptr;
+    g_selected_zone_idx = 0;
+    g_has_selection = false;
 }

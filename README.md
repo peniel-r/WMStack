@@ -34,6 +34,7 @@ It is a single native executable with no runtime dependencies. It runs from the 
 - **Drag-to-zone overlay**: hold a modifier while dragging a window to see the zones on that monitor and drop the window into one.
 - **Keyboard driven**: move windows between zones and across monitors, select zones, snap to a zone by number and switch layouts. Every binding can be changed.
 - **Multi-monitor and per-monitor DPI aware**: each monitor has its own layout. Windows on a monitor you unplug are shown again.
+- **Virtual desktop isolation**: each Windows virtual desktop keeps its own monitor layouts, stacks and zone selection while WMStack runs. Switch desktops without pulling other desktops' windows into view.
 - **Selection border**: a click-through border around the selected zone, in your Windows accent color or any color you choose.
 - **Gaps and padding**: gaps between zones and padding at the screen edges, in pixels or as a percentage.
 - **Auto-arrange**: on startup, layout change or config reload, existing windows are placed into zones.
@@ -89,6 +90,16 @@ All of these can be changed in the [`[keybindings]`](#keybindings) section.
 
 Window movement and zone selection enter the opposite edge zone on the destination monitor, keeping the closest row or column. If there is no monitor in that direction, they wrap on the current monitor as before. Selecting an empty zone leaves the focused window unchanged; selection never moves windows between stacks.
 
+### Windows virtual desktops
+
+Virtual desktop isolation is enabled by default. Switch desktops with Task View or <kbd>Win</kbd>+<kbd>Ctrl</kbd>+<kbd>←</kbd> / <kbd>→</kbd>: WMStack keeps a separate set of layouts, window stacks and selected zones for each desktop. Returning to a desktop restores its state, including the active window in each stack. These desktop states last only until WMStack exits; they are not saved across restarts.
+
+Normal tiling, cycling and selection act only on the current desktop. Windows hidden by Windows on another desktop remain tracked, and WMStack does not show, focus or reposition them during a desktop switch. Moving a window to another desktop in Task View detaches it from its old stack: with `auto_arrange = true` it can join the destination desktop's layout; otherwise it stays floating at its native position. Deleting a desktop likewise leaves Windows' reassignment in place rather than pulling those windows back into their old stacks.
+
+Set `[general] virtual_desktops = false` to use one shared layout and stack state instead. Reloading after changing this option restores hidden windows without activating them, clears stack memberships and starts from the configured default layout. It does not migrate stacks between the two modes.
+
+If Windows cannot report the current desktop, WMStack pauses managed window actions until it can identify the desktop again, preserving the saved desktop states. If the required Windows desktop service cannot initialize with isolation enabled, WMStack refuses to start rather than managing the wrong desktop. **Restore All Windows** and quitting intentionally restore hidden windows from every desktop without changing focus; Windows still controls which desktop is visible.
+
 ### Built-in layouts
 
 | Config name | Display name | Zones |
@@ -107,7 +118,7 @@ Right-click the tray icon for:
 - **Override Windows Snap**: turn native Snap suppression on or off
 - **Start with Windows**: add or remove WMStack from `HKCU\...\Run`
 - **Open Config** / **Reload Config**
-- **Restore All Windows**: show every hidden window in every stack
+- **Restore All Windows**: restore hidden windows from every desktop's stacks without changing focus
 - **Exit WMStack**
 
 ### Command-line options
@@ -142,9 +153,12 @@ After editing it, choose **Reload Config** from the tray menu. The fully comment
 default_layout        = "split_50_50"  # built-in name or a custom layout's `name`
 override_windows_snap = true           # disable Aero Snap + Win+Arrows while running
 auto_arrange          = true           # arrange existing windows on startup/layout change/reload
+virtual_desktops      = true           # separate layouts/stacks/selection per Windows desktop
 uniwindow_padding_px  = 20             # 0..400, used when [spacing].edge_padding is "0px"
 drag_modifier         = "shift"        # "shift" | "ctrl" | "alt"
 ```
+
+`virtual_desktops = true` (the default) keeps separate monitor layouts, stacks and zone selection for each desktop in memory while WMStack runs; `false` uses shared state. Switching this option with **Reload Config** restores hidden windows without activating them, clears stack memberships and resets layouts to `default_layout`. Explicit Task View transfers stay on their destination desktop: `auto_arrange` can place them in that desktop's layout; otherwise they remain floating.
 </details>
 
 <details>
@@ -279,6 +293,7 @@ src/
 ├── main.c      Entry point, CLI parsing, message loop, hotkey dispatch, crash-safe restore
 ├── config.c/h  TOML loading, validation, defaults, keybinding parser
 ├── zones.c/h   Monitors, layouts, zone stacks, window placement and navigation
+├── desktops.c/h Windows virtual desktop identity and window ownership
 ├── hooks.c/h   WinEvent hooks (drag/focus/destroy), low-level keyboard hook, Snap override
 ├── overlay.c/h Layered drag overlay, layout flash, selection border
 └── tray.c/h    Notification-area icon, menu, autostart, toast notifications
@@ -286,9 +301,10 @@ src/
 
 ## How it works
 
-- **Window events** (`SetWinEventHook`) report window move/resize start and end, focus changes and window destruction. WMStack uses them to track drags and keep its stacks up to date.
+- **Window events** (`SetWinEventHook`) report window move/resize start and end, focus changes, window destruction and cloak changes. WMStack uses them to track drags and keep stack membership consistent with Task View transfers. A periodic desktop check also catches switches when the foreground window stays the same or the desktop is empty.
 - A **low-level keyboard hook** catches your configured shortcuts before Explorer does, so <kbd>Win</kbd>+arrow keys reach WMStack instead of Windows Snap. `RegisterHotKey` is registered as a backup for when an elevated window has focus.
-- **Hidden stack windows** are hidden with `ShowWindow(SW_HIDE)` and shown again when you cycle to them or when WMStack exits. Each hidden window is also recorded on disk (handle, process ID and window class), so the next run can show them if WMStack was killed. A window is shown only if its process ID and class still match, because Windows reuses window handles.
+- **Hidden stack windows** are hidden with `ShowWindow(SW_HIDE)` and shown again when you cycle to them on their desktop, explicitly restore them or exit WMStack. Each hidden window is also recorded on disk (handle, process ID and window class), so the next run can show them if WMStack was killed. Recovery shows a window only if its process ID and class still match, because Windows reuses window handles.
+- **Virtual desktop ownership** uses the public Windows virtual desktop API; identifying the current desktop also reads Explorer's desktop ID from the registry, using the Windows 11 global or Windows 10 session value without modifying either. This follows the PowerToys approach and does not use undocumented COM interfaces. Layouts and stacks are kept separately in memory; managed windows are never moved between desktops by WMStack.
 - **Monitor geometry** is cached and refreshed when the display or taskbar changes and when a drag starts, instead of on every 16 ms drag poll.
 - **Placement** reads `DWMWA_EXTENDED_FRAME_BOUNDS` to account for invisible window borders, so windows fit their zones exactly on any DPI.
 - **Snap override** changes `SPI_SETWINARRANGING` / `DOCKMOVING` / `SNAPSIZING` only for the current session, without writing to the registry, and restores the previous values on exit.
