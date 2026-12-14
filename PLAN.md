@@ -50,15 +50,7 @@ Effort: **S** about a day, **M** a few days, **L** a week or more.
 
 ## 3. Move windows across monitors
 
-**Why:** `find_neighbor_zone()` wraps around to the opposite edge of the same monitor, so you can't move a window to another monitor from the keyboard.
-
-**Design**
-- When `zones_move_window_direction()` finds no zone in the requested direction, look for a monitor next to the current one (compare the `monitor_area` rects of connected monitors) and move the window to the nearest edge zone there (`find_edge_zone(mon, -dx, -dy)`).
-- Keep the wrap-around as the fallback when there is no monitor in that direction.
-- Apply the same rule to `zones_select_direction()` so zone selection also crosses monitors.
-- New option: `[general] cross_monitor = true` (set it to `false` to keep today's behavior).
-
-**Done when:** with two monitors side by side, <kbd>Win</kbd>+<kbd>→</kbd> from the right-most zone of the left monitor moves the window to the left-most zone of the right monitor at the right DPI, and a single-monitor setup still wraps around.
+**Implemented:** <kbd>Win</kbd>+arrows move through zones on the current monitor, then cross to a monitor in the requested direction. Zone selection (<kbd>Win</kbd>+<kbd>Alt</kbd>+arrows) uses the same navigation and focuses the destination's active window without moving windows. The destination is an opposite-edge zone in the closest row or column. With no monitor in that direction, both keep the existing wrap-around behavior. No configuration option is required.
 
 ---
 

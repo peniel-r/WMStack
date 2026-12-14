@@ -1031,12 +1031,22 @@ void zones_add_window(HMONITOR hmon, size_t zone_idx, HWND hwnd) {
         return;
     }
 
-    remove_window_from_all_zones_ex(hwnd, false);
-
-    prune_dead_windows(mon, zone_idx, false);
+    // A full destination must not detach the window from its source stack.
     if (target_zone->count >= MAX_STACK) {
-        return;
+        bool already_here = false;
+        for (size_t i = 0; i < target_zone->count; i++) {
+            if (target_zone->windows[i] == hwnd) {
+                already_here = true;
+                break;
+            }
+        }
+        if (!already_here) {
+            return;
+        }
     }
+
+    remove_window_from_all_zones_ex(hwnd, false);
+    prune_dead_windows(mon, zone_idx, false);
 
     // Hide the previously active window in the destination zone
     if (target_zone->count > 0) {
@@ -1083,8 +1093,82 @@ static size_t find_edge_zone(const MonitorZones *mon, int dx, int dy) {
     return best_idx;
 }
 
-static size_t find_neighbor_zone(const MonitorZones *mon, size_t from_idx, int dx, int dy) {
-    if (mon == nullptr || mon->zone_count <= 1) {
+static MonitorZones *find_neighbor_monitor(
+    const MonitorZones *from, size_t from_idx, int dx, int dy, size_t *out_zone
+) {
+    bool horizontal = dx != 0;
+    bool negative   = dx < 0 || dy < 0;
+    Zone source     = from->zones[from_idx].rect;
+    double axis_pos = horizontal
+        ? from->work_area.top + (source.y + source.h * 0.5) *
+            ((double)from->work_area.bottom - from->work_area.top)
+        : from->work_area.left + (source.x + source.w * 0.5) *
+            ((double)from->work_area.right - from->work_area.left);
+    double from_start = horizontal ? from->monitor_area.left : from->monitor_area.top;
+    double from_end   = horizontal ? from->monitor_area.right : from->monitor_area.bottom;
+
+    MonitorZones *best = nullptr;
+    double best_score = 0.0;
+    for (size_t i = 0; i < g_monitor_count; i++) {
+        MonitorZones *candidate = &g_monitors[i];
+        if (candidate == from || !candidate->connected || candidate->zone_count == 0) {
+            continue;
+        }
+
+        RECT area = candidate->monitor_area;
+        double start = horizontal ? area.left : area.top;
+        double end   = horizontal ? area.right : area.bottom;
+        double gap   = negative ? from_start - end : start - from_end;
+        if (gap < 0.0) {
+            continue; // The monitor must lie beyond the requested edge.
+        }
+
+        double low  = horizontal ? area.top : area.left;
+        double high = horizontal ? area.bottom : area.right;
+        double offset = fmax(0.0, fmax(low - axis_pos, axis_pos - high));
+        double score  = gap + offset * 2.5;
+        if (best == nullptr || score < best_score) {
+            best       = candidate;
+            best_score = score;
+        }
+    }
+    if (best == nullptr) {
+        return nullptr;
+    }
+
+    // Enter at the opposite edge, keeping the closest row/column in screen pixels.
+    size_t edge_idx = find_edge_zone(best, -dx, -dy);
+    Zone edge       = best->zones[edge_idx].rect;
+    double edge_pos = horizontal ? edge.x + edge.w * 0.5 : edge.y + edge.h * 0.5;
+    size_t best_idx = edge_idx;
+    double best_offset = 0.0;
+    bool have_zone = false;
+    for (size_t i = 0; i < best->zone_count; i++) {
+        Zone z = best->zones[i].rect;
+        double pos = horizontal ? z.x + z.w * 0.5 : z.y + z.h * 0.5;
+        if (fabs(pos - edge_pos) > 1e-4) {
+            continue;
+        }
+        double center = horizontal
+            ? best->work_area.top + (z.y + z.h * 0.5) *
+                ((double)best->work_area.bottom - best->work_area.top)
+            : best->work_area.left + (z.x + z.w * 0.5) *
+                ((double)best->work_area.right - best->work_area.left);
+        double offset = fabs(center - axis_pos);
+        if (!have_zone || offset < best_offset) {
+            have_zone   = true;
+            best_idx    = i;
+            best_offset = offset;
+        }
+    }
+    *out_zone = best_idx;
+    return best;
+}
+
+static size_t find_neighbor_zone(
+    const MonitorZones *mon, size_t from_idx, int dx, int dy, MonitorZones **out_monitor
+) {
+    if (mon == nullptr || mon->zone_count == 0) {
         return 0;
     }
     if (from_idx >= mon->zone_count) {
@@ -1144,6 +1228,13 @@ static size_t find_neighbor_zone(const MonitorZones *mon, size_t from_idx, int d
 
     if (found) {
         return best_idx;
+    }
+
+    size_t next_zone = 0;
+    MonitorZones *next = find_neighbor_monitor(mon, from_idx, dx, dy, &next_zone);
+    if (next != nullptr) {
+        *out_monitor = next;
+        return next_zone;
     }
 
     // Wrap around to the opposite edge along the requested axis
@@ -1238,7 +1329,7 @@ void zones_move_window_direction(HWND hwnd, int dx, int dy) {
     if (zones_find_window(hwnd, &cur_mon, &cur_zone, nullptr)) {
         MonitorZones *mon = zones_get_monitor(cur_mon);
         if (mon != nullptr && mon->zone_count > 0) {
-            size_t next_zone = find_neighbor_zone(mon, cur_zone, dx, dy);
+            size_t next_zone = find_neighbor_zone(mon, cur_zone, dx, dy, &mon);
             zones_add_window(mon->handle, next_zone, hwnd);
             return;
         }
@@ -1282,7 +1373,7 @@ void zones_select_direction(int dx, int dy) {
         return;
     }
 
-    size_t next_zone = have_cur ? find_neighbor_zone(mon, cur_zone, dx, dy)
+    size_t next_zone = have_cur ? find_neighbor_zone(mon, cur_zone, dx, dy, &mon)
                                 : find_edge_zone(mon, dx, dy);
     zones_set_selected_zone(mon->handle, next_zone);
 

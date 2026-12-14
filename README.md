@@ -32,7 +32,7 @@ It is a single native executable with no runtime dependencies. It runs from the 
 - **Zone layouts per monitor**: five built-in layouts and up to 11 custom layouts with up to 8 zones each.
 - **Window stacks**: each zone holds up to 32 windows. Cycle through them with <kbd>Win</kbd>+<kbd>PgUp</kbd> / <kbd>PgDn</kbd>.
 - **Drag-to-zone overlay**: hold a modifier while dragging a window to see the zones on that monitor and drop the window into one.
-- **Keyboard driven**: move windows between zones, select zones, snap to a zone by number and switch layouts. Every binding can be changed.
+- **Keyboard driven**: move windows between zones and across monitors, select zones, snap to a zone by number and switch layouts. Every binding can be changed.
 - **Multi-monitor and per-monitor DPI aware**: each monitor has its own layout. Windows on a monitor you unplug are shown again.
 - **Selection border**: a click-through border around the selected zone, in your Windows accent color or any color you choose.
 - **Gaps and padding**: gaps between zones and padding at the screen edges, in pixels or as a percentage.
@@ -78,14 +78,16 @@ This builds a release package, copies it to `%LOCALAPPDATA%\Programs\wmstack`, a
 | Shortcut | Action |
 | --- | --- |
 | <kbd>Shift</kbd> + drag a window | Show the zone overlay on the cursor's monitor; drop to add the window to that zone's stack |
-| <kbd>Win</kbd> + <kbd>←</kbd> <kbd>→</kbd> <kbd>↑</kbd> <kbd>↓</kbd> | Move the focused window to the neighboring zone |
-| <kbd>Win</kbd> + <kbd>Alt</kbd> + <kbd>←</kbd> <kbd>→</kbd> <kbd>↑</kbd> <kbd>↓</kbd> | Select a neighboring zone and focus its active window |
+| <kbd>Win</kbd> + <kbd>←</kbd> <kbd>→</kbd> <kbd>↑</kbd> <kbd>↓</kbd> | Move the focused window to the neighboring zone; at an edge, cross to a monitor in that direction |
+| <kbd>Win</kbd> + <kbd>Alt</kbd> + <kbd>←</kbd> <kbd>→</kbd> <kbd>↑</kbd> <kbd>↓</kbd> | Select a neighboring zone and focus its active window; at an edge, cross to a monitor in that direction |
 | <kbd>Win</kbd> + <kbd>PgUp</kbd> / <kbd>PgDn</kbd> | Cycle through the windows stacked in the current zone |
 | <kbd>Win</kbd> + <kbd>Alt</kbd> + <kbd>1</kbd> … <kbd>8</kbd> | Snap the focused window into zone 1–8 |
 | <kbd>Win</kbd> + <kbd>Alt</kbd> + <kbd>L</kbd> | Switch to the next layout on the active monitor and re-snap its windows |
 | <kbd>Win</kbd> + <kbd>Alt</kbd> + <kbd>Q</kbd> | Restore all hidden windows and Windows Snap, then quit |
 
 All of these can be changed in the [`[keybindings]`](#keybindings) section.
+
+Window movement and zone selection enter the opposite edge zone on the destination monitor, keeping the closest row or column. If there is no monitor in that direction, they wrap on the current monitor as before. Selecting an empty zone leaves the focused window unchanged; selection never moves windows between stacks.
 
 ### Built-in layouts
 
