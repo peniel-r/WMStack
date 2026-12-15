@@ -49,6 +49,10 @@ pub fn build(b: *std.Build) !void {
         },
         .flags = &.{ "-std=c23", "-O2", "-Wall", "-Wextra", "-pedantic" },
     });
+    exe.root_module.addWin32ResourceFile(.{
+        .file = b.path("src/wmstack.rc"),
+        .include_paths = &.{b.path("src")},
+    });
     exe.root_module.addCMacro("WMSTACK_VERSION", b.fmt("\"{s}\"", .{version}));
     exe.subsystem = if (console) .console else .windows;
     for ([_][]const u8{ "user32", "gdi32", "dwmapi", "shell32", "advapi32", "ole32", "uuid" }) |name| {

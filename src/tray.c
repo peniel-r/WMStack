@@ -2,6 +2,7 @@
 #include "config.h"
 #include "hooks.h"
 #include "overlay.h"
+#include "resource.h"
 #include "zones.h"
 
 #include <shellapi.h>
@@ -40,78 +41,14 @@ static bool          g_icon_added          = false;
 static wchar_t       g_version_wide[64]    = L"0.1.0";
 static TrayCallbacks g_callbacks           = {};
 
-static inline uint32_t argb(uint8_t a, uint8_t r, uint8_t g, uint8_t b) {
-    return ((uint32_t)a << 24) | ((uint32_t)r << 16) | ((uint32_t)g << 8) | (uint32_t)b;
-}
-
-static void fill_icon_rect(uint32_t *px, int size, int x0, int y0, int x1, int y1, uint32_t col) {
-    for (int y = y0; y < y1; y++) {
-        if (y < 0 || y >= size) continue;
-        for (int x = x0; x < x1; x++) {
-            if (x < 0 || x >= size) continue;
-            px[y * size + x] = col;
-        }
+static HICON load_tray_icon(void) {
+    // The tray shows small icons; pick the closest size from the embedded .ico.
+    HICON icon = (HICON)LoadImageW(g_tray_hinst, MAKEINTRESOURCEW(IDI_WMSTACK), IMAGE_ICON,
+                                   GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON),
+                                   LR_DEFAULTCOLOR);
+    if (icon == nullptr) {
+        icon = LoadIconW(nullptr, (LPCWSTR)IDI_APPLICATION);
     }
-}
-
-static HICON create_tray_icon(void) {
-    constexpr int SIZE = 32;
-
-    BITMAPV5HEADER bi = {};
-    bi.bV5Size        = sizeof(BITMAPV5HEADER);
-    bi.bV5Width       = SIZE;
-    bi.bV5Height      = -SIZE; // Top-down
-    bi.bV5Planes      = 1;
-    bi.bV5BitCount    = 32;
-    bi.bV5Compression = BI_BITFIELDS;
-    bi.bV5RedMask     = 0x00FF0000u;
-    bi.bV5GreenMask   = 0x0000FF00u;
-    bi.bV5BlueMask    = 0x000000FFu;
-    bi.bV5AlphaMask   = 0xFF000000u;
-
-    HDC screen_dc = GetDC(nullptr);
-    if (screen_dc == nullptr) {
-        return nullptr;
-    }
-
-    void *bits = nullptr;
-    HBITMAP color_bmp = CreateDIBSection(screen_dc, (BITMAPINFO *)&bi, DIB_RGB_COLORS, &bits, nullptr, 0);
-    ReleaseDC(nullptr, screen_dc);
-    if (color_bmp == nullptr || bits == nullptr) {
-        if (color_bmp != nullptr) DeleteObject(color_bmp);
-        return nullptr;
-    }
-
-    uint32_t *px = (uint32_t *)bits;
-    memset(px, 0, (size_t)(SIZE * SIZE) * sizeof(uint32_t));
-
-    uint32_t bg     = argb(255, 20, 26, 36);
-    uint32_t border = argb(255, 76, 194, 255);
-    uint32_t left   = argb(255, 12, 112, 212);
-    uint32_t top_r  = argb(255, 56, 189, 248);
-    uint32_t bot_r  = argb(255, 36, 78, 126);
-
-    // Outer framed card
-    fill_icon_rect(px, SIZE, 2, 3, 30, 29, border);
-    fill_icon_rect(px, SIZE, 4, 5, 28, 27, bg);
-
-    // Left main zone + stacked right panes
-    fill_icon_rect(px, SIZE, 6, 7, 16, 25, left);
-    fill_icon_rect(px, SIZE, 18, 7, 26, 15, top_r);
-    fill_icon_rect(px, SIZE, 18, 17, 26, 25, bot_r);
-
-    HBITMAP mask_bmp = CreateBitmap(SIZE, SIZE, 1, 1, nullptr);
-    ICONINFO ii = {
-        .fIcon    = TRUE,
-        .xHotspot = 0,
-        .yHotspot = 0,
-        .hbmMask  = mask_bmp,
-        .hbmColor = color_bmp,
-    };
-
-    HICON icon = CreateIconIndirect(&ii);
-    if (mask_bmp != nullptr) DeleteObject(mask_bmp);
-    DeleteObject(color_bmp);
     return icon;
 }
 
@@ -472,10 +409,7 @@ bool tray_init(HINSTANCE hinstance, const char *version, TrayCallbacks callbacks
     }
     zones_add_internal_window(g_tray_hwnd);
 
-    g_tray_icon = create_tray_icon();
-    if (g_tray_icon == nullptr) {
-        g_tray_icon = LoadIconW(nullptr, (LPCWSTR)IDI_APPLICATION);
-    }
+    g_tray_icon = load_tray_icon();
 
     add_tray_icon();
     return g_icon_added;

@@ -9,6 +9,6 @@
             .hash = "N-V-__8AAG31BAA28xgQ0ke7bbXLW8gT6IFo17Lijc-uhEup",
         },
     },
-    .paths = .{ "build.zig", "build.zig.zon", "build-support", "src", "scripts", "wmstack.toml", "README.md", "LICENSE" },
+    .paths = .{ "assets", "build.zig", "build.zig.zon", "build-support", "src", "scripts", "wmstack.toml", "README.md", "LICENSE" },
 }
 
