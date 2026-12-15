@@ -30,6 +30,15 @@ static const char *DEFAULT_TOML_TEMPLATE =
     "# Automatically arrange existing visible windows on startup, layout change, or config reload\n"
     "auto_arrange = true\n"
     "\n"
+    "# Automatically reload configuration when wmstack.toml is saved\n"
+    "watch_config = true\n"
+    "\n"
+    "# Remember each monitor's layout across restarts in %APPDATA%\\wmstack\\state.toml\n"
+    "remember_layouts = true\n"
+    "\n"
+    "# Automatically tile newly opened windows\n"
+    "auto_tile_new = true\n"
+    "\n"
     "# Fallback edge padding in pixels for Uniwindow when [spacing].edge_padding is \"0px\"\n"
     "uniwindow_padding_px = 20\n"
     "\n"
@@ -51,6 +60,12 @@ static const char *DEFAULT_TOML_TEMPLATE =
     "color = \"accent\"\n"
     "alpha = 255\n"
     "\n"
+    "[stack_indicator]\n"
+    "# Show an indicator on zones that hold more than one window\n"
+    "enabled  = true\n"
+    "style    = \"badge\"       # \"badge\" | \"tabs\"\n"
+    "position = \"top-right\"   # \"top-right\" | \"top-left\" | \"bottom-right\" | \"bottom-left\"\n"
+    "\n"
     "[keybindings]\n"
     "# Format: Modifier+...+Key (Win, Alt, Ctrl, Shift + key name, or \"none\" to unbind)\n"
     "move_left    = \"Win+Left\"\n"
@@ -71,8 +86,10 @@ static const char *DEFAULT_TOML_TEMPLATE =
     "snap_zone_5  = \"Win+Alt+5\"\n"
     "snap_zone_6  = \"Win+Alt+6\"\n"
     "snap_zone_7  = \"Win+Alt+7\"\n"
-    "snap_zone_8  = \"Win+Alt+8\"\n"
-    "quit        = \"Win+Alt+Q\"\n"
+    "snap_zone_8       = \"Win+Alt+8\"\n"
+    "toggle_float      = \"Win+Alt+F\"\n"
+    "toggle_fullscreen = \"Win+Alt+Enter\"\n"
+    "quit              = \"Win+Alt+Q\"\n"
     "\n"
     "[exclusions]\n"
     "# Automatically exclude Windows dialogs, popups, tooltips, and flyouts\n"
@@ -104,7 +121,15 @@ static const char *DEFAULT_TOML_TEMPLATE =
     "#   { x = 0.0,  y = 0.0, w = 0.25, h = 1.0, padding_px = 0 },\n"
     "#   { x = 0.25, y = 0.0, w = 0.50, h = 1.0, padding_px = 0 },\n"
     "#   { x = 0.75, y = 0.0, w = 0.25, h = 1.0, padding_px = 0 },\n"
-    "# ]\n";
+    "# ]\n"
+    "\n"
+    "# Example per-app placement rule:\n"
+    "# [[rules]]\n"
+    "# process = \"Code.exe\"      # match on process / class / title (case-insensitive)\n"
+    "# zone    = 1               # 1-based zone index, optional\n"
+    "# monitor = 1               # 1-based monitor index, optional\n"
+    "# layout  = \"main_60_40\"    # switch that monitor to this layout first, optional\n"
+    "# float   = false           # true = never tile, optional\n";
 
 static void set_error(char *buf, size_t cap, const char *msg) {
     if (buf == nullptr || cap == 0) {
@@ -433,6 +458,9 @@ void config_set_defaults(WMStackConfig *cfg) {
         .override_windows_snap  = true,
         .virtual_desktops       = true,
         .auto_arrange           = true,
+        .watch_config           = true,
+        .remember_layouts       = true,
+        .auto_tile_new          = true,
         .uniwindow_padding_px   = 20,
         .drag_modifier_vk       = VK_SHIFT,
         .overlay_flash_ms       = 850,
@@ -451,6 +479,11 @@ void config_set_defaults(WMStackConfig *cfg) {
             .use_accent_color = true,
             .custom_color     = { 0, 120, 215, 255 },
             .alpha            = 255,
+        },
+        .stack_indicator        = {
+            .enabled  = true,
+            .style    = STACK_STYLE_BADGE,
+            .position = STACK_POS_TOP_RIGHT,
         },
         .exclusions             = {
             .exclude_dialogs = true,
@@ -476,8 +509,10 @@ void config_set_defaults(WMStackConfig *cfg) {
     cfg->keybindings[ACTION_SNAP_ZONE_5]  = (KeyChord){ MOD_WIN | MOD_ALT, '5',      true };
     cfg->keybindings[ACTION_SNAP_ZONE_6]  = (KeyChord){ MOD_WIN | MOD_ALT, '6',      true };
     cfg->keybindings[ACTION_SNAP_ZONE_7]  = (KeyChord){ MOD_WIN | MOD_ALT, '7',      true };
-    cfg->keybindings[ACTION_SNAP_ZONE_8]  = (KeyChord){ MOD_WIN | MOD_ALT, '8',      true };
-    cfg->keybindings[ACTION_QUIT]         = (KeyChord){ MOD_WIN | MOD_ALT, 'Q',      true };
+    cfg->keybindings[ACTION_SNAP_ZONE_8]       = (KeyChord){ MOD_WIN | MOD_ALT, '8',       true };
+    cfg->keybindings[ACTION_TOGGLE_FLOAT]      = (KeyChord){ MOD_WIN | MOD_ALT, 'F',       true };
+    cfg->keybindings[ACTION_TOGGLE_FULLSCREEN] = (KeyChord){ MOD_WIN | MOD_ALT, VK_RETURN, true };
+    cfg->keybindings[ACTION_QUIT]              = (KeyChord){ MOD_WIN | MOD_ALT, 'Q',       true };
 }
 
 static void parse_general_section(toml_datum_t root, WMStackConfig *cfg) {
@@ -499,6 +534,21 @@ static void parse_general_section(toml_datum_t root, WMStackConfig *cfg) {
     d = toml_seek(root, "general.auto_arrange");
     if (d.type == TOML_BOOLEAN) {
         cfg->auto_arrange = d.u.boolean;
+    }
+
+    d = toml_seek(root, "general.watch_config");
+    if (d.type == TOML_BOOLEAN) {
+        cfg->watch_config = d.u.boolean;
+    }
+
+    d = toml_seek(root, "general.remember_layouts");
+    if (d.type == TOML_BOOLEAN) {
+        cfg->remember_layouts = d.u.boolean;
+    }
+
+    d = toml_seek(root, "general.auto_tile_new");
+    if (d.type == TOML_BOOLEAN) {
+        cfg->auto_tile_new = d.u.boolean;
     }
 
     d = toml_seek(root, "general.uniwindow_padding_px");
@@ -636,6 +686,35 @@ static void parse_selection_border_section(toml_datum_t root, WMStackConfig *cfg
     }
 }
 
+static void parse_stack_indicator_section(toml_datum_t root, WMStackConfig *cfg) {
+    toml_datum_t d = toml_seek(root, "stack_indicator.enabled");
+    if (d.type == TOML_BOOLEAN) {
+        cfg->stack_indicator.enabled = d.u.boolean;
+    }
+
+    d = toml_seek(root, "stack_indicator.style");
+    if (d.type == TOML_STRING && d.u.s != nullptr) {
+        if (ascii_iequals(d.u.s, "tabs")) {
+            cfg->stack_indicator.style = STACK_STYLE_TABS;
+        } else if (ascii_iequals(d.u.s, "badge")) {
+            cfg->stack_indicator.style = STACK_STYLE_BADGE;
+        }
+    }
+
+    d = toml_seek(root, "stack_indicator.position");
+    if (d.type == TOML_STRING && d.u.s != nullptr) {
+        if (ascii_iequals(d.u.s, "top-right") || ascii_iequals(d.u.s, "top_right")) {
+            cfg->stack_indicator.position = STACK_POS_TOP_RIGHT;
+        } else if (ascii_iequals(d.u.s, "top-left") || ascii_iequals(d.u.s, "top_left")) {
+            cfg->stack_indicator.position = STACK_POS_TOP_LEFT;
+        } else if (ascii_iequals(d.u.s, "bottom-right") || ascii_iequals(d.u.s, "bottom_right")) {
+            cfg->stack_indicator.position = STACK_POS_BOTTOM_RIGHT;
+        } else if (ascii_iequals(d.u.s, "bottom-left") || ascii_iequals(d.u.s, "bottom_left")) {
+            cfg->stack_indicator.position = STACK_POS_BOTTOM_LEFT;
+        }
+    }
+}
+
 static void parse_string_array_w(
     toml_datum_t arr,
     wchar_t out[][CONFIG_EXCLUSION_LEN],
@@ -707,8 +786,10 @@ static const KeybindingEntry g_keybinding_map[] = {
     { "keybindings.snap_zone_5",  ACTION_SNAP_ZONE_5  },
     { "keybindings.snap_zone_6",  ACTION_SNAP_ZONE_6  },
     { "keybindings.snap_zone_7",  ACTION_SNAP_ZONE_7  },
-    { "keybindings.snap_zone_8",  ACTION_SNAP_ZONE_8  },
-    { "keybindings.quit",         ACTION_QUIT         },
+    { "keybindings.snap_zone_8",       ACTION_SNAP_ZONE_8       },
+    { "keybindings.toggle_float",      ACTION_TOGGLE_FLOAT      },
+    { "keybindings.toggle_fullscreen", ACTION_TOGGLE_FULLSCREEN },
+    { "keybindings.quit",              ACTION_QUIT              },
 };
 
 constexpr size_t KEYBINDING_MAP_COUNT = sizeof(g_keybinding_map) / sizeof(g_keybinding_map[0]);
@@ -840,6 +921,67 @@ static void parse_custom_layouts(toml_datum_t root, WMStackConfig *cfg) {
     }
 }
 
+static void parse_rules_section(toml_datum_t root, WMStackConfig *cfg) {
+    toml_datum_t rules = toml_get(root, "rules");
+    if (rules.type != TOML_ARRAY) {
+        return;
+    }
+
+    for (int32_t i = 0; i < rules.u.arr.size && cfg->rule_count < CONFIG_MAX_RULES; i++) {
+        toml_datum_t entry = rules.u.arr.elem[i];
+        if (entry.type != TOML_TABLE) {
+            continue;
+        }
+
+        ConfigRule rule = {};
+
+        toml_datum_t proc_d = toml_get(entry, "process");
+        if (proc_d.type == TOML_STRING && proc_d.u.s != nullptr && proc_d.u.s[0] != '\0') {
+            MultiByteToWideChar(CP_UTF8, 0, proc_d.u.s, -1, rule.process, CONFIG_EXCLUSION_LEN);
+            rule.process[CONFIG_EXCLUSION_LEN - 1] = L'\0';
+        }
+
+        toml_datum_t cls_d = toml_get(entry, "class");
+        if (cls_d.type == TOML_STRING && cls_d.u.s != nullptr && cls_d.u.s[0] != '\0') {
+            MultiByteToWideChar(CP_UTF8, 0, cls_d.u.s, -1, rule.window_class, CONFIG_EXCLUSION_LEN);
+            rule.window_class[CONFIG_EXCLUSION_LEN - 1] = L'\0';
+        }
+
+        toml_datum_t title_d = toml_get(entry, "title");
+        if (title_d.type == TOML_STRING && title_d.u.s != nullptr && title_d.u.s[0] != '\0') {
+            MultiByteToWideChar(CP_UTF8, 0, title_d.u.s, -1, rule.title, CONFIG_EXCLUSION_LEN);
+            rule.title[CONFIG_EXCLUSION_LEN - 1] = L'\0';
+        }
+
+        if (rule.process[0] == L'\0' && rule.window_class[0] == L'\0' && rule.title[0] == L'\0') {
+            continue;
+        }
+
+        toml_datum_t zone_d = toml_get(entry, "zone");
+        if (zone_d.type == TOML_INT64 && zone_d.u.int64 >= 1 && zone_d.u.int64 <= (int64_t)CONFIG_MAX_ZONES) {
+            rule.zone = (int)zone_d.u.int64;
+        }
+
+        toml_datum_t mon_d = toml_get(entry, "monitor");
+        if (mon_d.type == TOML_INT64 && mon_d.u.int64 >= 1 && mon_d.u.int64 <= 16) {
+            rule.monitor = (int)mon_d.u.int64;
+        }
+
+        toml_datum_t layout_d = toml_get(entry, "layout");
+        if (layout_d.type == TOML_STRING && layout_d.u.s != nullptr && layout_d.u.s[0] != '\0') {
+            snprintf(rule.layout, sizeof(rule.layout), "%s", layout_d.u.s);
+        }
+
+        toml_datum_t float_d = toml_get(entry, "float");
+        if (float_d.type == TOML_BOOLEAN) {
+            rule.float_window = float_d.u.boolean;
+            rule.has_float    = true;
+        }
+
+        cfg->rules[cfg->rule_count++] = rule;
+    }
+}
+
 bool config_load(const wchar_t *explicit_path, WMStackConfig *out_cfg, char *err_buf, size_t err_cap) {
     WMStackConfig cfg = {};
     config_set_defaults(&cfg);
@@ -887,10 +1029,12 @@ bool config_load(const wchar_t *explicit_path, WMStackConfig *out_cfg, char *err
     parse_general_section(parsed.toptab, &cfg);
     parse_spacing_section(parsed.toptab, &cfg);
     parse_selection_border_section(parsed.toptab, &cfg);
+    parse_stack_indicator_section(parsed.toptab, &cfg);
     parse_exclusions_section(parsed.toptab, &cfg);
     parse_keybindings_section(parsed.toptab, &cfg);
     parse_overlay_section(parsed.toptab, &cfg);
     parse_custom_layouts(parsed.toptab, &cfg);
+    parse_rules_section(parsed.toptab, &cfg);
 
     toml_free(parsed);
 

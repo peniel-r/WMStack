@@ -11,9 +11,15 @@
 
 static const wchar_t *OVERLAY_CLASS_NAME = L"WMStackZoneOverlayClass";
 static const wchar_t *BORDER_CLASS_NAME  = L"WMStackSelectionBorderClass";
+static const wchar_t *BADGE_CLASS_NAME   = L"WMStackStackBadgeClass";
 constexpr UINT_PTR    TIMER_LAYOUT_FLASH = 101;
 constexpr UINT_PTR    TIMER_FG_SYNC      = 102;
+constexpr UINT_PTR    TIMER_BADGE_HOLD   = 103;
+constexpr UINT_PTR    TIMER_BADGE_FADE   = 104;
 constexpr UINT        FG_SYNC_INTERVAL_MS = 80;
+constexpr UINT        BADGE_HOLD_MS       = 1000;
+constexpr UINT        BADGE_FADE_TICK_MS  = 16;
+constexpr int         BADGE_FADE_STEP     = 20;
 constexpr UINT        WM_REFRESH_BORDER   = WM_APP + 0x43;
 constexpr UINT        WM_REFRESH_MONITORS = WM_APP + 0x44;
 
@@ -44,6 +50,10 @@ static COLORREF g_border_cached_rgb  = 0xFFFFFFFFu;
 static uint8_t  g_border_cached_a    = 0;
 static int      g_border_cached_thk  = 0;
 static HBRUSH   g_border_brush       = nullptr;
+
+static HWND     g_badge_hwnds[MAX_MONITORS]   = {};
+static bool     g_badge_visible[MAX_MONITORS] = {};
+static int      g_badge_alpha                 = 255;
 
 static inline uint32_t make_premul_argb(uint8_t a, uint8_t r, uint8_t g, uint8_t b) {
     uint32_t pr = ((uint32_t)r * a + 127u) / 255u;
@@ -416,6 +426,18 @@ static HWND g_last_observed_fg = nullptr;
 //   - Strictly ABOVE every normal managed window (0ms lag, immune to Foreground Lock)
 //   - Strictly BELOW every other visible WS_EX_TOPMOST window (Always-on-Top Task Manager,
 //     Start Menu, context menus, tooltips, drag preview overlay, etc.)
+static bool is_overlay_internal_hwnd(HWND hwnd) {
+    if (hwnd == g_border_hwnd || hwnd == g_overlay_hwnd) {
+        return true;
+    }
+    for (size_t i = 0; i < MAX_MONITORS; i++) {
+        if (g_badge_hwnds[i] == hwnd) {
+            return true;
+        }
+    }
+    return false;
+}
+
 static HWND find_bottom_of_topmost_band(void) {
     HWND last_topmost = nullptr;
     HWND cur = GetTopWindow(nullptr);
@@ -423,7 +445,7 @@ static HWND find_bottom_of_topmost_band(void) {
         if ((GetWindowLongPtrW(cur, GWL_EXSTYLE) & WS_EX_TOPMOST) == 0) {
             break; // Left the topmost band
         }
-        if (cur != g_border_hwnd && IsWindowVisible(cur)) {
+        if (!is_overlay_internal_hwnd(cur) && IsWindowVisible(cur)) {
             DWORD cloaked = 0;
             bool is_cloaked = SUCCEEDED(DwmGetWindowAttribute(cur, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) &&
                               cloaked != 0;
@@ -450,13 +472,22 @@ static void sync_border_with_foreground(void) {
 
     if (fg == g_last_observed_fg) {
         // Still keep border below any newly opened WS_EX_TOPMOST window (e.g. Always-on-Top Task Manager)
+        HWND insert_after = find_bottom_of_topmost_band();
         if (g_border_visible && g_border_hwnd != nullptr) {
-            HWND insert_after = find_bottom_of_topmost_band();
             SetWindowPos(
                 g_border_hwnd, insert_after,
                 0, 0, 0, 0,
                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE
             );
+        }
+        for (size_t i = 0; i < MAX_MONITORS; i++) {
+            if (g_badge_visible[i] && g_badge_hwnds[i] != nullptr) {
+                SetWindowPos(
+                    g_badge_hwnds[i], insert_after,
+                    0, 0, 0, 0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE
+                );
+            }
         }
         return;
     }
@@ -546,6 +577,37 @@ static LRESULT CALLBACK overlay_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPA
                 }
                 return 0;
             }
+            if (wparam == TIMER_BADGE_HOLD) {
+                KillTimer(hwnd, TIMER_BADGE_HOLD);
+                SetTimer(hwnd, TIMER_BADGE_FADE, BADGE_FADE_TICK_MS, nullptr);
+                return 0;
+            }
+            if (wparam == TIMER_BADGE_FADE) {
+                g_badge_alpha -= BADGE_FADE_STEP;
+                if (g_badge_alpha <= 0) {
+                    g_badge_alpha = 0;
+                    KillTimer(hwnd, TIMER_BADGE_FADE);
+                    overlay_hide_stack_badges();
+                } else {
+                    BLENDFUNCTION blend = {
+                        .BlendOp             = AC_SRC_OVER,
+                        .BlendFlags          = 0,
+                        .SourceConstantAlpha = (BYTE)g_badge_alpha,
+                        .AlphaFormat         = AC_SRC_ALPHA,
+                    };
+                    for (size_t i = 0; i < MAX_MONITORS; i++) {
+                        if (g_badge_visible[i] && g_badge_hwnds[i] != nullptr) {
+                            UpdateLayeredWindow(
+                                g_badge_hwnds[i], nullptr,
+                                nullptr, nullptr,
+                                nullptr, nullptr,
+                                0, &blend, ULW_ALPHA
+                            );
+                        }
+                    }
+                }
+                return 0;
+            }
             break;
 
         default:
@@ -620,6 +682,16 @@ bool overlay_init(HINSTANCE hinstance) {
         }
     }
 
+    WNDCLASSEXW badge_wc = {
+        .cbSize        = sizeof(WNDCLASSEXW),
+        .style         = CS_HREDRAW | CS_VREDRAW,
+        .lpfnWndProc   = overlay_wnd_proc,
+        .hInstance     = g_overlay_hinst,
+        .hCursor       = LoadCursorW(nullptr, (LPCWSTR)IDC_ARROW),
+        .lpszClassName = BADGE_CLASS_NAME,
+    };
+    RegisterClassExW(&badge_wc);
+
     // Desktop reconciliation must keep running even when the optional border is unavailable.
     return SetTimer(g_overlay_hwnd, TIMER_FG_SYNC, FG_SYNC_INTERVAL_MS, nullptr) != 0;
 }
@@ -627,7 +699,17 @@ bool overlay_init(HINSTANCE hinstance) {
 void overlay_shutdown(void) {
     overlay_hide();
     overlay_hide_selection_border();
+    overlay_hide_stack_badges();
     free_dib_surface();
+
+    for (size_t i = 0; i < MAX_MONITORS; i++) {
+        if (g_badge_hwnds[i] != nullptr) {
+            zones_remove_internal_window(g_badge_hwnds[i]);
+            DestroyWindow(g_badge_hwnds[i]);
+            g_badge_hwnds[i]   = nullptr;
+            g_badge_visible[i] = false;
+        }
+    }
 
     if (g_border_brush != nullptr) {
         DeleteObject(g_border_brush);
@@ -648,6 +730,7 @@ void overlay_shutdown(void) {
     }
 
     if (g_overlay_hinst != nullptr) {
+        UnregisterClassW(BADGE_CLASS_NAME, g_overlay_hinst);
         UnregisterClassW(BORDER_CLASS_NAME, g_overlay_hinst);
         UnregisterClassW(OVERLAY_CLASS_NAME, g_overlay_hinst);
     }
@@ -730,26 +813,31 @@ void overlay_hide_selection_border(void) {
 void overlay_update_selection_border(void) {
     if (!hooks_sync_virtual_desktop()) {
         overlay_hide_selection_border();
+        overlay_hide_stack_badges();
         return;
     }
     if (g_border_hwnd == nullptr) {
+        overlay_update_stack_badges();
         return;
     }
 
     const WMStackConfig *cfg = config_get();
     if (!cfg->selection_border.enabled) {
         overlay_hide_selection_border();
+        overlay_update_stack_badges();
         return;
     }
 
     RECT rc = {};
     if (!zones_get_selected_zone(nullptr, nullptr, &rc)) {
         overlay_hide_selection_border();
+        overlay_update_stack_badges();
         return;
     }
 
     if (!prepare_internal_window(g_border_hwnd)) {
         overlay_hide_selection_border();
+        overlay_update_stack_badges();
         return;
     }
 
@@ -828,6 +916,366 @@ void overlay_update_selection_border(void) {
 
     if (geom_changed || color_changed) {
         InvalidateRect(g_border_hwnd, nullptr, FALSE);
+    }
+
+    overlay_update_stack_badges();
+}
+
+static HWND get_or_create_badge_hwnd(size_t slot_idx) {
+    if (slot_idx >= MAX_MONITORS) {
+        return nullptr;
+    }
+    if (g_badge_hwnds[slot_idx] != nullptr) {
+        return g_badge_hwnds[slot_idx];
+    }
+
+    DWORD ex_style = WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST |
+                     WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+    HWND hwnd = CreateWindowExW(
+        ex_style,
+        BADGE_CLASS_NAME,
+        L"WMStack Stack Indicator",
+        WS_POPUP,
+        0, 0, 1, 1,
+        nullptr, nullptr, g_overlay_hinst, nullptr
+    );
+    if (hwnd != nullptr) {
+        zones_add_internal_window(hwnd);
+        g_badge_hwnds[slot_idx] = hwnd;
+    }
+    return hwnd;
+}
+
+static bool is_monitor_covered_by_fullscreen(const MonitorZones *mon) {
+    if (mon == nullptr) {
+        return false;
+    }
+    HWND fg = GetForegroundWindow();
+    if (fg == nullptr) {
+        return false;
+    }
+    HWND root = GetAncestor(fg, GA_ROOT);
+    if (root != nullptr) {
+        fg = root;
+    }
+    if (!IsWindow(fg) || fg == GetDesktopWindow() || fg == GetShellWindow() ||
+        is_overlay_internal_hwnd(fg)) {
+        return false;
+    }
+    if (MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST) != mon->handle) {
+        return false;
+    }
+
+    RECT fg_rc = {};
+    if (!GetWindowRect(fg, &fg_rc)) {
+        return false;
+    }
+    return fg_rc.left <= mon->monitor_area.left &&
+           fg_rc.top <= mon->monitor_area.top &&
+           fg_rc.right >= mon->monitor_area.right &&
+           fg_rc.bottom >= mon->monitor_area.bottom;
+}
+
+static HICON get_window_small_icon(HWND hwnd) {
+    if (hwnd == nullptr || !IsWindow(hwnd)) {
+        return nullptr;
+    }
+    HICON icon = nullptr;
+    DWORD_PTR res = 0;
+    if (SendMessageTimeoutW(hwnd, WM_GETICON, ICON_SMALL2, 0, SMTO_ABORTIFHUNG, 25, &res) && res != 0) {
+        return (HICON)res;
+    }
+    if (SendMessageTimeoutW(hwnd, WM_GETICON, ICON_SMALL, 0, SMTO_ABORTIFHUNG, 25, &res) && res != 0) {
+        return (HICON)res;
+    }
+    icon = (HICON)GetClassLongPtrW(hwnd, GCLP_HICONSM);
+    if (icon != nullptr) {
+        return icon;
+    }
+    if (SendMessageTimeoutW(hwnd, WM_GETICON, ICON_BIG, 0, SMTO_ABORTIFHUNG, 25, &res) && res != 0) {
+        return (HICON)res;
+    }
+    return (HICON)GetClassLongPtrW(hwnd, GCLP_HICON);
+}
+
+static void fixup_icon_alpha(RECT rc) {
+    int x0 = (rc.left < 0) ? 0 : rc.left;
+    int y0 = (rc.top < 0) ? 0 : rc.top;
+    int x1 = (rc.right > g_dib_w) ? g_dib_w : rc.right;
+    int y1 = (rc.bottom > g_dib_h) ? g_dib_h : rc.bottom;
+
+    for (int y = y0; y < y1; y++) {
+        uint32_t *row = g_dib_pixels + (size_t)y * (size_t)g_dib_w;
+        for (int x = x0; x < x1; x++) {
+            uint32_t px = row[x];
+            if ((px >> 24) == 0 && (px & 0x00FFFFFFu) != 0) {
+                row[x] = px | 0xFF000000u;
+            }
+        }
+    }
+}
+
+void overlay_hide_stack_badges(void) {
+    if (g_overlay_hwnd != nullptr) {
+        KillTimer(g_overlay_hwnd, TIMER_BADGE_HOLD);
+        KillTimer(g_overlay_hwnd, TIMER_BADGE_FADE);
+    }
+    for (size_t i = 0; i < MAX_MONITORS; i++) {
+        if (g_badge_visible[i] && g_badge_hwnds[i] != nullptr) {
+            ShowWindow(g_badge_hwnds[i], SW_HIDE);
+            g_badge_visible[i] = false;
+        }
+    }
+}
+
+void overlay_update_stack_badges(void) {
+    const WMStackConfig *cfg = config_get();
+    if (!cfg->stack_indicator.enabled) {
+        overlay_hide_stack_badges();
+        return;
+    }
+
+    if (g_overlay_hwnd != nullptr) {
+        KillTimer(g_overlay_hwnd, TIMER_BADGE_FADE);
+    }
+    g_badge_alpha = 255;
+
+    HMONITOR sel_hmon = nullptr;
+    size_t sel_zone   = 0;
+    bool have_sel     = zones_get_selected_zone(&sel_hmon, &sel_zone, nullptr);
+
+    HWND insert_after = find_bottom_of_topmost_band();
+    size_t slot_count = zones_get_monitor_slot_count();
+    bool any_shown    = false;
+
+    for (size_t m_idx = 0; m_idx < MAX_MONITORS; m_idx++) {
+        MonitorZones *mon = (m_idx < slot_count) ? zones_get_monitor_at(m_idx) : nullptr;
+        if (mon == nullptr || !mon->connected || is_monitor_covered_by_fullscreen(mon)) {
+            if (g_badge_visible[m_idx] && g_badge_hwnds[m_idx] != nullptr) {
+                ShowWindow(g_badge_hwnds[m_idx], SW_HIDE);
+                g_badge_visible[m_idx] = false;
+            }
+            continue;
+        }
+
+        bool any_multi = false;
+        for (size_t z_idx = 0; z_idx < mon->zone_count; z_idx++) {
+            if (mon->zones[z_idx].count > 1) {
+                any_multi = true;
+                break;
+            }
+        }
+
+        if (!any_multi) {
+            if (g_badge_visible[m_idx] && g_badge_hwnds[m_idx] != nullptr) {
+                ShowWindow(g_badge_hwnds[m_idx], SW_HIDE);
+                g_badge_visible[m_idx] = false;
+            }
+            continue;
+        }
+
+        HWND badge_hwnd = get_or_create_badge_hwnd(m_idx);
+        if (badge_hwnd == nullptr) {
+            continue;
+        }
+
+        if (!prepare_internal_window(badge_hwnd)) {
+            if (g_badge_visible[m_idx]) {
+                ShowWindow(badge_hwnd, SW_HIDE);
+                g_badge_visible[m_idx] = false;
+            }
+            continue;
+        }
+
+        RECT work  = mon->work_area;
+        int width  = work.right - work.left;
+        int height = work.bottom - work.top;
+        if (!ensure_dib_surface(width, height)) {
+            continue;
+        }
+
+        SetWindowPos(
+            badge_hwnd, insert_after,
+            work.left, work.top, width, height,
+            SWP_NOACTIVATE
+        );
+
+        UINT dpi = GetDpiForWindow(badge_hwnd);
+        if (dpi == 0) {
+            dpi = 96;
+        }
+
+        memset(g_dib_pixels, 0, (size_t)width * (size_t)height * sizeof(uint32_t));
+
+        HFONT font = CreateFontW(
+            -MulDiv(12, (int)dpi, 96), 0, 0, 0, FW_SEMIBOLD,
+            FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
+            CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE,
+            L"Segoe UI"
+        );
+        HGDIOBJ prev_font = (font != nullptr) ? SelectObject(g_mem_dc, font) : nullptr;
+        SetBkMode(g_mem_dc, TRANSPARENT);
+
+        uint32_t bg_norm   = make_premul_argb(215, 20, 26, 36);
+        uint32_t bg_active = make_premul_argb(230, cfg->active_fill.r, cfg->active_fill.g, cfg->active_fill.b);
+        uint32_t bd_norm   = make_premul_argb(220, cfg->inactive_border.r, cfg->inactive_border.g, cfg->inactive_border.b);
+        uint32_t bd_active = make_premul_argb(255, cfg->active_border.r, cfg->active_border.g, cfg->active_border.b);
+
+        int margin = MulDiv(8, (int)dpi, 96);
+        int pill_h = MulDiv(24, (int)dpi, 96);
+
+        for (size_t z_idx = 0; z_idx < mon->zone_count; z_idx++) {
+            const ZoneStack *z = &mon->zones[z_idx];
+            if (z->count <= 1) {
+                continue;
+            }
+
+            RECT zr = zones_compute_pixel_rect(work, z->rect);
+            RECT zl = {
+                .left   = zr.left - work.left,
+                .top    = zr.top - work.top,
+                .right  = zr.right - work.left,
+                .bottom = zr.bottom - work.top,
+            };
+            bool is_sel = have_sel && (sel_hmon == mon->handle) && (sel_zone == z_idx);
+
+            if (cfg->stack_indicator.style == STACK_STYLE_TABS) {
+                int strip_w = (zl.right - zl.left) - margin * 2;
+                if (strip_w <= 20) {
+                    continue;
+                }
+                bool at_bottom = (cfg->stack_indicator.position == STACK_POS_BOTTOM_LEFT ||
+                                  cfg->stack_indicator.position == STACK_POS_BOTTOM_RIGHT);
+                int strip_top = at_bottom ? (zl.bottom - margin - pill_h) : (zl.top + margin);
+                int gap       = MulDiv(3, (int)dpi, 96);
+                int total_gap = gap * (int)(z->count - 1);
+                int tab_w     = (strip_w - total_gap) / (int)z->count;
+                if (tab_w < MulDiv(24, (int)dpi, 96)) {
+                    tab_w = MulDiv(24, (int)dpi, 96);
+                }
+
+                int icon_sz = MulDiv(16, (int)dpi, 96);
+                int pad_x   = MulDiv(6, (int)dpi, 96);
+
+                for (size_t w_idx = 0; w_idx < z->count; w_idx++) {
+                    int tx = zl.left + margin + (int)w_idx * (tab_w + gap);
+                    if (tx + tab_w > zl.right - margin) {
+                        break;
+                    }
+                    RECT tab_rc = { tx, strip_top, tx + tab_w, strip_top + pill_h };
+                    bool active_tab = (w_idx == z->active_idx);
+                    uint32_t fill   = active_tab ? bg_active : bg_norm;
+                    uint32_t border = active_tab ? bd_active : bd_norm;
+
+                    fill_rect_argb(tab_rc, fill);
+                    stroke_rect_argb(tab_rc, 1, border);
+
+                    int content_left = tab_rc.left + pad_x;
+                    HICON icon = get_window_small_icon(z->windows[w_idx]);
+                    if (icon != nullptr && tab_w >= icon_sz + pad_x * 2) {
+                        int iy = tab_rc.top + (pill_h - icon_sz) / 2;
+                        DrawIconEx(g_mem_dc, content_left, iy, icon, icon_sz, icon_sz, 0, nullptr, DI_NORMAL);
+                        fixup_icon_alpha((RECT){ content_left, iy, content_left + icon_sz, iy + icon_sz });
+                        content_left += icon_sz + MulDiv(4, (int)dpi, 96);
+                    }
+
+                    if (content_left + MulDiv(12, (int)dpi, 96) < tab_rc.right - pad_x) {
+                        wchar_t title[64] = {};
+                        if (GetWindowTextW(z->windows[w_idx], title, 64) <= 0) {
+                            swprintf(title, 64, L"%zu", w_idx + 1);
+                        }
+                        RECT text_rc = { content_left, tab_rc.top, tab_rc.right - pad_x, tab_rc.bottom };
+                        SetTextColor(g_mem_dc, RGB(242, 246, 252));
+                        DrawTextW(g_mem_dc, title, -1, &text_rc,
+                                  DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+                        fixup_gdi_text_alpha(text_rc, fill);
+                    }
+                }
+            } else {
+                wchar_t label[32] = {};
+                swprintf(label, 32, L"%zu/%zu", z->active_idx + 1, z->count);
+
+                RECT measure = { 0, 0, 200, pill_h };
+                DrawTextW(g_mem_dc, label, -1, &measure, DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX);
+                int pad_x   = MulDiv(10, (int)dpi, 96);
+                int badge_w = (measure.right - measure.left) + pad_x * 2;
+                int badge_h = pill_h;
+
+                int bx = 0;
+                int by = 0;
+                switch (cfg->stack_indicator.position) {
+                    case STACK_POS_TOP_LEFT:
+                        bx = zl.left + margin;
+                        by = zl.top + margin;
+                        break;
+                    case STACK_POS_BOTTOM_RIGHT:
+                        bx = zl.right - margin - badge_w;
+                        by = zl.bottom - margin - badge_h;
+                        break;
+                    case STACK_POS_BOTTOM_LEFT:
+                        bx = zl.left + margin;
+                        by = zl.bottom - margin - badge_h;
+                        break;
+                    case STACK_POS_TOP_RIGHT:
+                    default:
+                        bx = zl.right - margin - badge_w;
+                        by = zl.top + margin;
+                        break;
+                }
+
+                RECT badge_rc = { bx, by, bx + badge_w, by + badge_h };
+                uint32_t fill   = is_sel ? bg_active : bg_norm;
+                uint32_t border = is_sel ? bd_active : bd_norm;
+
+                fill_rect_argb(badge_rc, fill);
+                stroke_rect_argb(badge_rc, 1, border);
+                SetTextColor(g_mem_dc, RGB(244, 248, 255));
+                DrawTextW(g_mem_dc, label, -1, &badge_rc,
+                          DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+                fixup_gdi_text_alpha(badge_rc, fill);
+            }
+        }
+
+        if (prev_font != nullptr) {
+            SelectObject(g_mem_dc, prev_font);
+        }
+        if (font != nullptr) {
+            DeleteObject(font);
+        }
+
+        HDC screen_dc = GetDC(nullptr);
+        if (screen_dc != nullptr) {
+            POINT pt_dst = { work.left, work.top };
+            SIZE  sz_wnd = { width, height };
+            POINT pt_src = { 0, 0 };
+            BLENDFUNCTION blend = {
+                .BlendOp             = AC_SRC_OVER,
+                .BlendFlags          = 0,
+                .SourceConstantAlpha = 255,
+                .AlphaFormat         = AC_SRC_ALPHA,
+            };
+            UpdateLayeredWindow(
+                badge_hwnd, screen_dc,
+                &pt_dst, &sz_wnd,
+                g_mem_dc, &pt_src,
+                0, &blend, ULW_ALPHA
+            );
+            ReleaseDC(nullptr, screen_dc);
+        }
+
+        if (!g_badge_visible[m_idx]) {
+            ShowWindow(badge_hwnd, SW_SHOWNOACTIVATE);
+            g_badge_visible[m_idx] = true;
+        }
+        any_shown = true;
+    }
+
+    if (g_overlay_hwnd != nullptr) {
+        if (any_shown) {
+            SetTimer(g_overlay_hwnd, TIMER_BADGE_HOLD, BADGE_HOLD_MS, nullptr);
+        } else {
+            KillTimer(g_overlay_hwnd, TIMER_BADGE_HOLD);
+        }
     }
 }
 

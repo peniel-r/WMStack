@@ -13,8 +13,11 @@
 
 #include <windows.h>
 
+constexpr UINT WM_WMSTACK_CONFIG_CHANGED = WM_APP + 0x53;
+
 typedef struct {
     void (*on_reload_config)(void);
+    void (*on_auto_reload_config)(void);
     void (*on_emergency_restore)(void);
 } TrayCallbacks;
 

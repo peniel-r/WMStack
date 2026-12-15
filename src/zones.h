@@ -55,6 +55,7 @@ typedef struct {
     ZoneStack zones[MAX_ZONES_PER_LAYOUT];
     bool      connected;
     wchar_t   device_name[CCHDEVICENAME];
+    wchar_t   monitor_id[256];
 } MonitorZones;
 
 void zones_init(void);
@@ -70,6 +71,8 @@ void zones_remove_internal_window(HWND hwnd);
 bool zones_is_manageable_window(HWND hwnd);
 HMONITOR zones_get_target_monitor(HWND active_hwnd);
 MonitorZones *zones_get_monitor(HMONITOR hmon);
+size_t zones_get_monitor_slot_count(void);
+MonitorZones *zones_get_monitor_at(size_t index);
 size_t zones_get_connected_monitor_count(void);
 size_t zones_get_layout_count(void);
 
@@ -83,6 +86,8 @@ bool zones_snap_window(HWND hwnd, HMONITOR hmon, Zone zone);
 void zones_add_window(HMONITOR hmon, size_t zone_idx, HWND hwnd);
 void zones_move_window_direction(HWND hwnd, int dx, int dy);
 void zones_select_direction(int dx, int dy);
+void zones_toggle_float(HWND hwnd);
+void zones_toggle_fullscreen(HWND hwnd);
 
 bool zones_get_selected_zone(HMONITOR *out_hmon, size_t *out_zone_idx, RECT *out_rect);
 HWND zones_get_selected_window(void);
@@ -101,6 +106,7 @@ LayoutId zones_cycle_layout(HMONITOR hmon);
 
 void zones_on_window_destroyed(HWND hwnd);
 void zones_on_window_foreground(HWND hwnd);
+void zones_on_window_shown(HWND hwnd);
 
 void restore_all_windows(void);
 

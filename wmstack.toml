@@ -23,6 +23,15 @@ virtual_desktops = true
 # Automatically arrange existing visible windows on startup, layout change, or config reload
 auto_arrange = true
 
+# Automatically reload configuration when wmstack.toml is saved
+watch_config = true
+
+# Remember each monitor's layout across restarts in %APPDATA%\wmstack\state.toml
+remember_layouts = true
+
+# Automatically tile newly opened windows
+auto_tile_new = true
+
 # Fallback edge padding in pixels (0..400) for Uniwindow when [spacing].edge_padding is "0px"
 uniwindow_padding_px = 20
 
@@ -52,6 +61,12 @@ color = "accent"
 # Border opacity (0..255)
 alpha = 255
 
+[stack_indicator]
+# Show an indicator on zones that hold more than one window
+enabled  = true
+style    = "badge"       # "badge" | "tabs"
+position = "top-right"   # "top-right" | "top-left" | "bottom-right" | "bottom-left"
+
 [keybindings]
 # Format: Modifier+...+Key (or "none" / "" to unbind)
 #   Modifiers: Win (Super/Meta), Alt, Ctrl (Control), Shift
@@ -76,8 +91,10 @@ snap_zone_4  = "Win+Alt+4"
 snap_zone_5  = "Win+Alt+5"
 snap_zone_6  = "Win+Alt+6"
 snap_zone_7  = "Win+Alt+7"
-snap_zone_8  = "Win+Alt+8"
-quit         = "Win+Alt+Q"
+snap_zone_8       = "Win+Alt+8"
+toggle_float      = "Win+Alt+F"
+toggle_fullscreen = "Win+Alt+Enter"
+quit              = "Win+Alt+Q"
 
 [exclusions]
 # Automatically exclude Windows dialogs (#32770), modal/owned popups, tooltips, and flyouts
@@ -121,3 +138,11 @@ active_border   = "#66D0FF"
 #   { x = 0.25, y = 0.0, w = 0.50, h = 1.0, padding_px = 0 },
 #   { x = 0.75, y = 0.0, w = 0.25, h = 1.0, padding_px = 0 },
 # ]
+#
+# Per-app placement rules (up to 64 entries):
+# [[rules]]
+# process = "Code.exe"      # match on process / class / title (case-insensitive)
+# zone    = 1               # 1-based zone index, optional
+# monitor = 1               # 1-based monitor index, optional
+# layout  = "main_60_40"    # switch that monitor to this layout first, optional
+# float   = false           # true = never tile, optional

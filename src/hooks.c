@@ -9,6 +9,9 @@
 constexpr UINT      DRAG_POLL_INTERVAL_MS    = 16;
 constexpr int       STALE_RELEASE_TICK_LIMIT = 15; // ~240ms fallback if MOVESIZEEND is lost
 constexpr ULONG_PTR WMSTACK_SYNTHETIC_TAG    = 0x574D5354u; // 'WMST'
+constexpr size_t    MAX_PENDING_SHOW         = 32;
+constexpr UINT      NEW_WINDOW_DELAY_MS      = 150;
+constexpr UINT      PENDING_POLL_MS          = 30;
 
 typedef struct {
     BOOL          arranging;
@@ -23,7 +26,17 @@ static HWINEVENTHOOK g_hook_destroy    = nullptr;
 static HWINEVENTHOOK g_hook_movesize   = nullptr;
 static HWINEVENTHOOK g_hook_foreground = nullptr;
 static HWINEVENTHOOK g_hook_cloak      = nullptr;
+static HWINEVENTHOOK g_hook_show       = nullptr;
 static HHOOK         g_hook_keyboard   = nullptr;
+
+typedef struct {
+    HWND      hwnd;
+    ULONGLONG due_tick;
+} PendingShowWindow;
+
+static PendingShowWindow g_pending_show[MAX_PENDING_SHOW] = {};
+static size_t            g_pending_show_count             = 0;
+static UINT_PTR          g_pending_timer_id               = 0;
 
 static bool g_override_win_snap = true;
 static UINT g_drag_modifier_vk  = VK_SHIFT;
@@ -214,6 +227,23 @@ void hooks_cancel_drag(void) {
     g_released_ticks = 0;
 }
 
+static void stop_pending_show_tracking(void) {
+    if (g_pending_timer_id != 0) {
+        KillTimer(nullptr, g_pending_timer_id);
+        g_pending_timer_id = 0;
+    }
+    g_pending_show_count = 0;
+}
+
+static void remove_pending_show(HWND hwnd) {
+    for (size_t i = 0; i < g_pending_show_count; i++) {
+        if (g_pending_show[i].hwnd == hwnd) {
+            g_pending_show[i] = g_pending_show[--g_pending_show_count];
+            return;
+        }
+    }
+}
+
 bool hooks_sync_virtual_desktop(void) {
     if ((InSendMessageEx(nullptr) & (ISMEX_SEND | ISMEX_CALLBACK)) != 0) {
         return false;
@@ -225,9 +255,75 @@ bool hooks_sync_virtual_desktop(void) {
     if (changed || !ready) {
         overlay_invalidate_cache();
         hooks_cancel_drag();
+        stop_pending_show_tracking();
         overlay_hide_selection_border();
+        overlay_hide_stack_badges();
     }
     return ready;
+}
+
+static VOID CALLBACK pending_show_timer_proc(
+    [[maybe_unused]] HWND hwnd,
+    [[maybe_unused]] UINT msg,
+    [[maybe_unused]] UINT_PTR timer_id,
+    [[maybe_unused]] DWORD tick_ms
+) {
+    if (!hooks_sync_virtual_desktop()) {
+        return;
+    }
+
+    ULONGLONG now   = GetTickCount64();
+    bool any_placed = false;
+
+    for (size_t i = 0; i < g_pending_show_count;) {
+        if (now >= g_pending_show[i].due_tick) {
+            HWND target = g_pending_show[i].hwnd;
+            g_pending_show[i] = g_pending_show[--g_pending_show_count];
+            zones_on_window_shown(target);
+            any_placed = true;
+        } else {
+            i++;
+        }
+    }
+
+    if (any_placed) {
+        overlay_update_selection_border();
+    }
+
+    if (g_pending_show_count == 0 && g_pending_timer_id != 0) {
+        KillTimer(nullptr, g_pending_timer_id);
+        g_pending_timer_id = 0;
+    }
+}
+
+static void enqueue_pending_show(HWND hwnd) {
+    if (hwnd == nullptr || zones_find_window(hwnd, nullptr, nullptr, nullptr)) {
+        return;
+    }
+    if (!zones_is_manageable_window(hwnd)) {
+        return;
+    }
+
+    ULONGLONG due = GetTickCount64() + NEW_WINDOW_DELAY_MS;
+    for (size_t i = 0; i < g_pending_show_count; i++) {
+        if (g_pending_show[i].hwnd == hwnd) {
+            g_pending_show[i].due_tick = due;
+            return;
+        }
+    }
+
+    if (g_pending_show_count >= MAX_PENDING_SHOW) {
+        return;
+    }
+
+    g_pending_show[g_pending_show_count++] = (PendingShowWindow){
+        .hwnd     = hwnd,
+        .due_tick = due,
+    };
+
+    if (g_pending_timer_id == 0) {
+        g_pending_timer_id = SetTimer(nullptr, 0, PENDING_POLL_MS, pending_show_timer_proc);
+    }
 }
 
 static void update_drag_overlay(void) {
@@ -342,9 +438,16 @@ static VOID CALLBACK win_event_proc(
             if (g_is_dragging && hwnd == g_drag_hwnd) {
                 hooks_cancel_drag();
             }
+            remove_pending_show(hwnd);
             zones_on_window_destroyed(hwnd);
             if (ready) {
                 overlay_update_selection_border();
+            }
+            break;
+
+        case EVENT_OBJECT_SHOW:
+            if (ready) {
+                enqueue_pending_show(hwnd);
             }
             break;
 
@@ -353,9 +456,15 @@ static VOID CALLBACK win_event_proc(
             if (g_is_dragging && hwnd == g_drag_hwnd) {
                 hooks_cancel_drag();
             }
-            if (zones_on_window_desktop_changed(hwnd)) {
+            if (event == EVENT_OBJECT_CLOAKED) {
+                remove_pending_show(hwnd);
+            }
+            bool dt_changed = zones_on_window_desktop_changed(hwnd);
+            if (dt_changed) {
                 hooks_cancel_drag();
                 overlay_hide_selection_border();
+            } else if (ready && event == EVENT_OBJECT_UNCLOAKED) {
+                enqueue_pending_show(hwnd);
             }
             if (ready) {
                 overlay_update_selection_border();
@@ -421,6 +530,11 @@ bool hooks_init(bool override_windows_snap, UINT drag_modifier_vk) {
         nullptr, win_event_proc, 0, 0, flags
     );
 
+    g_hook_show = SetWinEventHook(
+        EVENT_OBJECT_SHOW, EVENT_OBJECT_SHOW,
+        nullptr, win_event_proc, 0, 0, flags
+    );
+
     g_hook_keyboard = SetWindowsHookExW(
         WH_KEYBOARD_LL,
         low_level_kbd_proc,
@@ -432,6 +546,7 @@ bool hooks_init(bool override_windows_snap, UINT drag_modifier_vk) {
         g_hook_movesize == nullptr ||
         g_hook_foreground == nullptr ||
         g_hook_cloak == nullptr ||
+        g_hook_show == nullptr ||
         g_hook_keyboard == nullptr) {
         hooks_shutdown();
         return false;
@@ -446,11 +561,16 @@ bool hooks_init(bool override_windows_snap, UINT drag_modifier_vk) {
 
 void hooks_shutdown(void) {
     hooks_cancel_drag();
+    stop_pending_show_tracking();
     hooks_restore_windows_snap();
 
     if (g_hook_keyboard != nullptr) {
         UnhookWindowsHookEx(g_hook_keyboard);
         g_hook_keyboard = nullptr;
+    }
+    if (g_hook_show != nullptr) {
+        UnhookWinEvent(g_hook_show);
+        g_hook_show = nullptr;
     }
     if (g_hook_destroy != nullptr) {
         UnhookWinEvent(g_hook_destroy);

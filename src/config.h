@@ -19,6 +19,7 @@ constexpr size_t CONFIG_MAX_CUSTOM_LAYOUTS = 11;
 constexpr size_t CONFIG_MAX_ZONES          = 8;
 constexpr size_t CONFIG_MAX_EXCLUSIONS     = 64;
 constexpr size_t CONFIG_EXCLUSION_LEN      = 128;
+constexpr size_t CONFIG_MAX_RULES          = 64;
 
 typedef enum HotkeyAction : int {
     ACTION_NONE         = 0,
@@ -40,9 +41,11 @@ typedef enum HotkeyAction : int {
     ACTION_SNAP_ZONE_5  = 16,
     ACTION_SNAP_ZONE_6  = 17,
     ACTION_SNAP_ZONE_7  = 18,
-    ACTION_SNAP_ZONE_8  = 19,
-    ACTION_QUIT         = 20,
-    ACTION_COUNT        = 21
+    ACTION_SNAP_ZONE_8       = 19,
+    ACTION_TOGGLE_FLOAT      = 20,
+    ACTION_TOGGLE_FULLSCREEN = 21,
+    ACTION_QUIT              = 22,
+    ACTION_COUNT             = 23
 } HotkeyAction;
 
 static_assert(ACTION_SNAP_ZONE_8 - ACTION_SNAP_ZONE_1 + 1 == CONFIG_MAX_ZONES,
@@ -75,6 +78,24 @@ typedef struct {
     uint8_t a;
 } ConfigColor;
 
+typedef enum StackIndicatorStyle : int {
+    STACK_STYLE_BADGE = 0,
+    STACK_STYLE_TABS  = 1,
+} StackIndicatorStyle;
+
+typedef enum StackIndicatorPos : int {
+    STACK_POS_TOP_RIGHT    = 0,
+    STACK_POS_TOP_LEFT     = 1,
+    STACK_POS_BOTTOM_RIGHT = 2,
+    STACK_POS_BOTTOM_LEFT  = 3,
+} StackIndicatorPos;
+
+typedef struct {
+    bool                enabled;
+    StackIndicatorStyle style;
+    StackIndicatorPos   position;
+} ConfigStackIndicator;
+
 typedef struct {
     bool        enabled;
     int         thickness_px;
@@ -100,6 +121,17 @@ typedef struct {
 } ConfigEdgePadding;
 
 typedef struct {
+    wchar_t process[CONFIG_EXCLUSION_LEN];
+    wchar_t window_class[CONFIG_EXCLUSION_LEN];
+    wchar_t title[CONFIG_EXCLUSION_LEN];
+    int     zone;    // 1-based, 0 = unspecified
+    int     monitor; // 1-based, 0 = unspecified
+    char    layout[64];
+    bool    float_window;
+    bool    has_float;
+} ConfigRule;
+
+typedef struct {
     LONG              zone_gap_px;
     ConfigEdgePadding edge_padding;
 } ConfigSpacing;
@@ -110,6 +142,9 @@ typedef struct {
     bool                  override_windows_snap;
     bool                  virtual_desktops;
     bool                  auto_arrange;
+    bool                  watch_config;
+    bool                  remember_layouts;
+    bool                  auto_tile_new;
     LONG                  uniwindow_padding_px;
     UINT                  drag_modifier_vk;
     UINT                  overlay_flash_ms;
@@ -120,10 +155,13 @@ typedef struct {
     ConfigColor           active_border;
     ConfigSpacing         spacing;
     ConfigSelectionBorder selection_border;
+    ConfigStackIndicator  stack_indicator;
     ConfigExclusions      exclusions;
     KeyChord              keybindings[ACTION_COUNT];
     size_t                custom_layout_count;
     ConfigCustomLayout    custom_layouts[CONFIG_MAX_CUSTOM_LAYOUTS];
+    size_t                rule_count;
+    ConfigRule            rules[CONFIG_MAX_RULES];
 } WMStackConfig;
 
 void config_set_defaults(WMStackConfig *cfg);

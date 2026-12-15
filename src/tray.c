@@ -18,6 +18,8 @@ constexpr UINT WM_TRAY_ICON        = WM_APP + 0x50;
 constexpr UINT WM_MENU_COMMAND     = WM_APP + 0x51;
 constexpr UINT WM_REFRESH_MONITORS = WM_APP + 0x52;
 constexpr UINT TRAY_ICON_ID        = 1;
+constexpr UINT_PTR IDT_CFG_WAIT    = 1;
+constexpr UINT CFG_DEBOUNCE_MS     = 300;
 
 enum TrayMenuId : UINT {
     IDM_HEADER               = 1000,
@@ -397,6 +399,23 @@ static LRESULT CALLBACK tray_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM
                 overlay_update_selection_border();
             }
             return 0;
+
+        case WM_WMSTACK_CONFIG_CHANGED:
+            // Coalesce multi-step editor saves (write temp + rename) before reloading
+            SetTimer(hwnd, IDT_CFG_WAIT, CFG_DEBOUNCE_MS, nullptr);
+            return 0;
+
+        case WM_TIMER:
+            if (wparam == IDT_CFG_WAIT) {
+                KillTimer(hwnd, IDT_CFG_WAIT);
+                if (g_callbacks.on_auto_reload_config != nullptr) {
+                    g_callbacks.on_auto_reload_config();
+                } else if (g_callbacks.on_reload_config != nullptr) {
+                    g_callbacks.on_reload_config();
+                }
+                return 0;
+            }
+            break;
 
         case WM_QUERYENDSESSION:
             return TRUE;

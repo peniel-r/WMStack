@@ -27,6 +27,13 @@
 static DWORD   g_main_thread_id         = 0;
 static wchar_t g_explicit_cfg[MAX_PATH] = {};
 static bool    g_cli_keep_win_snap      = false;
+static bool    g_last_reload_failed     = false;
+
+static HANDLE  g_watcher_thread         = nullptr;
+static HANDLE  g_watcher_stop_event     = nullptr;
+static wchar_t g_watcher_path[MAX_PATH] = {};
+static wchar_t g_watcher_dir[MAX_PATH]  = {};
+static wchar_t g_watcher_file[MAX_PATH] = {};
 
 static void emergency_restore_all(void) {
     restore_all_windows();
@@ -128,32 +135,216 @@ static void notify_hotkey_failures(const wchar_t *failed) {
     tray_notify(L"WMStack: some shortcuts are limited", msg, true);
 }
 
-static void reload_config_live(void) {
+static void config_watcher_stop(void) {
+    if (g_watcher_thread != nullptr) {
+        if (g_watcher_stop_event != nullptr) {
+            SetEvent(g_watcher_stop_event);
+        }
+        WaitForSingleObject(g_watcher_thread, 3000);
+        CloseHandle(g_watcher_thread);
+        g_watcher_thread = nullptr;
+    }
+    if (g_watcher_stop_event != nullptr) {
+        CloseHandle(g_watcher_stop_event);
+        g_watcher_stop_event = nullptr;
+    }
+    g_watcher_path[0] = L'\0';
+    g_watcher_dir[0]  = L'\0';
+    g_watcher_file[0] = L'\0';
+}
+
+static bool split_dir_and_file(const wchar_t *path, wchar_t *dir_out, size_t dir_cap,
+                               wchar_t *file_out, size_t file_cap) {
+    if (path == nullptr || path[0] == L'\0') {
+        return false;
+    }
+    const wchar_t *last_fwd  = wcsrchr(path, L'/');
+    const wchar_t *last_back = wcsrchr(path, L'\\');
+    const wchar_t *sep       = (last_fwd > last_back) ? last_fwd : last_back;
+
+    if (sep == nullptr) {
+        wcsncpy(dir_out, L".", dir_cap - 1);
+        dir_out[dir_cap - 1] = L'\0';
+        wcsncpy(file_out, path, file_cap - 1);
+        file_out[file_cap - 1] = L'\0';
+        return file_out[0] != L'\0';
+    }
+
+    size_t dir_len = (size_t)(sep - path);
+    if (dir_len == 0) {
+        dir_len = 1; // Root slash
+    } else if (dir_len == 2 && path[1] == L':') {
+        dir_len = 3; // Drive root e.g. "C:\"
+    }
+    if (dir_len >= dir_cap) {
+        return false;
+    }
+    wcsncpy(dir_out, path, dir_len);
+    dir_out[dir_len] = L'\0';
+
+    wcsncpy(file_out, sep + 1, file_cap - 1);
+    file_out[file_cap - 1] = L'\0';
+    return file_out[0] != L'\0';
+}
+
+static DWORD WINAPI config_watcher_thread_proc([[maybe_unused]] LPVOID param) {
+    HANDLE dir_handle = CreateFileW(
+        g_watcher_dir,
+        FILE_LIST_DIRECTORY,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr,
+        OPEN_EXISTING,
+        FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED,
+        nullptr
+    );
+    if (dir_handle == INVALID_HANDLE_VALUE) {
+        return 0;
+    }
+
+    HANDLE io_event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (io_event == nullptr) {
+        CloseHandle(dir_handle);
+        return 0;
+    }
+
+    alignas(FILE_NOTIFY_INFORMATION) BYTE buf[4096] = {};
+    size_t target_len = wcslen(g_watcher_file);
+
+    for (;;) {
+        ResetEvent(io_event);
+        OVERLAPPED ov = {};
+        ov.hEvent     = io_event;
+
+        BOOL ok = ReadDirectoryChangesW(
+            dir_handle,
+            buf,
+            sizeof(buf),
+            FALSE,
+            FILE_NOTIFY_CHANGE_LAST_WRITE | FILE_NOTIFY_CHANGE_FILE_NAME,
+            nullptr,
+            &ov,
+            nullptr
+        );
+        if (!ok && GetLastError() != ERROR_IO_PENDING) {
+            break;
+        }
+
+        HANDLE waits[2] = { g_watcher_stop_event, io_event };
+        DWORD wait_res  = WaitForMultipleObjects(2, waits, FALSE, INFINITE);
+        if (wait_res != WAIT_OBJECT_0 + 1) {
+            CancelIoEx(dir_handle, &ov);
+            DWORD dummy = 0;
+            GetOverlappedResult(dir_handle, &ov, &dummy, TRUE);
+            break;
+        }
+
+        DWORD bytes = 0;
+        if (!GetOverlappedResult(dir_handle, &ov, &bytes, FALSE) || bytes == 0) {
+            continue;
+        }
+
+        bool matched = false;
+        const BYTE *ptr = buf;
+        for (;;) {
+            const FILE_NOTIFY_INFORMATION *fni = (const FILE_NOTIFY_INFORMATION *)ptr;
+            size_t name_chars = fni->FileNameLength / sizeof(wchar_t);
+            if (name_chars == target_len &&
+                _wcsnicmp(fni->FileName, g_watcher_file, name_chars) == 0 &&
+                (fni->Action == FILE_ACTION_MODIFIED ||
+                 fni->Action == FILE_ACTION_ADDED ||
+                 fni->Action == FILE_ACTION_RENAMED_NEW_NAME)) {
+                matched = true;
+                break;
+            }
+            if (fni->NextEntryOffset == 0) {
+                break;
+            }
+            ptr += fni->NextEntryOffset;
+        }
+
+        if (matched) {
+            HWND tray = tray_get_hwnd();
+            if (tray != nullptr) {
+                PostMessageW(tray, WM_WMSTACK_CONFIG_CHANGED, 0, 0);
+            }
+        }
+    }
+
+    CloseHandle(io_event);
+    CloseHandle(dir_handle);
+    return 0;
+}
+
+static void config_watcher_sync(const WMStackConfig *cfg) {
+    if (cfg == nullptr || !cfg->watch_config) {
+        config_watcher_stop();
+        return;
+    }
+
+    const wchar_t *cfg_path = config_get_path();
+    if (cfg_path == nullptr || cfg_path[0] == L'\0') {
+        config_watcher_stop();
+        return;
+    }
+
+    if (g_watcher_thread != nullptr && _wcsicmp(g_watcher_path, cfg_path) == 0) {
+        return;
+    }
+
+    config_watcher_stop();
+
+    if (!split_dir_and_file(cfg_path, g_watcher_dir, MAX_PATH, g_watcher_file, MAX_PATH)) {
+        return;
+    }
+    wcsncpy(g_watcher_path, cfg_path, MAX_PATH - 1);
+    g_watcher_path[MAX_PATH - 1] = L'\0';
+
+    g_watcher_stop_event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (g_watcher_stop_event == nullptr) {
+        config_watcher_stop();
+        return;
+    }
+
+    g_watcher_thread = CreateThread(nullptr, 0, config_watcher_thread_proc, nullptr, 0, nullptr);
+    if (g_watcher_thread == nullptr) {
+        config_watcher_stop();
+    }
+}
+
+static void reload_config_live_ex(bool from_watcher) {
     WMStackConfig next_cfg = {};
     char err_msg[256]      = {};
 
     if (!config_load(g_explicit_cfg[0] != L'\0' ? g_explicit_cfg : nullptr,
                      &next_cfg, err_msg, sizeof(err_msg))) {
-        wchar_t werr[256] = {};
-        MultiByteToWideChar(CP_UTF8, 0, err_msg, -1, werr, 256);
-        werr[255] = L'\0';
-        tray_notify(L"WMStack Config Error", werr, true);
+        if (!from_watcher || !g_last_reload_failed) {
+            wchar_t werr[256] = {};
+            MultiByteToWideChar(CP_UTF8, 0, err_msg, -1, werr, 256);
+            werr[255] = L'\0';
+            tray_notify(L"WMStack Config Error", werr, true);
+        }
+        g_last_reload_failed = true;
         return;
     }
 
     bool was_enabled = config_get()->virtual_desktops;
     if (next_cfg.virtual_desktops && !desktops_init()) {
-        tray_notify(L"WMStack Config Error",
-                    L"Virtual desktop isolation could not be initialized. Configuration was not changed.", true);
+        if (!from_watcher || !g_last_reload_failed) {
+            tray_notify(L"WMStack Config Error",
+                        L"Virtual desktop isolation could not be initialized. Configuration was not changed.", true);
+        }
+        g_last_reload_failed = true;
         return;
     }
 
+    g_last_reload_failed = false;
     hooks_sync_virtual_desktop();
     if (was_enabled != next_cfg.virtual_desktops) {
         hooks_cancel_drag();
         overlay_hide_selection_border();
     }
     config_set_current(&next_cfg);
+    config_watcher_sync(&next_cfg);
     zones_apply_config(&next_cfg, false);
     if (!next_cfg.virtual_desktops) {
         desktops_shutdown();
@@ -170,6 +361,14 @@ static void reload_config_live(void) {
     } else {
         tray_notify(L"WMStack", L"Configuration reloaded from wmstack.toml.", false);
     }
+}
+
+static void reload_config_live(void) {
+    reload_config_live_ex(false);
+}
+
+static void reload_config_auto(void) {
+    reload_config_live_ex(true);
 }
 
 static void handle_hotkey(WPARAM action_id) {
@@ -252,6 +451,16 @@ static void handle_hotkey(WPARAM action_id) {
             break;
         }
 
+        case ACTION_TOGGLE_FLOAT:
+            zones_toggle_float(active);
+            overlay_update_selection_border();
+            break;
+
+        case ACTION_TOGGLE_FULLSCREEN:
+            zones_toggle_fullscreen(active);
+            overlay_update_selection_border();
+            break;
+
         case ACTION_QUIT:
             PostQuitMessage(0);
             break;
@@ -274,6 +483,8 @@ static void print_help(const WMStackConfig *cfg) {
         "  Win + PgUp / PgDn   : Cycle stacked windows in active/selected zone\n"
         "  Win + Alt + 1..8    : Snap focused window directly into Zone 1..8\n"
         "  Win + Alt + L       : Cycle preset & custom TOML layouts & re-snap\n"
+        "  Win + Alt + F       : Toggle float for the focused window\n"
+        "  Win + Alt + Enter   : Toggle fullscreen for the focused window\n"
         "  Win + Alt + Q       : Restore hidden windows + Windows Snap and quit\n"
         "Options:\n"
         "  --config <path>     : Load a specific wmstack.toml file\n"
@@ -373,12 +584,14 @@ int main(int argc, char *argv[]) {
     }
 
     TrayCallbacks tray_cbs = {
-        .on_reload_config     = reload_config_live,
-        .on_emergency_restore = emergency_restore_all,
+        .on_reload_config      = reload_config_live,
+        .on_auto_reload_config = reload_config_auto,
+        .on_emergency_restore  = emergency_restore_all,
     };
     if (!tray_init(hinst, WMSTACK_VERSION, tray_cbs)) {
         goto shutdown;
     }
+    config_watcher_sync(&cfg);
 
     // Apply config & auto-arrange existing windows after internal windows are registered
     hooks_sync_virtual_desktop();
@@ -427,6 +640,7 @@ int main(int argc, char *argv[]) {
 
 shutdown:
     unregister_all_hotkeys();
+    config_watcher_stop();
     hooks_shutdown();
     tray_shutdown();
     overlay_shutdown();

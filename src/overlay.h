@@ -23,6 +23,8 @@ void overlay_show_zones(HMONITOR hmon, int hovered_zone_idx);
 void overlay_flash_layout(HMONITOR hmon);
 void overlay_update_selection_border(void);
 void overlay_hide_selection_border(void);
+void overlay_update_stack_badges(void);
+void overlay_hide_stack_badges(void);
 void overlay_invalidate_cache(void);
 void overlay_hide(void);
 

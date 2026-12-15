@@ -4,6 +4,7 @@
 #include <ctype.h>
 #include <dwmapi.h>
 #include <math.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <wchar.h>
@@ -18,6 +19,81 @@ typedef struct {
 static LayoutPreset g_layouts[MAX_LAYOUTS] = {};
 static size_t       g_layout_count         = 0;
 static LayoutId     g_default_layout       = LAYOUT_SPLIT_50_50;
+
+constexpr size_t MAX_WINDOW_STATES = 256;
+
+typedef struct {
+    HWND     hwnd;
+    RECT     original_rect;
+    bool     has_original_rect;
+    bool     is_floating;
+    bool     is_fullscreen;
+    RECT     pre_fullscreen_rect;
+    bool     has_pre_fullscreen_rect;
+    HMONITOR last_hmon;
+    size_t   last_zone_idx;
+    bool     has_last_zone;
+    GUID     last_desktop_id;
+    bool     has_last_desktop;
+} WindowState;
+
+static WindowState g_win_states[MAX_WINDOW_STATES] = {};
+static size_t      g_win_state_count               = 0;
+
+static WindowState *find_window_state(HWND hwnd) {
+    if (hwnd == nullptr) {
+        return nullptr;
+    }
+    for (size_t i = 0; i < g_win_state_count; i++) {
+        if (g_win_states[i].hwnd == hwnd) {
+            return &g_win_states[i];
+        }
+    }
+    return nullptr;
+}
+
+static WindowState *get_or_create_window_state(HWND hwnd) {
+    WindowState *existing = find_window_state(hwnd);
+    if (existing != nullptr) {
+        return existing;
+    }
+    if (hwnd == nullptr) {
+        return nullptr;
+    }
+
+    // Prune dead HWNDs before appending
+    for (size_t i = 0; i < g_win_state_count;) {
+        if (!IsWindow(g_win_states[i].hwnd)) {
+            g_win_states[i] = g_win_states[--g_win_state_count];
+        } else {
+            i++;
+        }
+    }
+
+    if (g_win_state_count >= MAX_WINDOW_STATES) {
+        return nullptr;
+    }
+    WindowState *st = &g_win_states[g_win_state_count++];
+    *st             = (WindowState){ .hwnd = hwnd };
+    return st;
+}
+
+static void remove_window_state(HWND hwnd) {
+    if (hwnd == nullptr) {
+        return;
+    }
+    for (size_t i = 0; i < g_win_state_count; i++) {
+        if (g_win_states[i].hwnd == hwnd) {
+            g_win_states[i] = g_win_states[--g_win_state_count];
+            return;
+        }
+    }
+}
+
+static bool is_window_floating(HWND hwnd) {
+    WindowState *st = find_window_state(hwnd);
+    return (st != nullptr && st->is_floating);
+}
 
 static void init_builtin_layouts(LONG uniwindow_pad) {
     g_layout_count = LAYOUT_BUILTIN_COUNT;
@@ -78,25 +154,30 @@ static bool ascii_ieq(const char *a, const char *b) {
     return (*a == '\0' && *b == '\0');
 }
 
-static LayoutId resolve_layout_by_name(const char *name) {
+static bool try_resolve_layout_by_name(const char *name, LayoutId *out_layout) {
     if (name == nullptr || name[0] == '\0') {
-        return LAYOUT_SPLIT_50_50;
+        return false;
     }
 
     if (ascii_ieq(name, "split_50_50") || ascii_ieq(name, "50/50") || ascii_ieq(name, "50/50 Split")) {
-        return LAYOUT_SPLIT_50_50;
+        *out_layout = LAYOUT_SPLIT_50_50;
+        return true;
     }
     if (ascii_ieq(name, "columns_3") || ascii_ieq(name, "3-column") || ascii_ieq(name, "3_column")) {
-        return LAYOUT_COLUMNS_3;
+        *out_layout = LAYOUT_COLUMNS_3;
+        return true;
     }
     if (ascii_ieq(name, "main_60_40") || ascii_ieq(name, "60/40") || ascii_ieq(name, "60/40 Main + Stacked Side")) {
-        return LAYOUT_MAIN_60_40_STACK;
+        *out_layout = LAYOUT_MAIN_60_40_STACK;
+        return true;
     }
     if (ascii_ieq(name, "grid_2x2") || ascii_ieq(name, "2x2") || ascii_ieq(name, "2x2 Grid")) {
-        return LAYOUT_GRID_2X2;
+        *out_layout = LAYOUT_GRID_2X2;
+        return true;
     }
     if (ascii_ieq(name, "uniwindow")) {
-        return LAYOUT_UNIWINDOW;
+        *out_layout = LAYOUT_UNIWINDOW;
+        return true;
     }
 
     wchar_t wide[64] = {};
@@ -105,14 +186,21 @@ static LayoutId resolve_layout_by_name(const char *name) {
 
     for (size_t i = 0; i < g_layout_count; i++) {
         if (_wcsicmp(g_layouts[i].name, wide) == 0) {
-            return (LayoutId)i;
+            *out_layout = (LayoutId)i;
+            return true;
         }
     }
 
-    return LAYOUT_SPLIT_50_50;
+    return false;
 }
 
-constexpr size_t MAX_INTERNAL_WINDOWS = 8;
+static LayoutId resolve_layout_by_name(const char *name) {
+    LayoutId out = LAYOUT_SPLIT_50_50;
+    try_resolve_layout_by_name(name, &out);
+    return out;
+}
+
+constexpr size_t MAX_INTERNAL_WINDOWS = 32;
 
 static MonitorZones g_monitors[MAX_MONITORS]            = {};
 static size_t       g_monitor_count                     = 0;
@@ -215,7 +303,7 @@ static bool hidden_on_active_desktop(HWND hwnd) {
     return false;
 }
 
-static bool journal_path(wchar_t *out, size_t cap, bool create_dir) {
+static bool appdata_wmstack_path(const wchar_t *filename, wchar_t *out, size_t cap, bool create_dir) {
     wchar_t appdata[MAX_PATH] = {};
     DWORD len = GetEnvironmentVariableW(L"APPDATA", appdata, MAX_PATH);
     if (len == 0 || len >= MAX_PATH) {
@@ -228,8 +316,278 @@ static bool journal_path(wchar_t *out, size_t cap, bool create_dir) {
         }
         CreateDirectoryW(dir, nullptr); // Fails harmlessly if it already exists
     }
-    return swprintf(out, cap, L"%ls\\wmstack\\hidden-windows.bin", appdata) > 0;
+    return swprintf(out, cap, L"%ls\\wmstack\\%ls", appdata, filename) > 0;
 }
+
+static bool journal_path(wchar_t *out, size_t cap, bool create_dir) {
+    return appdata_wmstack_path(L"hidden-windows.bin", out, cap, create_dir);
+}
+
+constexpr size_t MAX_SAVED_MONITOR_LAYOUTS = 32;
+
+typedef struct {
+    wchar_t monitor_id[256];
+    char    layout_name[64];
+} SavedMonitorLayout;
+
+static SavedMonitorLayout g_saved_layouts[MAX_SAVED_MONITOR_LAYOUTS] = {};
+static size_t             g_saved_layout_count                       = 0;
+static bool               g_saved_layouts_loaded                     = false;
+
+static bool parse_quoted_toml_str(const char **cursor, const char *end, char *out, size_t cap) {
+    const char *p = *cursor;
+    if (p >= end || *p != '"' || out == nullptr || cap == 0) {
+        return false;
+    }
+    p++;
+    size_t used = 0;
+    while (p < end && *p != '"') {
+        char ch = *p++;
+        if (ch == '\\') {
+            if (p >= end) {
+                return false;
+            }
+            ch = *p++;
+        }
+        if (used + 1 < cap) {
+            out[used++] = ch;
+        }
+    }
+    if (p >= end || *p != '"') {
+        return false;
+    }
+    out[used] = '\0';
+    *cursor   = p + 1;
+    return true;
+}
+
+static void state_load_layouts(void) {
+    if (g_saved_layouts_loaded) {
+        return;
+    }
+    g_saved_layouts_loaded = true;
+    g_saved_layout_count   = 0;
+
+    wchar_t path[MAX_PATH] = {};
+    if (!appdata_wmstack_path(L"state.toml", path, MAX_PATH, false)) {
+        return;
+    }
+
+    HANDLE f = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                           FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (f == INVALID_HANDLE_VALUE) {
+        return;
+    }
+
+    LARGE_INTEGER size = {};
+    if (!GetFileSizeEx(f, &size) || size.QuadPart <= 0 || size.QuadPart > 65536) {
+        CloseHandle(f);
+        return;
+    }
+
+    size_t len = (size_t)size.QuadPart;
+    char *buf  = (char *)malloc(len + 1);
+    if (buf == nullptr) {
+        CloseHandle(f);
+        return;
+    }
+
+    DWORD bytes = 0;
+    BOOL ok     = ReadFile(f, buf, (DWORD)len, &bytes, nullptr);
+    CloseHandle(f);
+    if (!ok || bytes == 0) {
+        free(buf);
+        return;
+    }
+    buf[bytes] = '\0';
+
+    bool in_section = false;
+    const char *p   = buf;
+    const char *end = buf + bytes;
+    while (p < end && g_saved_layout_count < MAX_SAVED_MONITOR_LAYOUTS) {
+        const char *line_end = p;
+        while (line_end < end && *line_end != '\n' && *line_end != '\r') {
+            line_end++;
+        }
+
+        const char *cur = p;
+        while (cur < line_end && (*cur == ' ' || *cur == '\t')) {
+            cur++;
+        }
+
+        if (cur < line_end && *cur != '#') {
+            if (*cur == '[') {
+                constexpr size_t HDR_LEN = sizeof("[monitor_layouts]") - 1;
+                if ((size_t)(line_end - cur) >= HDR_LEN &&
+                    strncmp(cur, "[monitor_layouts]", HDR_LEN) == 0) {
+                    const char *tail = cur + HDR_LEN;
+                    while (tail < line_end && (*tail == ' ' || *tail == '\t')) {
+                        tail++;
+                    }
+                    in_section = (tail == line_end || *tail == '#');
+                } else {
+                    in_section = false;
+                }
+            } else if (in_section) {
+                char key_utf8[512] = {};
+                char val_utf8[64]  = {};
+                if (parse_quoted_toml_str(&cur, line_end, key_utf8, sizeof(key_utf8))) {
+                    while (cur < line_end && (*cur == ' ' || *cur == '\t')) {
+                        cur++;
+                    }
+                    if (cur < line_end && *cur == '=') {
+                        cur++;
+                        while (cur < line_end && (*cur == ' ' || *cur == '\t')) {
+                            cur++;
+                        }
+                        if (parse_quoted_toml_str(&cur, line_end, val_utf8, sizeof(val_utf8)) &&
+                            key_utf8[0] != '\0' && val_utf8[0] != '\0') {
+                            SavedMonitorLayout *entry = &g_saved_layouts[g_saved_layout_count++];
+                            MultiByteToWideChar(CP_UTF8, 0, key_utf8, -1, entry->monitor_id, 256);
+                            entry->monitor_id[255] = L'\0';
+                            snprintf(entry->layout_name, sizeof(entry->layout_name), "%s", val_utf8);
+                        }
+                    }
+                }
+            }
+        }
+
+        p = line_end;
+        while (p < end && (*p == '\r' || *p == '\n')) {
+            p++;
+        }
+    }
+
+    free(buf);
+}
+
+static void write_toml_escaped_str(HANDLE f, const char *s) {
+    DWORD written = 0;
+    WriteFile(f, "\"", 1, &written, nullptr);
+    for (const char *p = s; *p != '\0'; p++) {
+        if (*p == '\\' || *p == '"') {
+            char esc[2] = { '\\', *p };
+            WriteFile(f, esc, 2, &written, nullptr);
+        } else {
+            WriteFile(f, p, 1, &written, nullptr);
+        }
+    }
+    WriteFile(f, "\"", 1, &written, nullptr);
+}
+
+static void state_save_layouts(void) {
+    wchar_t path[MAX_PATH] = {};
+    if (!appdata_wmstack_path(L"state.toml", path, MAX_PATH, true)) {
+        return;
+    }
+
+    wchar_t tmp[MAX_PATH] = {};
+    if (swprintf(tmp, MAX_PATH, L"%ls.tmp", path) < 0) {
+        return;
+    }
+
+    HANDLE f = CreateFileW(tmp, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                           FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (f == INVALID_HANDLE_VALUE) {
+        return;
+    }
+
+    const char *hdr = "# WMStack persistent monitor layout state\n[monitor_layouts]\n";
+    DWORD written   = 0;
+    WriteFile(f, hdr, (DWORD)strlen(hdr), &written, nullptr);
+
+    for (size_t i = 0; i < g_saved_layout_count; i++) {
+        char key_utf8[512] = {};
+        WideCharToMultiByte(CP_UTF8, 0, g_saved_layouts[i].monitor_id, -1,
+                            key_utf8, sizeof(key_utf8), nullptr, nullptr);
+        key_utf8[sizeof(key_utf8) - 1] = '\0';
+
+        write_toml_escaped_str(f, key_utf8);
+        WriteFile(f, " = ", 3, &written, nullptr);
+        write_toml_escaped_str(f, g_saved_layouts[i].layout_name);
+        WriteFile(f, "\n", 1, &written, nullptr);
+    }
+
+    CloseHandle(f);
+    MoveFileExW(tmp, path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
+}
+
+static bool lookup_saved_layout_for_monitor(const MonitorZones *mon, LayoutId *out_layout) {
+    if (mon == nullptr || out_layout == nullptr) {
+        return false;
+    }
+    state_load_layouts();
+
+    const wchar_t *keys[2] = { mon->monitor_id, mon->device_name };
+    for (size_t k = 0; k < 2; k++) {
+        if (keys[k][0] == L'\0') {
+            continue;
+        }
+        for (size_t i = 0; i < g_saved_layout_count; i++) {
+            if (_wcsicmp(g_saved_layouts[i].monitor_id, keys[k]) == 0) {
+                return try_resolve_layout_by_name(g_saved_layouts[i].layout_name, out_layout);
+            }
+        }
+    }
+    return false;
+}
+
+static void record_saved_layout(const MonitorZones *mon, LayoutId layout) {
+    if (mon == nullptr) {
+        return;
+    }
+    state_load_layouts();
+
+    const wchar_t *key = (mon->monitor_id[0] != L'\0') ? mon->monitor_id : mon->device_name;
+    if (key[0] == L'\0') {
+        return;
+    }
+
+    const wchar_t *wname = zones_layout_name(layout);
+    char utf8_name[64]   = {};
+    WideCharToMultiByte(CP_UTF8, 0, wname, -1, utf8_name, sizeof(utf8_name), nullptr, nullptr);
+    utf8_name[sizeof(utf8_name) - 1] = '\0';
+
+    for (size_t i = 0; i < g_saved_layout_count; i++) {
+        if (_wcsicmp(g_saved_layouts[i].monitor_id, key) == 0) {
+            snprintf(g_saved_layouts[i].layout_name, sizeof(g_saved_layouts[i].layout_name), "%s", utf8_name);
+            state_save_layouts();
+            return;
+        }
+    }
+
+    if (g_saved_layout_count < MAX_SAVED_MONITOR_LAYOUTS) {
+        SavedMonitorLayout *entry = &g_saved_layouts[g_saved_layout_count++];
+        wcsncpy(entry->monitor_id, key, 255);
+        entry->monitor_id[255] = L'\0';
+        snprintf(entry->layout_name, sizeof(entry->layout_name), "%s", utf8_name);
+        state_save_layouts();
+    }
+}
+
+static void get_monitor_storage_key(const wchar_t *sz_device, wchar_t *out_key, size_t out_cap) {
+    if (out_key == nullptr || out_cap == 0) {
+        return;
+    }
+    out_key[0] = L'\0';
+    if (sz_device == nullptr || sz_device[0] == L'\0') {
+        return;
+    }
+
+    DISPLAY_DEVICEW dd = {};
+    dd.cb = sizeof(dd);
+    if (EnumDisplayDevicesW(sz_device, 0, &dd, EDD_GET_DEVICE_INTERFACE_NAME) &&
+        dd.DeviceID[0] != L'\0') {
+        wcsncpy(out_key, dd.DeviceID, out_cap - 1);
+        out_key[out_cap - 1] = L'\0';
+        return;
+    }
+
+    wcsncpy(out_key, sz_device, out_cap - 1);
+    out_key[out_cap - 1] = L'\0';
+}
+
+static LayoutId zones_set_layout_ex(HMONITOR hmon, LayoutId next_layout, bool save_state);
 
 static void journal_save(void) {
     wchar_t path[MAX_PATH] = {};
@@ -462,25 +820,32 @@ static BOOL CALLBACK enum_monitors_proc(
             g_monitors[i].connected    = true;
             wcsncpy(g_monitors[i].device_name, mi.szDevice, CCHDEVICENAME - 1);
             g_monitors[i].device_name[CCHDEVICENAME - 1] = L'\0';
+            get_monitor_storage_key(mi.szDevice, g_monitors[i].monitor_id, 256);
             return TRUE;
         }
     }
 
     // Reuse a disconnected slot if available, otherwise allocate a new slot
+    wchar_t mon_id[256] = {};
+    get_monitor_storage_key(mi.szDevice, mon_id, 256);
+
     MonitorZones *slot = nullptr;
     for (size_t i = 0; i < g_monitor_count; i++) {
-        if (!g_monitors[i].connected && wcscmp(g_monitors[i].device_name, mi.szDevice) == 0) {
+        if (!g_monitors[i].connected &&
+            ((mon_id[0] != L'\0' && wcscmp(g_monitors[i].monitor_id, mon_id) == 0) ||
+             wcscmp(g_monitors[i].device_name, mi.szDevice) == 0)) {
             slot = &g_monitors[i];
             break;
         }
     }
+    bool newly_allocated = false;
     if (slot == nullptr) {
         if (g_monitor_count >= MAX_MONITORS) {
             return FALSE;
         }
         slot = &g_monitors[g_monitor_count++];
         *slot = (MonitorZones){};
-        apply_layout_geometry(slot, g_default_layout);
+        newly_allocated = true;
     }
 
     slot->handle       = hmon;
@@ -489,6 +854,17 @@ static BOOL CALLBACK enum_monitors_proc(
     slot->connected    = true;
     wcsncpy(slot->device_name, mi.szDevice, CCHDEVICENAME - 1);
     slot->device_name[CCHDEVICENAME - 1] = L'\0';
+    wcsncpy(slot->monitor_id, mon_id, 255);
+    slot->monitor_id[255] = L'\0';
+
+    if (newly_allocated) {
+        LayoutId initial = g_default_layout;
+        LayoutId saved   = g_default_layout;
+        if (config_get()->remember_layouts && lookup_saved_layout_for_monitor(slot, &saved)) {
+            initial = saved;
+        }
+        apply_layout_geometry(slot, initial);
+    }
     return TRUE;
 }
 
@@ -665,7 +1041,7 @@ bool zones_sync_virtual_desktop(void) {
         // Reapply only this desktop's layouts, including any config geometry changes.
         for (size_t m = 0; m < g_monitor_count; m++) {
             if (g_monitors[m].connected) {
-                zones_set_layout(g_monitors[m].handle, g_monitors[m].layout);
+                zones_set_layout_ex(g_monitors[m].handle, g_monitors[m].layout, false);
             }
         }
         if (had_selection) {
@@ -780,11 +1156,21 @@ void zones_apply_config(const WMStackConfig *cfg, bool apply_default_to_existing
         if (!g_monitors[m].connected) {
             continue;
         }
-        LayoutId target = (apply_default_to_existing || mode_changed) ? g_default_layout : g_monitors[m].layout;
+        LayoutId target = g_monitors[m].layout;
+        if (mode_changed) {
+            target = g_default_layout;
+        } else if (apply_default_to_existing) {
+            LayoutId saved = g_default_layout;
+            if (cfg->remember_layouts && lookup_saved_layout_for_monitor(&g_monitors[m], &saved)) {
+                target = saved;
+            } else {
+                target = g_default_layout;
+            }
+        }
         if (target < 0 || (size_t)target >= g_layout_count) {
             target = g_default_layout;
         }
-        zones_set_layout(g_monitors[m].handle, target);
+        zones_set_layout_ex(g_monitors[m].handle, target, false);
     }
 }
 
@@ -881,6 +1267,9 @@ bool zones_is_manageable_window(HWND hwnd) {
         return false;
     }
     if (GetAncestor(hwnd, GA_ROOT) != hwnd) {
+        return false;
+    }
+    if (is_window_floating(hwnd)) {
         return false;
     }
 
@@ -1010,6 +1399,20 @@ MonitorZones *zones_get_monitor(HMONITOR hmon) {
     }
 
     return nullptr;
+}
+
+size_t zones_get_monitor_slot_count(void) {
+    if (!g_desktop_ready) {
+        return 0;
+    }
+    return g_monitor_count;
+}
+
+MonitorZones *zones_get_monitor_at(size_t index) {
+    if (!g_desktop_ready || index >= g_monitor_count) {
+        return nullptr;
+    }
+    return &g_monitors[index];
 }
 
 size_t zones_get_connected_monitor_count(void) {
@@ -1308,9 +1711,195 @@ void zones_add_window(HMONITOR hmon, size_t zone_idx, HWND hwnd) {
     target_zone->active_idx                  = target_zone->count;
     target_zone->count++;
 
+    WindowState *st = get_or_create_window_state(hwnd);
+    if (st != nullptr) {
+        if (!st->has_original_rect) {
+            RECT rc = {};
+            if (GetWindowRect(hwnd, &rc)) {
+                st->original_rect     = rc;
+                st->has_original_rect = true;
+            }
+        }
+        st->is_fullscreen = false;
+    }
+
     zones_snap_window(hwnd, mon->handle, target_zone->rect);
     stack_focus(hwnd);
     zones_set_selected_zone(mon->handle, zone_idx);
+}
+
+void zones_toggle_float(HWND hwnd) {
+    if (!g_desktop_ready || hwnd == nullptr || !IsWindow(hwnd)) {
+        return;
+    }
+    HWND root = GetAncestor(hwnd, GA_ROOT);
+    if (root != nullptr) {
+        hwnd = root;
+    }
+    if (!window_on_active_desktop(hwnd)) {
+        return;
+    }
+
+    WindowState *st = find_window_state(hwnd);
+    if (st != nullptr && st->is_floating) {
+        st->is_floating   = false;
+        st->is_fullscreen = false;
+
+        HMONITOR target_hmon = nullptr;
+        size_t target_zone   = 0;
+        bool same_desktop    = !g_virtual_desktops ||
+                               (st->has_last_desktop && g_active_desktop != nullptr &&
+                                memcmp(&st->last_desktop_id, &g_active_desktop->id, sizeof(GUID)) == 0);
+        if (st->has_last_zone && same_desktop) {
+            MonitorZones *last_mon = zones_get_monitor(st->last_hmon);
+            if (last_mon != nullptr && st->last_zone_idx < last_mon->zone_count) {
+                target_hmon = last_mon->handle;
+                target_zone = st->last_zone_idx;
+            }
+        }
+        if (target_hmon == nullptr) {
+            target_hmon = zones_get_target_monitor(hwnd);
+        }
+        zones_add_window(target_hmon, target_zone, hwnd);
+        return;
+    }
+
+    HMONITOR cur_hmon = nullptr;
+    size_t cur_zone   = 0;
+    bool in_zone      = zones_find_window(hwnd, &cur_hmon, &cur_zone, nullptr);
+    if (!in_zone && !zones_is_manageable_window(hwnd)) {
+        return;
+    }
+
+    st = get_or_create_window_state(hwnd);
+    if (st != nullptr) {
+        if (!st->has_original_rect) {
+            RECT rc = {};
+            if (GetWindowRect(hwnd, &rc)) {
+                st->original_rect     = rc;
+                st->has_original_rect = true;
+            }
+        }
+        if (in_zone) {
+            st->last_hmon     = cur_hmon;
+            st->last_zone_idx = cur_zone;
+            st->has_last_zone = true;
+            if (g_active_desktop != nullptr) {
+                st->last_desktop_id  = g_active_desktop->id;
+                st->has_last_desktop = true;
+            } else {
+                st->has_last_desktop = false;
+            }
+        }
+        st->is_floating   = true;
+        st->is_fullscreen = false;
+    }
+
+    if (in_zone) {
+        remove_window_from_all_zones_ex(hwnd, false);
+    }
+
+    if (st != nullptr && st->has_original_rect) {
+        if (IsZoomed(hwnd)) {
+            ShowWindow(hwnd, SW_RESTORE);
+        }
+        RECT r = st->original_rect;
+        SetWindowPos(
+            hwnd,
+            HWND_TOP,
+            r.left,
+            r.top,
+            r.right - r.left,
+            r.bottom - r.top,
+            SWP_NOOWNERZORDER | SWP_SHOWWINDOW
+        );
+        stack_focus(hwnd);
+    }
+}
+
+void zones_toggle_fullscreen(HWND hwnd) {
+    if (!g_desktop_ready || hwnd == nullptr || !IsWindow(hwnd)) {
+        return;
+    }
+    HWND root = GetAncestor(hwnd, GA_ROOT);
+    if (root != nullptr) {
+        hwnd = root;
+    }
+    if (!window_on_active_desktop(hwnd)) {
+        return;
+    }
+
+    WindowState *st = find_window_state(hwnd);
+    if (st != nullptr && st->is_fullscreen) {
+        st->is_fullscreen = false;
+
+        HMONITOR cur_hmon = nullptr;
+        size_t cur_zone   = 0;
+        if (!st->is_floating && zones_find_window(hwnd, &cur_hmon, &cur_zone, nullptr)) {
+            MonitorZones *mon = zones_get_monitor(cur_hmon);
+            if (mon != nullptr && cur_zone < mon->zone_count) {
+                zones_snap_window(hwnd, mon->handle, mon->zones[cur_zone].rect);
+                stack_focus(hwnd);
+                return;
+            }
+        }
+
+        if (st->has_pre_fullscreen_rect) {
+            RECT r = st->pre_fullscreen_rect;
+            SetWindowPos(
+                hwnd,
+                HWND_TOP,
+                r.left,
+                r.top,
+                r.right - r.left,
+                r.bottom - r.top,
+                SWP_NOOWNERZORDER | SWP_SHOWWINDOW
+            );
+            stack_focus(hwnd);
+        }
+        return;
+    }
+
+    HMONITOR cur_hmon = nullptr;
+    size_t cur_zone   = 0;
+    bool in_zone      = zones_find_window(hwnd, &cur_hmon, &cur_zone, nullptr);
+    bool is_floating  = (st != nullptr && st->is_floating);
+    if (!in_zone && !is_floating && !zones_is_manageable_window(hwnd)) {
+        return;
+    }
+
+    st = get_or_create_window_state(hwnd);
+    if (st != nullptr) {
+        RECT cur_rc = {};
+        if (GetWindowRect(hwnd, &cur_rc)) {
+            st->pre_fullscreen_rect     = cur_rc;
+            st->has_pre_fullscreen_rect = true;
+            if (!st->has_original_rect) {
+                st->original_rect     = cur_rc;
+                st->has_original_rect = true;
+            }
+        }
+        st->is_fullscreen = true;
+    }
+
+    HMONITOR target_hmon = in_zone ? cur_hmon : MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO mi = { .cbSize = sizeof(mi) };
+    if (GetMonitorInfoW(target_hmon, &mi)) {
+        if (IsZoomed(hwnd)) {
+            ShowWindow(hwnd, SW_RESTORE);
+        }
+        RECT mr = mi.rcMonitor;
+        SetWindowPos(
+            hwnd,
+            HWND_TOP,
+            mr.left,
+            mr.top,
+            mr.right - mr.left,
+            mr.bottom - mr.top,
+            SWP_NOOWNERZORDER | SWP_FRAMECHANGED | SWP_SHOWWINDOW
+        );
+        stack_focus(hwnd);
+    }
 }
 
 static size_t find_edge_zone(const MonitorZones *mon, int dx, int dy) {
@@ -1769,6 +2358,95 @@ static BOOL CALLBACK enum_arrange_windows_proc(HWND hwnd, LPARAM lparam) {
     return TRUE;
 }
 
+static size_t find_least_populated_zone(MonitorZones *mon) {
+    if (mon == nullptr || mon->zone_count == 0) {
+        return 0;
+    }
+    size_t best_zone = 0;
+    size_t min_count = MAX_STACK + 1;
+    for (size_t z_idx = 0; z_idx < mon->zone_count; z_idx++) {
+        prune_dead_windows(mon, z_idx, false);
+        if (mon->zones[z_idx].count < min_count) {
+            min_count = mon->zones[z_idx].count;
+            best_zone = z_idx;
+        }
+    }
+    return best_zone;
+}
+
+static MonitorZones *get_monitor_by_index_1based(int monitor_1based) {
+    if (monitor_1based <= 0) {
+        return nullptr;
+    }
+    int count = 0;
+    for (size_t i = 0; i < g_monitor_count; i++) {
+        if (!g_monitors[i].connected) {
+            continue;
+        }
+        count++;
+        if (count == monitor_1based) {
+            return &g_monitors[i];
+        }
+    }
+    return nullptr;
+}
+
+static const ConfigRule *find_matching_rule(HWND hwnd, const WMStackConfig *cfg) {
+    if (hwnd == nullptr || cfg == nullptr || cfg->rule_count == 0) {
+        return nullptr;
+    }
+
+    wchar_t proc_name[MAX_PATH] = {};
+    bool have_proc              = false;
+    bool queried_proc           = false;
+
+    wchar_t class_name[128] = {};
+    bool have_class         = false;
+    bool queried_class      = false;
+
+    wchar_t title[256] = {};
+    bool have_title    = false;
+    bool queried_title = false;
+
+    for (size_t i = 0; i < cfg->rule_count; i++) {
+        const ConfigRule *r = &cfg->rules[i];
+
+        if (r->process[0] != L'\0') {
+            if (!queried_proc) {
+                have_proc    = get_window_process_basename(hwnd, proc_name, MAX_PATH);
+                queried_proc = true;
+            }
+            if (!have_proc || _wcsicmp(proc_name, r->process) != 0) {
+                continue;
+            }
+        }
+
+        if (r->window_class[0] != L'\0') {
+            if (!queried_class) {
+                have_class    = (GetClassNameW(hwnd, class_name, 128) > 0);
+                queried_class = true;
+            }
+            if (!have_class || _wcsicmp(class_name, r->window_class) != 0) {
+                continue;
+            }
+        }
+
+        if (r->title[0] != L'\0') {
+            if (!queried_title) {
+                have_title    = (GetWindowTextW(hwnd, title, 256) > 0);
+                queried_title = true;
+            }
+            if (!have_title || !wcs_icontains(title, r->title)) {
+                continue;
+            }
+        }
+
+        return r;
+    }
+
+    return nullptr;
+}
+
 void zones_arrange_existing_windows(HMONITOR target_hmon) {
     if (!config_get()->auto_arrange) {
         return;
@@ -1792,15 +2470,7 @@ void zones_arrange_existing_windows(HMONITOR target_hmon) {
         }
 
         // Pick the least-populated zone so empty zones fill first (top-to-bottom Z-order)
-        size_t best_zone = 0;
-        size_t min_count = MAX_STACK + 1;
-        for (size_t z_idx = 0; z_idx < mon->zone_count; z_idx++) {
-            prune_dead_windows(mon, z_idx, false);
-            if (mon->zones[z_idx].count < min_count) {
-                min_count = mon->zones[z_idx].count;
-                best_zone = z_idx;
-            }
-        }
+        size_t best_zone = find_least_populated_zone(mon);
 
         ZoneStack *z = &mon->zones[best_zone];
         if (z->count >= MAX_STACK) {
@@ -1829,7 +2499,7 @@ void zones_arrange_existing_windows(HMONITOR target_hmon) {
     }
 }
 
-LayoutId zones_set_layout(HMONITOR hmon, LayoutId next_layout) {
+static LayoutId zones_set_layout_ex(HMONITOR hmon, LayoutId next_layout, bool save_state) {
     MonitorZones *mon = zones_get_monitor(hmon);
     if (mon == nullptr) {
         return g_default_layout;
@@ -1939,7 +2609,15 @@ LayoutId zones_set_layout(HMONITOR hmon, LayoutId next_layout) {
     // Also arrange any newly opened untracked windows on this monitor
     zones_arrange_existing_windows(mon->handle);
 
+    if (save_state && config_get()->remember_layouts) {
+        record_saved_layout(mon, next_layout);
+    }
+
     return next_layout;
+}
+
+LayoutId zones_set_layout(HMONITOR hmon, LayoutId next_layout) {
+    return zones_set_layout_ex(hmon, next_layout, true);
 }
 
 LayoutId zones_cycle_layout(HMONITOR hmon) {
@@ -1953,10 +2631,83 @@ LayoutId zones_cycle_layout(HMONITOR hmon) {
     return zones_set_layout(hmon, next_layout);
 }
 
+void zones_on_window_shown(HWND hwnd) {
+    if (!g_desktop_ready || hwnd == nullptr || !IsWindow(hwnd) || !IsWindowVisible(hwnd)) {
+        return;
+    }
+
+    HWND root = GetAncestor(hwnd, GA_ROOT);
+    if (root != nullptr) {
+        hwnd = root;
+    }
+
+    if (zones_find_window(hwnd, nullptr, nullptr, nullptr)) {
+        return;
+    }
+    if (!zones_is_manageable_window(hwnd)) {
+        return;
+    }
+
+    const WMStackConfig *cfg = config_get();
+    const ConfigRule *rule   = find_matching_rule(hwnd, cfg);
+    if (rule == nullptr && !cfg->auto_tile_new) {
+        return;
+    }
+
+    if (rule != nullptr && rule->has_float && rule->float_window) {
+        WindowState *st = get_or_create_window_state(hwnd);
+        if (st != nullptr) {
+            if (!st->has_original_rect) {
+                RECT rc = {};
+                if (GetWindowRect(hwnd, &rc)) {
+                    st->original_rect     = rc;
+                    st->has_original_rect = true;
+                }
+            }
+            st->is_floating   = true;
+            st->is_fullscreen = false;
+        }
+        return;
+    }
+
+    MonitorZones *mon = nullptr;
+    if (rule != nullptr && rule->monitor > 0) {
+        mon = get_monitor_by_index_1based(rule->monitor);
+    }
+    if (mon == nullptr) {
+        HMONITOR hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        mon           = zones_get_monitor(hmon);
+    }
+    if (mon == nullptr || mon->zone_count == 0) {
+        return;
+    }
+
+    if (rule != nullptr && rule->layout[0] != '\0') {
+        LayoutId target_layout = mon->layout;
+        if (try_resolve_layout_by_name(rule->layout, &target_layout) &&
+            target_layout != mon->layout) {
+            zones_set_layout(mon->handle, target_layout);
+        }
+    }
+
+    size_t target_zone = 0;
+    if (rule != nullptr && rule->zone > 0) {
+        target_zone = (size_t)(rule->zone - 1);
+        if (target_zone >= mon->zone_count) {
+            target_zone = mon->zone_count - 1;
+        }
+    } else {
+        target_zone = find_least_populated_zone(mon);
+    }
+
+    zones_add_window(mon->handle, target_zone, hwnd);
+}
+
 void zones_on_window_destroyed(HWND hwnd) {
     remove_window_from_all_zones_ex(hwnd, true);
     reconcile_desktop_windows(hwnd);
     hidden_untrack(hwnd);
+    remove_window_state(hwnd);
 }
 
 void zones_on_window_foreground(HWND hwnd) {
@@ -2051,4 +2802,7 @@ void zones_shutdown(void) {
     g_selected_hmon = nullptr;
     g_selected_zone_idx = 0;
     g_has_selection = false;
+    g_win_state_count = 0;
+    g_saved_layouts_loaded = false;
+    g_saved_layout_count = 0;
 }
