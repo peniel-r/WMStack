@@ -16,6 +16,7 @@
 #include "config.h"
 #include "desktops.h"
 #include "hooks.h"
+#include "ipc.h"
 #include "overlay.h"
 #include "tray.h"
 #include "zones.h"
@@ -461,6 +462,51 @@ static void handle_hotkey(WPARAM action_id) {
             overlay_update_selection_border();
             break;
 
+        case ACTION_GROW_LEFT:
+            zones_resize_zone(zones_get_target_monitor(active), -1, 0, true);
+            overlay_update_selection_border();
+            break;
+
+        case ACTION_GROW_RIGHT:
+            zones_resize_zone(zones_get_target_monitor(active), 1, 0, true);
+            overlay_update_selection_border();
+            break;
+
+        case ACTION_GROW_UP:
+            zones_resize_zone(zones_get_target_monitor(active), 0, -1, true);
+            overlay_update_selection_border();
+            break;
+
+        case ACTION_GROW_DOWN:
+            zones_resize_zone(zones_get_target_monitor(active), 0, 1, true);
+            overlay_update_selection_border();
+            break;
+
+        case ACTION_SHRINK_LEFT:
+            zones_resize_zone(zones_get_target_monitor(active), -1, 0, false);
+            overlay_update_selection_border();
+            break;
+
+        case ACTION_SHRINK_RIGHT:
+            zones_resize_zone(zones_get_target_monitor(active), 1, 0, false);
+            overlay_update_selection_border();
+            break;
+
+        case ACTION_SHRINK_UP:
+            zones_resize_zone(zones_get_target_monitor(active), 0, -1, false);
+            overlay_update_selection_border();
+            break;
+
+        case ACTION_SHRINK_DOWN:
+            zones_resize_zone(zones_get_target_monitor(active), 0, 1, false);
+            overlay_update_selection_border();
+            break;
+
+        case ACTION_RESET_LAYOUT:
+            zones_reset_layout(zones_get_target_monitor(active));
+            overlay_update_selection_border();
+            break;
+
         case ACTION_QUIT:
             PostQuitMessage(0);
             break;
@@ -485,12 +531,16 @@ static void print_help(const WMStackConfig *cfg) {
         "  Win + Alt + L       : Cycle preset & custom TOML layouts & re-snap\n"
         "  Win + Alt + F       : Toggle float for the focused window\n"
         "  Win + Alt + Enter   : Toggle fullscreen for the focused window\n"
+        "  Win + Alt + Shift+Arrows      : Grow selected zone edge\n"
+        "  Win + Alt + Ctrl+Shift+Arrows : Shrink selected zone edge\n"
+        "  Win + Alt + R       : Reset zone sizes to layout preset\n"
         "  Win + Alt + Q       : Restore hidden windows + Windows Snap and quit\n"
         "Options:\n"
+        "  msg <cmd> [arg]     : Send an IPC command to the running WMStack instance\n"
         "  --config <path>     : Load a specific wmstack.toml file\n"
         "  --keep-windows-snap : Do not disable native Windows Snap / Win+Arrows\n"
         "  --version, -v       : Print version and exit\n"
-        "  --help, -h          : Print help and exit\n",
+        "  --help,    -h       : Print help and exit\n",
         WMSTACK_VERSION,
         (cfg != nullptr && cfg->config_path[0] != L'\0') ? cfg->config_path : L"(defaults)"
     );
@@ -528,6 +578,10 @@ int main(int argc, char *argv[]) {
         printf("wmstack %s\n", WMSTACK_VERSION);
         fflush(stdout);
         return 0;
+    }
+
+    if (argc >= 2 && strcmp(argv[1], "msg") == 0) {
+        return ipc_client_main(argc, argv);
     }
 
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -602,6 +656,8 @@ int main(int argc, char *argv[]) {
         goto shutdown;
     }
 
+    ipc_init(g_main_thread_id);
+
     wchar_t hotkey_failures[160] = {};
     register_fallback_hotkeys(&cfg, hotkey_failures, 160);
 
@@ -630,6 +686,8 @@ int main(int argc, char *argv[]) {
     while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
         if (msg.message == WM_HOTKEY || msg.message == WM_WMSTACK_HOTKEY) {
             handle_hotkey(msg.wParam);
+        } else if (msg.message == WM_WMSTACK_IPC) {
+            ipc_dispatch_request((IpcRequest *)msg.wParam, reload_config_live);
         } else {
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
@@ -639,6 +697,7 @@ int main(int argc, char *argv[]) {
     exit_code = 0;
 
 shutdown:
+    ipc_shutdown();
     unregister_all_hotkeys();
     config_watcher_stop();
     hooks_shutdown();

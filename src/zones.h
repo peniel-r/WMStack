@@ -56,6 +56,8 @@ typedef struct {
     bool      connected;
     wchar_t   device_name[CCHDEVICENAME];
     wchar_t   monitor_id[256];
+    bool      has_overrides[MAX_LAYOUTS];
+    Zone      layout_overrides[MAX_LAYOUTS][MAX_ZONES_PER_LAYOUT];
 } MonitorZones;
 
 void zones_init(void);
@@ -88,6 +90,9 @@ void zones_move_window_direction(HWND hwnd, int dx, int dy);
 void zones_select_direction(int dx, int dy);
 void zones_toggle_float(HWND hwnd);
 void zones_toggle_fullscreen(HWND hwnd);
+bool zones_resize_zone(HMONITOR hmon, int dx, int dy, bool grow);
+void zones_reset_layout(HMONITOR hmon);
+bool zones_set_layout_by_name(HMONITOR hmon, const char *name);
 
 bool zones_get_selected_zone(HMONITOR *out_hmon, size_t *out_zone_idx, RECT *out_rect);
 HWND zones_get_selected_window(void);

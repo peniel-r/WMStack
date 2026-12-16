@@ -44,8 +44,17 @@ typedef enum HotkeyAction : int {
     ACTION_SNAP_ZONE_8       = 19,
     ACTION_TOGGLE_FLOAT      = 20,
     ACTION_TOGGLE_FULLSCREEN = 21,
-    ACTION_QUIT              = 22,
-    ACTION_COUNT             = 23
+    ACTION_GROW_LEFT         = 22,
+    ACTION_GROW_RIGHT        = 23,
+    ACTION_GROW_UP           = 24,
+    ACTION_GROW_DOWN         = 25,
+    ACTION_SHRINK_LEFT       = 26,
+    ACTION_SHRINK_RIGHT      = 27,
+    ACTION_SHRINK_UP         = 28,
+    ACTION_SHRINK_DOWN       = 29,
+    ACTION_RESET_LAYOUT      = 30,
+    ACTION_QUIT              = 31,
+    ACTION_COUNT             = 32
 } HotkeyAction;
 
 static_assert(ACTION_SNAP_ZONE_8 - ACTION_SNAP_ZONE_1 + 1 == CONFIG_MAX_ZONES,
@@ -146,6 +155,7 @@ typedef struct {
     bool                  remember_layouts;
     bool                  auto_tile_new;
     LONG                  uniwindow_padding_px;
+    double                resize_step;
     UINT                  drag_modifier_vk;
     UINT                  overlay_flash_ms;
     int                   overlay_card_margin_px;

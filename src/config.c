@@ -42,6 +42,9 @@ static const char *DEFAULT_TOML_TEMPLATE =
     "# Fallback edge padding in pixels for Uniwindow when [spacing].edge_padding is \"0px\"\n"
     "uniwindow_padding_px = 20\n"
     "\n"
+    "# Normalized step (0.01..0.25) when resizing zones from the keyboard\n"
+    "resize_step = 0.05\n"
+    "\n"
     "# Modifier key held while dragging a window to show the zone overlay:\n"
     "#   \"shift\", \"ctrl\", or \"alt\"\n"
     "drag_modifier = \"shift\"\n"
@@ -89,6 +92,15 @@ static const char *DEFAULT_TOML_TEMPLATE =
     "snap_zone_8       = \"Win+Alt+8\"\n"
     "toggle_float      = \"Win+Alt+F\"\n"
     "toggle_fullscreen = \"Win+Alt+Enter\"\n"
+    "grow_left         = \"Win+Alt+Shift+Left\"\n"
+    "grow_right        = \"Win+Alt+Shift+Right\"\n"
+    "grow_up           = \"Win+Alt+Shift+Up\"\n"
+    "grow_down         = \"Win+Alt+Shift+Down\"\n"
+    "shrink_left       = \"Win+Alt+Ctrl+Shift+Left\"\n"
+    "shrink_right      = \"Win+Alt+Ctrl+Shift+Right\"\n"
+    "shrink_up         = \"Win+Alt+Ctrl+Shift+Up\"\n"
+    "shrink_down       = \"Win+Alt+Ctrl+Shift+Down\"\n"
+    "reset_layout      = \"Win+Alt+R\"\n"
     "quit              = \"Win+Alt+Q\"\n"
     "\n"
     "[exclusions]\n"
@@ -462,6 +474,7 @@ void config_set_defaults(WMStackConfig *cfg) {
         .remember_layouts       = true,
         .auto_tile_new          = true,
         .uniwindow_padding_px   = 20,
+        .resize_step            = 0.05,
         .drag_modifier_vk       = VK_SHIFT,
         .overlay_flash_ms       = 850,
         .overlay_card_margin_px = 7,
@@ -510,9 +523,18 @@ void config_set_defaults(WMStackConfig *cfg) {
     cfg->keybindings[ACTION_SNAP_ZONE_6]  = (KeyChord){ MOD_WIN | MOD_ALT, '6',      true };
     cfg->keybindings[ACTION_SNAP_ZONE_7]  = (KeyChord){ MOD_WIN | MOD_ALT, '7',      true };
     cfg->keybindings[ACTION_SNAP_ZONE_8]       = (KeyChord){ MOD_WIN | MOD_ALT, '8',       true };
-    cfg->keybindings[ACTION_TOGGLE_FLOAT]      = (KeyChord){ MOD_WIN | MOD_ALT, 'F',       true };
-    cfg->keybindings[ACTION_TOGGLE_FULLSCREEN] = (KeyChord){ MOD_WIN | MOD_ALT, VK_RETURN, true };
-    cfg->keybindings[ACTION_QUIT]              = (KeyChord){ MOD_WIN | MOD_ALT, 'Q',       true };
+    cfg->keybindings[ACTION_TOGGLE_FLOAT]      = (KeyChord){ MOD_WIN | MOD_ALT,                          'F',       true };
+    cfg->keybindings[ACTION_TOGGLE_FULLSCREEN] = (KeyChord){ MOD_WIN | MOD_ALT,                          VK_RETURN, true };
+    cfg->keybindings[ACTION_GROW_LEFT]         = (KeyChord){ MOD_WIN | MOD_ALT | MOD_SHIFT,              VK_LEFT,   true };
+    cfg->keybindings[ACTION_GROW_RIGHT]        = (KeyChord){ MOD_WIN | MOD_ALT | MOD_SHIFT,              VK_RIGHT,  true };
+    cfg->keybindings[ACTION_GROW_UP]           = (KeyChord){ MOD_WIN | MOD_ALT | MOD_SHIFT,              VK_UP,     true };
+    cfg->keybindings[ACTION_GROW_DOWN]         = (KeyChord){ MOD_WIN | MOD_ALT | MOD_SHIFT,              VK_DOWN,   true };
+    cfg->keybindings[ACTION_SHRINK_LEFT]       = (KeyChord){ MOD_WIN | MOD_ALT | MOD_CONTROL | MOD_SHIFT, VK_LEFT,  true };
+    cfg->keybindings[ACTION_SHRINK_RIGHT]      = (KeyChord){ MOD_WIN | MOD_ALT | MOD_CONTROL | MOD_SHIFT, VK_RIGHT, true };
+    cfg->keybindings[ACTION_SHRINK_UP]         = (KeyChord){ MOD_WIN | MOD_ALT | MOD_CONTROL | MOD_SHIFT, VK_UP,    true };
+    cfg->keybindings[ACTION_SHRINK_DOWN]       = (KeyChord){ MOD_WIN | MOD_ALT | MOD_CONTROL | MOD_SHIFT, VK_DOWN,  true };
+    cfg->keybindings[ACTION_RESET_LAYOUT]      = (KeyChord){ MOD_WIN | MOD_ALT,                          'R',       true };
+    cfg->keybindings[ACTION_QUIT]              = (KeyChord){ MOD_WIN | MOD_ALT,                          'Q',       true };
 }
 
 static void parse_general_section(toml_datum_t root, WMStackConfig *cfg) {
@@ -554,6 +576,11 @@ static void parse_general_section(toml_datum_t root, WMStackConfig *cfg) {
     d = toml_seek(root, "general.uniwindow_padding_px");
     if (d.type == TOML_INT64 && d.u.int64 >= 0 && d.u.int64 <= 400) {
         cfg->uniwindow_padding_px = (LONG)d.u.int64;
+    }
+
+    d = toml_seek(root, "general.resize_step");
+    if (d.type == TOML_FP64 && d.u.fp64 >= 0.01 && d.u.fp64 <= 0.25) {
+        cfg->resize_step = d.u.fp64;
     }
 
     d = toml_seek(root, "general.drag_modifier");
@@ -789,6 +816,15 @@ static const KeybindingEntry g_keybinding_map[] = {
     { "keybindings.snap_zone_8",       ACTION_SNAP_ZONE_8       },
     { "keybindings.toggle_float",      ACTION_TOGGLE_FLOAT      },
     { "keybindings.toggle_fullscreen", ACTION_TOGGLE_FULLSCREEN },
+    { "keybindings.grow_left",         ACTION_GROW_LEFT         },
+    { "keybindings.grow_right",        ACTION_GROW_RIGHT        },
+    { "keybindings.grow_up",           ACTION_GROW_UP           },
+    { "keybindings.grow_down",         ACTION_GROW_DOWN         },
+    { "keybindings.shrink_left",       ACTION_SHRINK_LEFT       },
+    { "keybindings.shrink_right",      ACTION_SHRINK_RIGHT      },
+    { "keybindings.shrink_up",         ACTION_SHRINK_UP         },
+    { "keybindings.shrink_down",       ACTION_SHRINK_DOWN       },
+    { "keybindings.reset_layout",      ACTION_RESET_LAYOUT      },
     { "keybindings.quit",              ACTION_QUIT              },
 };
 

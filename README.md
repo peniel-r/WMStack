@@ -84,6 +84,9 @@ This builds a release package, copies it to `%LOCALAPPDATA%\Programs\wmstack`, a
 | <kbd>Win</kbd> + <kbd>PgUp</kbd> / <kbd>PgDn</kbd> | Cycle through the windows stacked in the current zone |
 | <kbd>Win</kbd> + <kbd>Alt</kbd> + <kbd>1</kbd> … <kbd>8</kbd> | Snap the focused window into zone 1–8 |
 | <kbd>Win</kbd> + <kbd>Alt</kbd> + <kbd>L</kbd> | Switch to the next layout on the active monitor and re-snap its windows |
+| <kbd>Win</kbd> + <kbd>Alt</kbd> + <kbd>Shift</kbd> + <kbd>←</kbd> <kbd>→</kbd> <kbd>↑</kbd> <kbd>↓</kbd> | Grow the selected zone's edge |
+| <kbd>Win</kbd> + <kbd>Alt</kbd> + <kbd>Ctrl</kbd> + <kbd>Shift</kbd> + <kbd>←</kbd> <kbd>→</kbd> <kbd>↑</kbd> <kbd>↓</kbd> | Shrink the selected zone's edge |
+| <kbd>Win</kbd> + <kbd>Alt</kbd> + <kbd>R</kbd> | Reset zone sizes on the active monitor to the layout preset |
 | <kbd>Win</kbd> + <kbd>Alt</kbd> + <kbd>Q</kbd> | Restore all hidden windows and Windows Snap, then quit |
 
 All of these can be changed in the [`[keybindings]`](#keybindings) section.
@@ -121,11 +124,15 @@ Right-click the tray icon for:
 - **Restore All Windows**: restore hidden windows from every desktop's stacks without changing focus
 - **Exit WMStack**
 
-### Command-line options
+### Command-line options & IPC
 
 ```text
 wmstack.exe [options]
 
+  msg <cmd> [arg]       Send a command to the running instance over its named pipe
+                        (layout <name>, snap <1..8>, cycle <prev|next|layout>,
+                         move/select/grow/shrink <left|right|up|down>, reset,
+                         float, fullscreen, reload, quit, query)
   --config <path>       Load a specific wmstack.toml
   --keep-windows-snap   Do not disable native Windows Snap / Win+Arrows
   --version, -v         Print the version and exit
@@ -155,6 +162,7 @@ override_windows_snap = true           # disable Aero Snap + Win+Arrows while ru
 auto_arrange          = true           # arrange existing windows on startup/layout change/reload
 virtual_desktops      = true           # separate layouts/stacks/selection per Windows desktop
 uniwindow_padding_px  = 20             # 0..400, used when [spacing].edge_padding is "0px"
+resize_step           = 0.05           # 0.01..0.25, keyboard zone resize step
 drag_modifier         = "shift"        # "shift" | "ctrl" | "alt"
 ```
 

@@ -330,9 +330,20 @@ typedef struct {
     char    layout_name[64];
 } SavedMonitorLayout;
 
-static SavedMonitorLayout g_saved_layouts[MAX_SAVED_MONITOR_LAYOUTS] = {};
-static size_t             g_saved_layout_count                       = 0;
-static bool               g_saved_layouts_loaded                     = false;
+constexpr size_t MAX_SAVED_ZONE_OVERRIDES = 128;
+
+typedef struct {
+    wchar_t monitor_id[256];
+    char    layout_name[64];
+    size_t  zone_count;
+    Zone    zones[MAX_ZONES_PER_LAYOUT];
+} SavedZoneOverride;
+
+static SavedMonitorLayout g_saved_layouts[MAX_SAVED_MONITOR_LAYOUTS]   = {};
+static size_t             g_saved_layout_count                         = 0;
+static SavedZoneOverride  g_saved_overrides[MAX_SAVED_ZONE_OVERRIDES]  = {};
+static size_t             g_saved_override_count                       = 0;
+static bool               g_saved_layouts_loaded                       = false;
 
 static bool parse_quoted_toml_str(const char **cursor, const char *end, char *out, size_t cap) {
     const char *p = *cursor;
@@ -367,6 +378,7 @@ static void state_load_layouts(void) {
     }
     g_saved_layouts_loaded = true;
     g_saved_layout_count   = 0;
+    g_saved_override_count = 0;
 
     wchar_t path[MAX_PATH] = {};
     if (!appdata_wmstack_path(L"state.toml", path, MAX_PATH, false)) {
@@ -401,10 +413,10 @@ static void state_load_layouts(void) {
     }
     buf[bytes] = '\0';
 
-    bool in_section = false;
+    enum { SEC_NONE = 0, SEC_LAYOUTS = 1, SEC_OVERRIDES = 2 } section = SEC_NONE;
     const char *p   = buf;
     const char *end = buf + bytes;
-    while (p < end && g_saved_layout_count < MAX_SAVED_MONITOR_LAYOUTS) {
+    while (p < end) {
         const char *line_end = p;
         while (line_end < end && *line_end != '\n' && *line_end != '\r') {
             line_end++;
@@ -417,35 +429,74 @@ static void state_load_layouts(void) {
 
         if (cur < line_end && *cur != '#') {
             if (*cur == '[') {
-                constexpr size_t HDR_LEN = sizeof("[monitor_layouts]") - 1;
-                if ((size_t)(line_end - cur) >= HDR_LEN &&
-                    strncmp(cur, "[monitor_layouts]", HDR_LEN) == 0) {
-                    const char *tail = cur + HDR_LEN;
-                    while (tail < line_end && (*tail == ' ' || *tail == '\t')) {
-                        tail++;
-                    }
-                    in_section = (tail == line_end || *tail == '#');
+                constexpr size_t HDR1_LEN = sizeof("[monitor_layouts]") - 1;
+                constexpr size_t HDR2_LEN = sizeof("[zone_overrides]") - 1;
+                if ((size_t)(line_end - cur) >= HDR1_LEN &&
+                    strncmp(cur, "[monitor_layouts]", HDR1_LEN) == 0) {
+                    const char *tail = cur + HDR1_LEN;
+                    while (tail < line_end && (*tail == ' ' || *tail == '\t')) tail++;
+                    section = (tail == line_end || *tail == '#') ? SEC_LAYOUTS : SEC_NONE;
+                } else if ((size_t)(line_end - cur) >= HDR2_LEN &&
+                           strncmp(cur, "[zone_overrides]", HDR2_LEN) == 0) {
+                    const char *tail = cur + HDR2_LEN;
+                    while (tail < line_end && (*tail == ' ' || *tail == '\t')) tail++;
+                    section = (tail == line_end || *tail == '#') ? SEC_OVERRIDES : SEC_NONE;
                 } else {
-                    in_section = false;
+                    section = SEC_NONE;
                 }
-            } else if (in_section) {
+            } else if (section == SEC_LAYOUTS && g_saved_layout_count < MAX_SAVED_MONITOR_LAYOUTS) {
                 char key_utf8[512] = {};
                 char val_utf8[64]  = {};
                 if (parse_quoted_toml_str(&cur, line_end, key_utf8, sizeof(key_utf8))) {
-                    while (cur < line_end && (*cur == ' ' || *cur == '\t')) {
-                        cur++;
-                    }
+                    while (cur < line_end && (*cur == ' ' || *cur == '\t')) cur++;
                     if (cur < line_end && *cur == '=') {
                         cur++;
-                        while (cur < line_end && (*cur == ' ' || *cur == '\t')) {
-                            cur++;
-                        }
+                        while (cur < line_end && (*cur == ' ' || *cur == '\t')) cur++;
                         if (parse_quoted_toml_str(&cur, line_end, val_utf8, sizeof(val_utf8)) &&
                             key_utf8[0] != '\0' && val_utf8[0] != '\0') {
                             SavedMonitorLayout *entry = &g_saved_layouts[g_saved_layout_count++];
                             MultiByteToWideChar(CP_UTF8, 0, key_utf8, -1, entry->monitor_id, 256);
                             entry->monitor_id[255] = L'\0';
                             snprintf(entry->layout_name, sizeof(entry->layout_name), "%s", val_utf8);
+                        }
+                    }
+                }
+            } else if (section == SEC_OVERRIDES && g_saved_override_count < MAX_SAVED_ZONE_OVERRIDES) {
+                char key_utf8[512] = {};
+                char val_utf8[512] = {};
+                if (parse_quoted_toml_str(&cur, line_end, key_utf8, sizeof(key_utf8))) {
+                    while (cur < line_end && (*cur == ' ' || *cur == '\t')) cur++;
+                    if (cur < line_end && *cur == '=') {
+                        cur++;
+                        while (cur < line_end && (*cur == ' ' || *cur == '\t')) cur++;
+                        if (parse_quoted_toml_str(&cur, line_end, val_utf8, sizeof(val_utf8))) {
+                            char *sep = strrchr(key_utf8, '|');
+                            if (sep != nullptr && sep != key_utf8 && sep[1] != '\0') {
+                                *sep = '\0';
+                                SavedZoneOverride ov = {};
+                                MultiByteToWideChar(CP_UTF8, 0, key_utf8, -1, ov.monitor_id, 256);
+                                ov.monitor_id[255] = L'\0';
+                                snprintf(ov.layout_name, sizeof(ov.layout_name), "%s", sep + 1);
+                                const char *vp = val_utf8;
+                                while (*vp != '\0' && ov.zone_count < MAX_ZONES_PER_LAYOUT) {
+                                    double x = 0.0, y = 0.0, w = 0.0, h = 0.0;
+                                    int consumed = 0;
+                                    if (sscanf(vp, "%lf,%lf,%lf,%lf%n", &x, &y, &w, &h, &consumed) == 4 &&
+                                        consumed > 0 && w >= 0.05 && h >= 0.05) {
+                                        ov.zones[ov.zone_count++] = (Zone){
+                                            .x = x, .y = y, .w = w, .h = h, .padding_px = 0
+                                        };
+                                        vp += consumed;
+                                        if (*vp == ';') vp++;
+                                        else break;
+                                    } else {
+                                        break;
+                                    }
+                                }
+                                if (ov.zone_count > 0) {
+                                    g_saved_overrides[g_saved_override_count++] = ov;
+                                }
+                            }
                         }
                     }
                 }
@@ -506,6 +557,37 @@ static void state_save_layouts(void) {
         WriteFile(f, " = ", 3, &written, nullptr);
         write_toml_escaped_str(f, g_saved_layouts[i].layout_name);
         WriteFile(f, "\n", 1, &written, nullptr);
+    }
+
+    if (g_saved_override_count > 0) {
+        const char *ohdr = "\n[zone_overrides]\n";
+        WriteFile(f, ohdr, (DWORD)strlen(ohdr), &written, nullptr);
+        for (size_t i = 0; i < g_saved_override_count; i++) {
+            const SavedZoneOverride *ov = &g_saved_overrides[i];
+            char mon_utf8[512] = {};
+            WideCharToMultiByte(CP_UTF8, 0, ov->monitor_id, -1,
+                                mon_utf8, sizeof(mon_utf8), nullptr, nullptr);
+            mon_utf8[sizeof(mon_utf8) - 1] = '\0';
+
+            char key_utf8[600] = {};
+            snprintf(key_utf8, sizeof(key_utf8), "%s|%s", mon_utf8, ov->layout_name);
+
+            char val_utf8[512] = {};
+            size_t pos         = 0;
+            for (size_t z = 0; z < ov->zone_count && pos + 48 < sizeof(val_utf8); z++) {
+                int n = snprintf(val_utf8 + pos, sizeof(val_utf8) - pos,
+                                 "%s%.6f,%.6f,%.6f,%.6f",
+                                 z > 0 ? ";" : "",
+                                 ov->zones[z].x, ov->zones[z].y,
+                                 ov->zones[z].w, ov->zones[z].h);
+                if (n > 0) pos += (size_t)n;
+            }
+
+            write_toml_escaped_str(f, key_utf8);
+            WriteFile(f, " = ", 3, &written, nullptr);
+            write_toml_escaped_str(f, val_utf8);
+            WriteFile(f, "\n", 1, &written, nullptr);
+        }
     }
 
     CloseHandle(f);
@@ -755,7 +837,13 @@ static void apply_layout_geometry(MonitorZones *mon, LayoutId layout) {
     mon->zone_count = preset->zone_count;
 
     for (size_t i = 0; i < preset->zone_count; i++) {
-        mon->zones[i].rect = preset->zones[i];
+        if (mon->has_overrides[layout]) {
+            Zone z       = mon->layout_overrides[layout][i];
+            z.padding_px = preset->zones[i].padding_px;
+            mon->zones[i].rect = z;
+        } else {
+            mon->zones[i].rect = preset->zones[i];
+        }
     }
 }
 
@@ -858,6 +946,29 @@ static BOOL CALLBACK enum_monitors_proc(
     slot->monitor_id[255] = L'\0';
 
     if (newly_allocated) {
+        state_load_layouts();
+        if (config_get()->remember_layouts) {
+            const wchar_t *keys[2] = { slot->monitor_id, slot->device_name };
+            for (size_t i = 0; i < g_saved_override_count; i++) {
+                const SavedZoneOverride *ov = &g_saved_overrides[i];
+                bool mon_match = false;
+                for (size_t k = 0; k < 2; k++) {
+                    if (keys[k][0] != L'\0' && _wcsicmp(ov->monitor_id, keys[k]) == 0) {
+                        mon_match = true;
+                        break;
+                    }
+                }
+                LayoutId lid = LAYOUT_SPLIT_50_50;
+                if (mon_match && try_resolve_layout_by_name(ov->layout_name, &lid) &&
+                    (size_t)lid < g_layout_count &&
+                    ov->zone_count == g_layouts[lid].zone_count) {
+                    slot->has_overrides[lid] = true;
+                    for (size_t z = 0; z < ov->zone_count; z++) {
+                        slot->layout_overrides[lid][z] = ov->zones[z];
+                    }
+                }
+            }
+        }
         LayoutId initial = g_default_layout;
         LayoutId saved   = g_default_layout;
         if (config_get()->remember_layouts && lookup_saved_layout_for_monitor(slot, &saved)) {
@@ -2787,6 +2898,222 @@ void restore_all_windows(void) {
     journal_save();
 }
 
+static void record_saved_override(const MonitorZones *mon, LayoutId layout, bool clear) {
+    if (mon == nullptr || (size_t)layout >= g_layout_count) {
+        return;
+    }
+    state_load_layouts();
+
+    const wchar_t *key = (mon->monitor_id[0] != L'\0') ? mon->monitor_id : mon->device_name;
+    if (key[0] == L'\0') {
+        return;
+    }
+
+    const wchar_t *wname = zones_layout_name(layout);
+    char utf8_name[64]   = {};
+    WideCharToMultiByte(CP_UTF8, 0, wname, -1, utf8_name, sizeof(utf8_name), nullptr, nullptr);
+    utf8_name[sizeof(utf8_name) - 1] = '\0';
+
+    for (size_t i = 0; i < g_saved_override_count; i++) {
+        if (_wcsicmp(g_saved_overrides[i].monitor_id, key) == 0 &&
+            _stricmp(g_saved_overrides[i].layout_name, utf8_name) == 0) {
+            if (clear) {
+                for (size_t j = i; j + 1 < g_saved_override_count; j++) {
+                    g_saved_overrides[j] = g_saved_overrides[j + 1];
+                }
+                g_saved_override_count--;
+                state_save_layouts();
+            } else {
+                g_saved_overrides[i].zone_count = mon->zone_count;
+                for (size_t z = 0; z < mon->zone_count; z++) {
+                    g_saved_overrides[i].zones[z] = mon->zones[z].rect;
+                }
+                state_save_layouts();
+            }
+            return;
+        }
+    }
+
+    if (!clear && g_saved_override_count < MAX_SAVED_ZONE_OVERRIDES) {
+        SavedZoneOverride *entry = &g_saved_overrides[g_saved_override_count++];
+        wcsncpy(entry->monitor_id, key, 255);
+        entry->monitor_id[255] = L'\0';
+        snprintf(entry->layout_name, sizeof(entry->layout_name), "%s", utf8_name);
+        entry->zone_count = mon->zone_count;
+        for (size_t z = 0; z < mon->zone_count; z++) {
+            entry->zones[z] = mon->zones[z].rect;
+        }
+        state_save_layouts();
+    }
+}
+
+bool zones_resize_zone(HMONITOR hmon, int dx, int dy, bool grow) {
+    if (!g_desktop_ready) {
+        return false;
+    }
+    if ((dx == 0 && dy == 0) || (dx != 0 && dy != 0)) {
+        return false;
+    }
+
+    MonitorZones *mon = zones_get_monitor(hmon);
+    if (mon == nullptr || mon->zone_count <= 1) {
+        return false;
+    }
+
+    size_t zone_idx = 0;
+    if (g_has_selection && g_selected_hmon == mon->handle && g_selected_zone_idx < mon->zone_count) {
+        zone_idx = g_selected_zone_idx;
+    } else {
+        HMONITOR fg_mon = nullptr;
+        size_t fg_zone  = 0;
+        if (zones_find_window(GetForegroundWindow(), &fg_mon, &fg_zone, nullptr) &&
+            fg_mon == mon->handle && fg_zone < mon->zone_count) {
+            zone_idx = fg_zone;
+        }
+    }
+
+    constexpr double EPS          = 1e-4;
+    constexpr double MIN_ZONE_DIM = 0.10;
+    double step = config_get()->resize_step;
+    if (step < 0.01 || step > 0.25) {
+        step = 0.05;
+    }
+
+    bool   horizontal = (dx != 0);
+    double sign       = grow ? 1.0 : -1.0;
+    double delta      = (horizontal ? (double)dx : (double)dy) * step * sign;
+    Zone   sel        = mon->zones[zone_idx].rect;
+    double line       = horizontal ? (dx > 0 ? sel.x + sel.w : sel.x)
+                                   : (dy > 0 ? sel.y + sel.h : sel.y);
+
+    if (line <= EPS || line >= 1.0 - EPS) {
+        return false;
+    }
+
+    bool has_before = false;
+    bool has_after  = false;
+    for (size_t i = 0; i < mon->zone_count; i++) {
+        Zone r = mon->zones[i].rect;
+        if (horizontal) {
+            if (fabs((r.x + r.w) - line) < EPS) {
+                has_before = true;
+                if (delta < 0.0) {
+                    double min_delta = -(r.w - MIN_ZONE_DIM);
+                    if (min_delta > 0.0) min_delta = 0.0;
+                    if (delta < min_delta) delta = min_delta;
+                }
+            } else if (fabs(r.x - line) < EPS) {
+                has_after = true;
+                if (delta > 0.0) {
+                    double max_delta = r.w - MIN_ZONE_DIM;
+                    if (max_delta < 0.0) max_delta = 0.0;
+                    if (delta > max_delta) delta = max_delta;
+                }
+            }
+        } else {
+            if (fabs((r.y + r.h) - line) < EPS) {
+                has_before = true;
+                if (delta < 0.0) {
+                    double min_delta = -(r.h - MIN_ZONE_DIM);
+                    if (min_delta > 0.0) min_delta = 0.0;
+                    if (delta < min_delta) delta = min_delta;
+                }
+            } else if (fabs(r.y - line) < EPS) {
+                has_after = true;
+                if (delta > 0.0) {
+                    double max_delta = r.h - MIN_ZONE_DIM;
+                    if (max_delta < 0.0) max_delta = 0.0;
+                    if (delta > max_delta) delta = max_delta;
+                }
+            }
+        }
+    }
+
+    if (!has_before || !has_after || fabs(delta) < 1e-5) {
+        return false;
+    }
+
+    bool changed[MAX_ZONES_PER_LAYOUT] = {};
+    for (size_t i = 0; i < mon->zone_count; i++) {
+        Zone *r = &mon->zones[i].rect;
+        if (horizontal) {
+            if (fabs((r->x + r->w) - line) < EPS) {
+                r->w += delta;
+                changed[i] = true;
+            } else if (fabs(r->x - line) < EPS) {
+                r->x += delta;
+                r->w -= delta;
+                changed[i] = true;
+            }
+        } else {
+            if (fabs((r->y + r->h) - line) < EPS) {
+                r->h += delta;
+                changed[i] = true;
+            } else if (fabs(r->y - line) < EPS) {
+                r->y += delta;
+                r->h -= delta;
+                changed[i] = true;
+            }
+        }
+    }
+
+    mon->has_overrides[mon->layout] = true;
+    for (size_t i = 0; i < mon->zone_count; i++) {
+        mon->layout_overrides[mon->layout][i] = mon->zones[i].rect;
+        if (changed[i]) {
+            prune_dead_windows(mon, i, false);
+            ZoneStack *z = &mon->zones[i];
+            if (z->count > 0) {
+                zones_snap_window(z->windows[z->active_idx], mon->handle, z->rect);
+            }
+        }
+    }
+
+    if (config_get()->remember_layouts) {
+        record_saved_override(mon, mon->layout, false);
+    }
+    return true;
+}
+
+void zones_reset_layout(HMONITOR hmon) {
+    if (!g_desktop_ready) {
+        return;
+    }
+    MonitorZones *mon = zones_get_monitor(hmon);
+    if (mon == nullptr) {
+        return;
+    }
+    mon->has_overrides[mon->layout] = false;
+    apply_layout_geometry(mon, mon->layout);
+
+    for (size_t i = 0; i < mon->zone_count; i++) {
+        prune_dead_windows(mon, i, false);
+        ZoneStack *z = &mon->zones[i];
+        if (z->count > 0) {
+            zones_snap_window(z->windows[z->active_idx], mon->handle, z->rect);
+        }
+    }
+
+    if (config_get()->remember_layouts) {
+        record_saved_override(mon, mon->layout, true);
+    }
+}
+
+bool zones_set_layout_by_name(HMONITOR hmon, const char *name) {
+    if (name == nullptr || name[0] == '\0') {
+        return false;
+    }
+    if (g_layout_count == 0) {
+        init_builtin_layouts(UNIWINDOW_PADDING_PX);
+    }
+    LayoutId lid = LAYOUT_SPLIT_50_50;
+    if (!try_resolve_layout_by_name(name, &lid)) {
+        return false;
+    }
+    zones_set_layout(hmon, lid);
+    return true;
+}
+
 void zones_shutdown(void) {
     restore_all_windows();
     while (g_desktops != nullptr) {
@@ -2805,4 +3132,5 @@ void zones_shutdown(void) {
     g_win_state_count = 0;
     g_saved_layouts_loaded = false;
     g_saved_layout_count = 0;
+    g_saved_override_count = 0;
 }

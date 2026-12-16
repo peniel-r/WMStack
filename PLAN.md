@@ -6,16 +6,15 @@ Effort: **S** about a day, **M** a few days, **L** a week or more.
 
 | # | Feature | Effort | Depends on |
 | --- | --- | --- | --- |
-| 1 | [Watch the config file and reload automatically](#1-watch-the-config-file-and-reload-automatically) | S | — |
-| 2 | [Float / fullscreen toggle](#2-float--fullscreen-toggle) | S | — |
-| 3 | [Move windows across monitors](#3-move-windows-across-monitors) | S | — |
-| 4 | [Remember layouts per monitor](#4-remember-layouts-per-monitor) | S | — |
-| 5 | [Auto-tile new windows and per-app rules](#5-auto-tile-new-windows-and-per-app-rules) | M | 2 |
-| 6 | [Stack indicator](#6-stack-indicator) | M | — |
-| 7 | [Resize zones from the keyboard](#7-resize-zones-from-the-keyboard) | M | 4 |
-| 8 | [Command line and IPC](#8-command-line-and-ipc) | M | — |
+| 1 | [Watch the config file and reload automatically (implemented)](#1-watch-the-config-file-and-reload-automatically) | — | — |
+| 2 | [Float / fullscreen toggle (implemented)](#2-float--fullscreen-toggle) | — | — |
+| 3 | [Move windows across monitors (implemented)](#3-move-windows-across-monitors) | — | — |
+| 4 | [Remember layouts per monitor (implemented)](#4-remember-layouts-per-monitor) | — | — |
+| 5 | [Auto-tile new windows and per-app rules (implemented)](#5-auto-tile-new-windows-and-per-app-rules) | — | — |
+| 6 | [Stack indicator (implemented)](#6-stack-indicator) | — | — |
+| 7 | [Resize zones from the keyboard (implemented)](#7-resize-zones-from-the-keyboard) | — | — |
+| 8 | [Command line and IPC (implemented)](#8-command-line-and-ipc) | — | — |
 | 9 | [Virtual desktop awareness (implemented)](#9-virtual-desktop-awareness) | — | — |
-| 10 | [CI and release automation](#10-ci-and-release-automation) | S | — |
 
 ---
 
@@ -161,19 +160,6 @@ Effort: **S** about a day, **M** a few days, **L** a week or more.
 Task View window transfers and desktop deletion detach windows from their old stacks without moving them back. With `auto_arrange` enabled, transferred windows can join the destination's own layout; otherwise they remain floating. WMStack uses the public Windows virtual desktop API, not undocumented desktop-management interfaces. If the current desktop cannot be identified, managed actions pause until it can be identified again.
 
 Set `virtual_desktops = false` for the shared-state behavior. Reloading a change to this option restores hidden windows without activation, clears stack memberships and resets layouts to the configured default. Desktop state is in-memory only and is not persisted across restarts. Explicit restore and exit restore hidden windows from every desktop without taking focus.
-
----
-
-## 10. CI and release automation
-
-**Why:** Releases are built by hand today, and nothing checks for compiler warnings on each push.
-
-**Design**
-- `.github/workflows/ci.yml` on pushes and pull requests: run `windows-latest`, install Zig 0.17.1 (pin the version, check the tarball's SHA), run `pwsh -File ./build.ps1 -Optimize Debug -Sanitize $true` and `-Optimize ReleaseFast`, and fail on any warning (add `-Werror` behind a `-Dstrict=true` option in `build.zig`).
-- `.github/workflows/release.yml` on `v*` tags: run `build.ps1 -Release` and upload `dist\*.zip` and `*.sha256` to a GitHub Release with notes generated from the commit log.
-- Check that the version in `build.zig.zon`, the hard-coded version in `build.zig` and the tag all match. Better still, make `build.zig` read the version from `build.zig.zon` so there's a single source of truth.
-
-**Done when:** pull requests show a build check, and pushing a tag produces a release with the zip and its checksum without manual steps.
 
 ---
 
