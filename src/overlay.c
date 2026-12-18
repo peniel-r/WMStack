@@ -17,10 +17,12 @@ constexpr UINT_PTR    TIMER_LAYOUT_FLASH = 101;
 constexpr UINT_PTR    TIMER_FG_SYNC      = 102;
 constexpr UINT_PTR    TIMER_BADGE_HOLD   = 103;
 constexpr UINT_PTR    TIMER_BADGE_FADE   = 104;
+constexpr UINT_PTR    TIMER_BORDER_HOLD  = 105;
+constexpr UINT_PTR    TIMER_BORDER_FADE  = 106;
 constexpr UINT        FG_SYNC_INTERVAL_MS = 80;
-constexpr UINT        BADGE_HOLD_MS       = 950;
-constexpr UINT        BADGE_FADE_TICK_MS  = 16;
-constexpr int         BADGE_FADE_STEP     = 14;
+constexpr UINT        REVEAL_HOLD_MS      = 950;
+constexpr UINT        REVEAL_FADE_TICK_MS = 16;
+constexpr int         REVEAL_FADE_STEP    = 14;
 constexpr UINT        WM_REFRESH_BORDER   = WM_APP + 0x43;
 constexpr UINT        WM_REFRESH_MONITORS = WM_APP + 0x44;
 
@@ -54,7 +56,54 @@ static HBRUSH   g_border_brush       = nullptr;
 
 static HWND     g_badge_hwnd    = nullptr;
 static bool     g_badge_visible = false;
-static int      g_badge_alpha   = 255;
+
+// Show at full opacity, hold, then fade out. Shared by the stack indicator and the autohide border.
+typedef struct {
+    UINT_PTR hold_timer;
+    UINT_PTR fade_timer;
+    int      alpha;
+    bool     active;
+} Reveal;
+
+static Reveal g_badge_reveal  = { .hold_timer = TIMER_BADGE_HOLD, .fade_timer = TIMER_BADGE_FADE };
+static Reveal g_border_reveal = { .hold_timer = TIMER_BORDER_HOLD, .fade_timer = TIMER_BORDER_FADE };
+
+static void reveal_stop(Reveal *r) {
+    if (g_overlay_hwnd != nullptr) {
+        KillTimer(g_overlay_hwnd, r->hold_timer);
+        KillTimer(g_overlay_hwnd, r->fade_timer);
+    }
+    r->active = false;
+}
+
+static void reveal_start(Reveal *r) {
+    reveal_stop(r);
+    r->alpha  = 255;
+    r->active = g_overlay_hwnd != nullptr &&
+                SetTimer(g_overlay_hwnd, r->hold_timer, REVEAL_HOLD_MS, nullptr) != 0;
+}
+
+// Returns true when the timer belonged to this reveal and its alpha or active state changed
+static bool reveal_on_timer(Reveal *r, UINT_PTR timer_id) {
+    if (timer_id == r->hold_timer) {
+        KillTimer(g_overlay_hwnd, r->hold_timer);
+        SetTimer(g_overlay_hwnd, r->fade_timer, REVEAL_FADE_TICK_MS, nullptr);
+        return false;
+    }
+    if (timer_id != r->fade_timer) {
+        return false;
+    }
+    r->alpha -= REVEAL_FADE_STEP;
+    if (r->alpha <= 0) {
+        r->alpha = 0;
+        reveal_stop(r);
+    }
+    return true;
+}
+
+static uint8_t border_effective_alpha(uint8_t alpha) {
+    return config_get()->selection_border.autohide ? (uint8_t)(alpha * g_border_reveal.alpha / 255) : alpha;
+}
 
 static inline uint32_t make_premul_argb(uint8_t a, uint8_t r, uint8_t g, uint8_t b) {
     uint32_t pr = ((uint32_t)r * a + 127u) / 255u;
@@ -583,22 +632,25 @@ static LRESULT CALLBACK overlay_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPA
                 }
                 return 0;
             }
-            if (wparam == TIMER_BADGE_HOLD) {
-                KillTimer(hwnd, TIMER_BADGE_HOLD);
-                SetTimer(hwnd, TIMER_BADGE_FADE, BADGE_FADE_TICK_MS, nullptr);
+            if (reveal_on_timer(&g_border_reveal, wparam)) {
+                if (!config_get()->selection_border.autohide) {
+                    reveal_stop(&g_border_reveal); // Turned off by a config reload mid-fade
+                } else if (!g_border_reveal.active) {
+                    overlay_hide_selection_border();
+                } else if (g_border_visible) {
+                    g_border_cached_a = border_effective_alpha(config_get()->selection_border.alpha);
+                    SetLayeredWindowAttributes(g_border_hwnd, 0, g_border_cached_a, LWA_ALPHA);
+                }
                 return 0;
             }
-            if (wparam == TIMER_BADGE_FADE) {
-                g_badge_alpha -= BADGE_FADE_STEP;
-                if (g_badge_alpha <= 0) {
-                    g_badge_alpha = 0;
-                    KillTimer(hwnd, TIMER_BADGE_FADE);
+            if (reveal_on_timer(&g_badge_reveal, wparam)) {
+                if (!g_badge_reveal.active) {
                     overlay_hide_stack_badges();
                 } else {
                     BLENDFUNCTION blend = {
                         .BlendOp             = AC_SRC_OVER,
                         .BlendFlags          = 0,
-                        .SourceConstantAlpha = (BYTE)g_badge_alpha,
+                        .SourceConstantAlpha = (BYTE)g_badge_reveal.alpha,
                         .AlphaFormat         = AC_SRC_ALPHA,
                     };
                     if (g_badge_visible && g_badge_hwnd != nullptr) {
@@ -798,7 +850,9 @@ void overlay_flash_layout(HMONITOR hmon) {
     SetTimer(g_overlay_hwnd, TIMER_LAYOUT_FLASH, config_get()->overlay_flash_ms, nullptr);
 }
 
-void overlay_hide_selection_border(void) {
+// Hides the window only: a running reveal survives, so a momentary loss of the foreground while
+// WMStack switches windows does not swallow the border the user just asked for.
+static void hide_border_window(void) {
     if (g_border_hwnd == nullptr) {
         return;
     }
@@ -810,6 +864,18 @@ void overlay_hide_selection_border(void) {
     g_border_cached_rgb = 0xFFFFFFFFu;
     g_border_cached_a   = 0;
     g_border_cached_thk = 0;
+}
+
+void overlay_hide_selection_border(void) {
+    reveal_stop(&g_border_reveal);
+    hide_border_window();
+}
+
+void overlay_reveal_selection_border(void) {
+    if (config_get()->selection_border.autohide) {
+        reveal_start(&g_border_reveal);
+    }
+    overlay_update_selection_border();
 }
 
 void overlay_update_selection_border(void) {
@@ -824,18 +890,24 @@ void overlay_update_selection_border(void) {
 
     const WMStackConfig *cfg = config_get();
     if (!cfg->selection_border.enabled) {
-        overlay_hide_selection_border();
+        hide_border_window();
         return;
     }
 
     RECT rc = {};
     if (!foreground_allows_border(get_foreground_root()) || !zones_get_selected_zone(nullptr, nullptr, &rc)) {
-        overlay_hide_selection_border();
+        hide_border_window();
+        return;
+    }
+
+    // With autohide, a refresh only keeps a running reveal up to date; it never starts one
+    if (cfg->selection_border.autohide && !g_border_reveal.active) {
+        hide_border_window();
         return;
     }
 
     if (!prepare_internal_window(g_border_hwnd)) {
-        overlay_hide_selection_border();
+        hide_border_window();
         return;
     }
 
@@ -843,7 +915,7 @@ void overlay_update_selection_border(void) {
     int height = rc.bottom - rc.top;
     int thick  = cfg->selection_border.thickness_px;
     if (width <= 0 || height <= 0) {
-        overlay_hide_selection_border();
+        hide_border_window();
         return;
     }
     if (thick < 1) {
@@ -852,6 +924,7 @@ void overlay_update_selection_border(void) {
 
     uint8_t alpha     = 255;
     COLORREF rgb      = resolve_selection_border_rgb(&alpha);
+    alpha             = border_effective_alpha(alpha);
     HWND insert_after = find_bottom_of_topmost_band();
 
     bool geom_changed  = !g_border_visible || !EqualRect(&g_border_cached_rc, &rc) || g_border_cached_thk != thick;
@@ -1198,10 +1271,7 @@ static void fixup_text_alpha_buf(uint32_t *pixels, int stride_w, int height, REC
 }
 
 void overlay_hide_stack_badges(void) {
-    if (g_overlay_hwnd != nullptr) {
-        KillTimer(g_overlay_hwnd, TIMER_BADGE_HOLD);
-        KillTimer(g_overlay_hwnd, TIMER_BADGE_FADE);
-    }
+    reveal_stop(&g_badge_reveal);
     if (g_badge_visible && g_badge_hwnd != nullptr) {
         ShowWindow(g_badge_hwnd, SW_HIDE);
         g_badge_visible = false;
@@ -1238,11 +1308,6 @@ void overlay_show_stack_indicator(HMONITOR hmon, size_t zone_idx) {
         overlay_hide_stack_badges();
         return;
     }
-
-    if (g_overlay_hwnd != nullptr) {
-        KillTimer(g_overlay_hwnd, TIMER_BADGE_FADE);
-    }
-    g_badge_alpha = 255;
 
     RECT work = mon->work_area;
     RECT zr   = zones_compute_pixel_rect(work, z->rect);
@@ -1527,9 +1592,7 @@ void overlay_show_stack_indicator(HMONITOR hmon, size_t zone_idx) {
             ShowWindow(badge_hwnd, SW_SHOWNOACTIVATE);
             g_badge_visible = true;
         }
-        if (g_overlay_hwnd != nullptr) {
-            SetTimer(g_overlay_hwnd, TIMER_BADGE_HOLD, BADGE_HOLD_MS, nullptr);
-        }
+        reveal_start(&g_badge_reveal);
     } else {
         overlay_hide_stack_badges();
     }

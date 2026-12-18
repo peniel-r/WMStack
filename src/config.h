@@ -110,6 +110,7 @@ typedef struct {
 
 typedef struct {
     bool        enabled;
+    bool        autohide; // Show only after a WMStack action, then fade out
     int         thickness_px;
     bool        use_accent_color;
     ConfigColor custom_color;

@@ -185,6 +185,7 @@ edge_padding = "0px"  # "12px" / 12 (0..500) or "2%" (0..45%)
 ```toml
 [selection_border]
 enabled      = true
+autohide     = false     # true: show only after a WMStack action, then fade out
 thickness_px = 2         # 1..16
 color        = "accent"  # "accent" / "system" or "#RRGGBB"
 alpha        = 255       # 0..255

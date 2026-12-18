@@ -355,7 +355,7 @@ static void reload_config_live_ex(bool from_watcher) {
     wchar_t failed[160] = {};
     register_fallback_hotkeys(&next_cfg, failed, 160);
     overlay_invalidate_cache();
-    overlay_update_selection_border();
+    overlay_reveal_selection_border();
 
     if (failed[0] != L'\0') {
         notify_hotkey_failures(failed);
@@ -536,13 +536,15 @@ static void handle_hotkey(WPARAM action_id) {
 
         case ACTION_QUIT:
             PostQuitMessage(0);
-            break;
+            return;
 
         case ACTION_NONE:
         case ACTION_COUNT:
         default:
-            break;
+            return;
     }
+
+    overlay_reveal_selection_border();
 }
 
 static void print_help(const WMStackConfig *cfg) {
@@ -693,7 +695,7 @@ int main(int argc, char *argv[]) {
         HMONITOR start_mon = zones_get_target_monitor(GetForegroundWindow());
         zones_set_selected_zone(start_mon, 0);
     }
-    overlay_update_selection_border();
+    overlay_reveal_selection_border();
 
     if (!cfg_ok && cfg_err[0] != '\0') {
         wchar_t werr[256] = {};

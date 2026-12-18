@@ -221,7 +221,7 @@ static void handle_menu_command(UINT cmd_id) {
         GetCursorPos(&pt);
         HMONITOR hmon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
         zones_set_layout(hmon, selected);
-        overlay_update_selection_border();
+        overlay_reveal_selection_border();
         overlay_flash_layout(hmon);
         return;
     }
@@ -293,7 +293,7 @@ static LRESULT CALLBACK tray_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM
                     GetCursorPos(&pt);
                     HMONITOR hmon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
                     zones_cycle_layout(hmon);
-                    overlay_update_selection_border();
+                    overlay_reveal_selection_border();
                     overlay_flash_layout(hmon);
                     return 0;
                 }

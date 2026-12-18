@@ -35,9 +35,9 @@ static void pump(void) {
     MsgWaitForMultipleObjectsEx(0, nullptr, 10, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
 }
 
-static HWND find_border(void) {
+static HWND find_own_window(const wchar_t *class_name) {
     HWND hwnd = nullptr;
-    while ((hwnd = FindWindowExW(nullptr, hwnd, L"WMStackSelectionBorderClass", nullptr)) != nullptr) {
+    while ((hwnd = FindWindowExW(nullptr, hwnd, class_name, nullptr)) != nullptr) {
         DWORD pid = 0;
         GetWindowThreadProcessId(hwnd, &pid);
         if (pid == GetCurrentProcessId()) {
@@ -45,6 +45,14 @@ static HWND find_border(void) {
         }
     }
     return nullptr;
+}
+
+static HWND find_border(void) {
+    return find_own_window(L"WMStackSelectionBorderClass");
+}
+
+static bool badge_visible(void) {
+    return IsWindowVisible(find_own_window(L"WMStackStackBadgeClass")) != 0;
 }
 
 static bool border_visible(void) {
@@ -76,6 +84,95 @@ static void focus(HWND hwnd) {
         AttachThreadInput(GetCurrentThreadId(), tid, FALSE);
     }
     WAIT_FOR(GetForegroundWindow() == hwnd);
+}
+
+static BYTE border_alpha(void) {
+    BYTE  alpha = 0;
+    DWORD flags = 0;
+    CHECK(GetLayeredWindowAttributes(find_border(), nullptr, &alpha, &flags) && (flags & LWA_ALPHA) != 0);
+    return alpha;
+}
+
+static void expect_stays_hidden(DWORD ms) {
+    ULONGLONG end = GetTickCount64() + ms;
+    while (GetTickCount64() < end) {
+        overlay_update_selection_border(); // What unrelated window events do
+        CHECK(!border_visible());
+        pump();
+    }
+}
+
+static void test_autohide(WMStackConfig *cfg, HMONITOR hmon, HWND managed, HWND other, HWND excluded) {
+    cfg->selection_border.autohide = true;
+    cfg->selection_border.alpha    = 200;
+    config_set_current(cfg);
+    focus(other);
+    WAIT_FOR(zones_get_selected_window() == other); // The sync timer picks up the focus change
+    overlay_update_selection_border();
+    CHECK(!border_visible());
+
+    overlay_reveal_selection_border();
+    CHECK(border_on_zone(hmon, 1));
+    CHECK(border_alpha() == 200);
+    WAIT_FOR(border_alpha() < 200);
+    CHECK(border_visible());
+    BYTE faded = border_alpha();
+    overlay_update_selection_border();
+    CHECK(border_alpha() == faded);
+    puts("PASS autohide reveals, then fades; a refresh does not reset the fade");
+
+    overlay_reveal_selection_border();
+    CHECK(border_visible() && border_alpha() == 200);
+    WAIT_FOR(!border_visible());
+    expect_stays_hidden(400);
+    puts("PASS autohide restarts mid-fade, then stays hidden across refreshes");
+
+    focus(managed);
+    expect_stays_hidden(400);
+    puts("PASS autohide ignores plain focus changes");
+
+    focus(excluded);
+    overlay_reveal_selection_border();
+    CHECK(!border_visible());
+    focus(other); // Focus arriving while the reveal is still running
+    WAIT_FOR(border_on_zone(hmon, 1));
+    WAIT_FOR(!border_visible());
+    puts("PASS autohide never reveals over excluded windows but survives a focus hand-off");
+
+    overlay_reveal_selection_border();
+    WAIT_FOR(border_alpha() < 200);
+    cfg->selection_border.autohide = false;
+    config_set_current(cfg);
+    overlay_update_selection_border();
+    ULONGLONG end = GetTickCount64() + 500;
+    while (GetTickCount64() < end) {
+        CHECK(border_visible() && border_alpha() == 200);
+        pump();
+    }
+    puts("PASS disabling autohide mid-fade keeps the border visible");
+}
+
+// The stack indicator shares the hold/fade timers with the autohide border
+static void test_stack_indicator_fade(HMONITOR hmon, HWND managed) {
+    focus(managed);
+    zones_add_window(hmon, 1, managed);
+    CHECK(zones_get_monitor(hmon)->zones[1].count == 2);
+
+    overlay_show_stack_indicator(hmon, 1);
+    CHECK(badge_visible());
+    ULONGLONG shown = GetTickCount64();
+    while (GetTickCount64() - shown < 800) {
+        pump();
+    }
+    CHECK(badge_visible());
+    overlay_show_stack_indicator(hmon, 1); // Restarts the hold
+    shown = GetTickCount64();
+    while (GetTickCount64() - shown < 800) {
+        pump();
+        CHECK(badge_visible());
+    }
+    WAIT_FOR(!badge_visible());
+    puts("PASS stack indicator holds, restarts and fades out");
 }
 
 int main(void) {
@@ -172,6 +269,11 @@ int main(void) {
     overlay_update_selection_border();
     WAIT_FOR(border_on_zone(hmon, 1));
     puts("PASS border follows the next managed window");
+
+    zones_toggle_float(managed); // Tile it again: zone 0 = managed, zone 1 = other
+    CHECK(zones_find_window(managed, nullptr, nullptr, nullptr));
+    test_autohide(&cfg, hmon, managed, other, excluded);
+    test_stack_indicator_fade(hmon, managed);
 
     DestroyWindow(excluded);
     DestroyWindow(other);

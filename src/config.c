@@ -58,6 +58,8 @@ static const char *DEFAULT_TOML_TEMPLATE =
     "[selection_border]\n"
     "# Draw a crisp border around the currently selected zone\n"
     "enabled = true\n"
+    "# Show the border only after a WMStack action, then fade it out\n"
+    "autohide = false\n"
     "thickness_px = 2\n"
     "# Use \"accent\" for the current Windows accent color, or a hex color like \"#38BDF8\"\n"
     "color = \"accent\"\n"
@@ -488,6 +490,7 @@ void config_set_defaults(WMStackConfig *cfg) {
         },
         .selection_border       = {
             .enabled          = true,
+            .autohide         = false,
             .thickness_px     = 2,
             .use_accent_color = true,
             .custom_color     = { 0, 120, 215, 255 },
@@ -688,6 +691,11 @@ static void parse_selection_border_section(toml_datum_t root, WMStackConfig *cfg
     toml_datum_t d = toml_seek(root, "selection_border.enabled");
     if (d.type == TOML_BOOLEAN) {
         cfg->selection_border.enabled = d.u.boolean;
+    }
+
+    d = toml_seek(root, "selection_border.autohide");
+    if (d.type == TOML_BOOLEAN) {
+        cfg->selection_border.autohide = d.u.boolean;
     }
 
     d = toml_seek(root, "selection_border.thickness_px");

@@ -273,7 +273,7 @@ static VOID CALLBACK pending_show_timer_proc(
     }
 
     ULONGLONG now    = GetTickCount64();
-    bool any_placed  = false;
+    bool any_tiled   = false;
     bool any_stacked = false;
 
     for (size_t i = 0; i < g_pending_show_count;) {
@@ -283,14 +283,16 @@ static VOID CALLBACK pending_show_timer_proc(
             if (zones_on_window_shown(target)) {
                 any_stacked = true;
             }
-            any_placed = true;
+            if (zones_find_window(target, nullptr, nullptr, nullptr)) {
+                any_tiled = true;
+            }
         } else {
             i++;
         }
     }
 
-    if (any_placed) {
-        overlay_update_selection_border();
+    if (any_tiled) {
+        overlay_reveal_selection_border();
     }
     if (any_stacked) {
         overlay_show_stack_indicator_for_selected();
@@ -421,7 +423,7 @@ static void handle_movesize_end(HWND hwnd) {
     size_t zone_idx = 0;
     if (zones_hit_test(hmon, pt, &zone_idx)) {
         bool stacked = zones_add_window(hmon, zone_idx, target);
-        overlay_update_selection_border();
+        overlay_reveal_selection_border();
         if (stacked) {
             overlay_show_stack_indicator(hmon, zone_idx);
         }

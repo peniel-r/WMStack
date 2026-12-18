@@ -320,6 +320,7 @@ void ipc_dispatch_request(IpcRequest *req, void (*on_reload)(void)) {
     }
 
     if (ok) {
+        overlay_reveal_selection_border();
         snprintf(req->reply, sizeof(req->reply), "{\"ok\":true}\n");
     } else {
         snprintf(req->reply, sizeof(req->reply), "{\"ok\":false,\"error\":\"%s\"}\n",

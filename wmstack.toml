@@ -55,6 +55,10 @@ edge_padding = "0px"
 # Draw a click-through border around the currently selected zone
 enabled = true
 
+# Show the border only after a WMStack action (keybinding, zone drop, auto-tile, layout change,
+# IPC command), then fade it out like the stack indicator. false = always visible
+autohide = false
+
 # Border thickness in pixels (1..16)
 thickness_px = 2
 

@@ -55,7 +55,7 @@ static void isolate_config(void) {
     CHECK(swprintf(config_path, MAX_PATH, L"%ls\\desktop-config.toml", temp_appdata) > 0);
 }
 
-static void expect_config(const char *name, const char *toml, bool enabled) {
+static WMStackConfig expect_config(const char *name, const char *toml, bool enabled) {
     HANDLE file = CreateFileW(config_path, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
                               FILE_ATTRIBUTE_NORMAL, nullptr);
     CHECK(file != INVALID_HANDLE_VALUE);
@@ -74,6 +74,7 @@ static void expect_config(const char *name, const char *toml, bool enabled) {
     CHECK(cfg.virtual_desktops == enabled);
     CHECK(wcscmp(cfg.config_path, config_path) == 0);
     printf("PASS %s\n", name);
+    return cfg;
 }
 
 int main(void) {
@@ -86,6 +87,8 @@ int main(void) {
     expect_config("explicit desktop isolation false", "[general]\nvirtual_desktops = false\n", false);
     expect_config("wrong option type retains the established default",
                   "[general]\nvirtual_desktops = \"false\"\n", true);
+    CHECK(!expect_config("border autohide defaults off", "", true).selection_border.autohide);
+    CHECK(expect_config("border autohide on", "[selection_border]\nautohide = true\n", true).selection_border.autohide);
     puts("PASS all real desktop configuration regressions");
     return 0;
 }
