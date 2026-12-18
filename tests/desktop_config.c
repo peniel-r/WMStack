@@ -89,6 +89,12 @@ int main(void) {
                   "[general]\nvirtual_desktops = \"false\"\n", true);
     CHECK(!expect_config("border autohide defaults off", "", true).selection_border.autohide);
     CHECK(expect_config("border autohide on", "[selection_border]\nautohide = true\n", true).selection_border.autohide);
+    CHECK(!expect_config("focus follows mouse defaults off", "", true).focus_follows_mouse);
+    WMStackConfig hover = expect_config("focus follows mouse on",
+        "[general]\nfocus_follows_mouse = true\nfocus_follows_mouse_delay_ms = 300\n", true);
+    CHECK(hover.focus_follows_mouse && hover.focus_follows_mouse_delay_ms == 300);
+    CHECK(expect_config("out-of-range hover delay keeps the default",
+        "[general]\nfocus_follows_mouse_delay_ms = 9000\n", true).focus_follows_mouse_delay_ms == 150);
     puts("PASS all real desktop configuration regressions");
     return 0;
 }

@@ -42,6 +42,13 @@ resize_step = 0.05
 #   "shift", "ctrl", or "alt"
 drag_modifier = "shift"
 
+# Focus the window under the mouse, without raising it, and select its zone.
+# Applies to every window, including floating and excluded ones.
+focus_follows_mouse = false
+
+# Milliseconds (0..2000) the mouse must rest on a window before it takes the focus
+focus_follows_mouse_delay_ms = 150
+
 [spacing]
 # Space between adjacent zones in pixels (0..200). Has no effect on Uniwindow.
 zone_gap_px = 8
@@ -55,8 +62,8 @@ edge_padding = "0px"
 # Draw a click-through border around the currently selected zone
 enabled = true
 
-# Show the border only after a WMStack action (keybinding, zone drop, auto-tile, layout change,
-# IPC command), then fade it out like the stack indicator. false = always visible
+# Show the border only after a focus change or WMStack action (keybinding, zone drop, auto-tile,
+# layout change, IPC command), then fade it out like the stack indicator. false = always visible
 autohide = false
 
 # Border thickness in pixels (1..16)

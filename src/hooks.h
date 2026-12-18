@@ -20,6 +20,8 @@ void hooks_restore_windows_snap(void);
 void hooks_set_override_windows_snap(bool enable);
 bool hooks_get_override_windows_snap(void);
 void hooks_set_drag_modifier(UINT vk);
+bool hooks_set_focus_follows_mouse(bool enable, UINT delay_ms);
+void hooks_restore_focus_follows_mouse(void);
 
 bool hooks_init(bool override_windows_snap, UINT drag_modifier_vk);
 void hooks_shutdown(void);

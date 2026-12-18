@@ -1,6 +1,7 @@
 // Live regression tests: the selection border must only be visible for a focused managed window
 // or an explicitly selected zone, never while a floating or excluded window is focused.
 #include "../src/config.h"
+#include "../src/hooks.h"
 #include "../src/overlay.h"
 #include "../src/zones.h"
 
@@ -66,6 +67,13 @@ static bool border_on_zone(HMONITOR hmon, size_t zone) {
     return border_visible() && GetWindowRect(find_border(), &got) && EqualRect(&want, &got);
 }
 
+static bool is_above(HWND upper, HWND lower) {
+    for (HWND h = GetWindow(upper, GW_HWNDNEXT); h != nullptr; h = GetWindow(h, GW_HWNDNEXT)) {
+        if (h == lower) return true;
+    }
+    return false;
+}
+
 static HWND create_window(const wchar_t *class_name) {
     HWND hwnd = CreateWindowExW(0, class_name, class_name, WS_OVERLAPPEDWINDOW | WS_VISIBLE,
                                 200, 200, 500, 350, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
@@ -107,9 +115,10 @@ static void test_autohide(WMStackConfig *cfg, HMONITOR hmon, HWND managed, HWND 
     cfg->selection_border.alpha    = 200;
     config_set_current(cfg);
     focus(other);
-    WAIT_FOR(zones_get_selected_window() == other); // The sync timer picks up the focus change
-    overlay_update_selection_border();
-    CHECK(!border_visible());
+    WAIT_FOR(border_on_zone(hmon, 1));
+    WAIT_FOR(!border_visible());
+    puts("PASS autohide reveals on a focus change");
+
 
     overlay_reveal_selection_border();
     CHECK(border_on_zone(hmon, 1));
@@ -127,9 +136,15 @@ static void test_autohide(WMStackConfig *cfg, HMONITOR hmon, HWND managed, HWND 
     expect_stays_hidden(400);
     puts("PASS autohide restarts mid-fade, then stays hidden across refreshes");
 
-    focus(managed);
+    overlay_invalidate_cache(); // Reload, display change or desktop switch without a new focus
     expect_stays_hidden(400);
-    puts("PASS autohide ignores plain focus changes");
+    puts("PASS autohide ignores refreshes that do not change the focus");
+
+    focus(managed);
+    WAIT_FOR(border_on_zone(hmon, 0));
+    WAIT_FOR(!border_visible());
+    expect_stays_hidden(400);
+    puts("PASS autohide reveals once per focus change");
 
     focus(excluded);
     overlay_reveal_selection_border();
@@ -175,8 +190,28 @@ static void test_stack_indicator_fade(HMONITOR hmon, HWND managed) {
     puts("PASS stack indicator holds, restarts and fades out");
 }
 
+static void test_focus_follows_mouse_setting(void) {
+    BOOL  tracking = FALSE, now = FALSE;
+    DWORD delay = 0, now_delay = 0;
+    CHECK(SystemParametersInfoW(SPI_GETACTIVEWINDOWTRACKING, 0, &tracking, 0));
+    CHECK(SystemParametersInfoW(SPI_GETACTIVEWNDTRKTIMEOUT, 0, &delay, 0));
+    CHECK(atexit(hooks_restore_focus_follows_mouse) == 0);
+
+    CHECK(hooks_set_focus_follows_mouse(true, 900));
+    CHECK(hooks_set_focus_follows_mouse(true, 700)); // A reload must not overwrite the saved values
+    CHECK(SystemParametersInfoW(SPI_GETACTIVEWINDOWTRACKING, 0, &now, 0) && now);
+    CHECK(SystemParametersInfoW(SPI_GETACTIVEWNDTRKTIMEOUT, 0, &now_delay, 0) && now_delay == 700);
+
+    CHECK(hooks_set_focus_follows_mouse(false, 0));
+    CHECK(SystemParametersInfoW(SPI_GETACTIVEWINDOWTRACKING, 0, &now, 0) && now == tracking);
+    CHECK(SystemParametersInfoW(SPI_GETACTIVEWNDTRKTIMEOUT, 0, &now_delay, 0) && now_delay == delay);
+    puts("PASS focus_follows_mouse applies and restores the original Windows setting");
+}
+
 int main(void) {
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+
+    test_focus_follows_mouse_setting();
 
     static WMStackConfig cfg = {};
     config_set_defaults(&cfg);
@@ -218,6 +253,14 @@ int main(void) {
     puts("PASS focused managed window shows the border");
 
     // Any unrelated window event calls overlay_update_selection_border()
+    // Focused but not raised, as with focus_follows_mouse: windows covering it cover the border too
+    SetWindowPos(excluded, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    CHECK(GetForegroundWindow() == managed);
+    WAIT_FOR(is_above(excluded, find_border()) && is_above(find_border(), managed));
+    SetWindowPos(managed, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    WAIT_FOR(is_above(find_border(), managed) && is_above(managed, excluded));
+    puts("PASS border stays directly above the focused window, below windows covering it");
+
     focus(excluded);
     WAIT_FOR(!border_visible());
     overlay_update_selection_border();

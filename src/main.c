@@ -39,6 +39,7 @@ static wchar_t g_watcher_file[MAX_PATH] = {};
 static void emergency_restore_all(void) {
     restore_all_windows();
     hooks_restore_windows_snap();
+    hooks_restore_focus_follows_mouse();
 }
 
 static void atexit_restore_handler(void) {
@@ -352,6 +353,7 @@ static void reload_config_live_ex(bool from_watcher) {
     }
     hooks_set_drag_modifier(next_cfg.drag_modifier_vk);
     hooks_set_override_windows_snap(g_cli_keep_win_snap ? false : next_cfg.override_windows_snap);
+    hooks_set_focus_follows_mouse(next_cfg.focus_follows_mouse, next_cfg.focus_follows_mouse_delay_ms);
     wchar_t failed[160] = {};
     register_fallback_hotkeys(&next_cfg, failed, 160);
     overlay_invalidate_cache();
@@ -684,6 +686,8 @@ int main(int argc, char *argv[]) {
     if (!hooks_init(effective_override, cfg.drag_modifier_vk)) {
         goto shutdown;
     }
+
+    hooks_set_focus_follows_mouse(cfg.focus_follows_mouse, cfg.focus_follows_mouse_delay_ms);
 
     ipc_init(g_main_thread_id);
 

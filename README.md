@@ -164,6 +164,8 @@ virtual_desktops      = true           # separate layouts/stacks/selection per W
 uniwindow_padding_px  = 20             # 0..400, used when [spacing].edge_padding is "0px"
 resize_step           = 0.05           # 0.01..0.25, keyboard zone resize step
 drag_modifier         = "shift"        # "shift" | "ctrl" | "alt"
+focus_follows_mouse   = false          # hovering a window focuses it and selects its zone
+focus_follows_mouse_delay_ms = 150     # 0..2000, how long the mouse must rest on it
 ```
 
 `virtual_desktops = true` (the default) keeps separate monitor layouts, stacks and zone selection for each desktop in memory while WMStack runs; `false` uses shared state. Switching this option with **Reload Config** restores hidden windows without activating them, clears stack memberships and resets layouts to `default_layout`. Explicit Task View transfers stay on their destination desktop: `auto_arrange` can place them in that desktop's layout; otherwise they remain floating.
@@ -185,7 +187,7 @@ edge_padding = "0px"  # "12px" / 12 (0..500) or "2%" (0..45%)
 ```toml
 [selection_border]
 enabled      = true
-autohide     = false     # true: show only after a WMStack action, then fade out
+autohide     = false     # true: show only after a focus change or WMStack action, then fade out
 thickness_px = 2         # 1..16
 color        = "accent"  # "accent" / "system" or "#RRGGBB"
 alpha        = 255       # 0..255

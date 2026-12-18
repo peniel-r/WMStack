@@ -95,6 +95,42 @@ bool hooks_get_override_windows_snap(void) {
     return g_override_win_snap;
 }
 
+static struct {
+    BOOL          tracking;
+    DWORD         delay_ms;
+    volatile LONG active;
+} g_saved_tracking = {};
+
+void hooks_restore_focus_follows_mouse(void) {
+    if (InterlockedCompareExchange(&g_saved_tracking.active, 0, 1) != 1) {
+        return;
+    }
+    // Unlike the snap settings, these take the value itself in pvParam
+    SystemParametersInfoW(SPI_SETACTIVEWINDOWTRACKING, 0, (PVOID)(ULONG_PTR)g_saved_tracking.tracking, 0);
+    SystemParametersInfoW(SPI_SETACTIVEWNDTRKTIMEOUT,  0, (PVOID)(ULONG_PTR)g_saved_tracking.delay_ms, 0);
+}
+
+bool hooks_set_focus_follows_mouse(bool enable, UINT delay_ms) {
+    if (!enable) {
+        hooks_restore_focus_follows_mouse();
+        return true;
+    }
+
+    if (g_saved_tracking.active == 0) {
+        if (!SystemParametersInfoW(SPI_GETACTIVEWINDOWTRACKING, 0, &g_saved_tracking.tracking, 0) ||
+            !SystemParametersInfoW(SPI_GETACTIVEWNDTRKTIMEOUT,  0, &g_saved_tracking.delay_ms, 0)) {
+            return false;
+        }
+        InterlockedExchange(&g_saved_tracking.active, 1);
+    }
+
+    // Native active window tracking, for this session only (fWinIni = 0). It never raises windows
+    // on hover, so a tiled window does not bury a floating one; the resulting foreground event
+    // selects the zone.
+    return SystemParametersInfoW(SPI_SETACTIVEWNDTRKTIMEOUT,  0, (PVOID)(ULONG_PTR)delay_ms, 0) &&
+           SystemParametersInfoW(SPI_SETACTIVEWINDOWTRACKING, 0, (PVOID)(ULONG_PTR)TRUE, 0);
+}
+
 void hooks_set_drag_modifier(UINT vk) {
     if (vk == VK_SHIFT || vk == VK_CONTROL || vk == VK_MENU) {
         g_drag_modifier_vk = vk;
@@ -500,7 +536,7 @@ static VOID CALLBACK win_event_proc(
                 hwnd = root;
             }
             zones_on_window_foreground(hwnd);
-            overlay_update_selection_border(); // Hides it for unmanaged/floating/dialog windows
+            overlay_on_focus_changed(hwnd); // Hides the border for unmanaged/floating/dialog windows
             break;
         }
 
@@ -569,6 +605,7 @@ void hooks_shutdown(void) {
     hooks_cancel_drag();
     stop_pending_show_tracking();
     hooks_restore_windows_snap();
+    hooks_restore_focus_follows_mouse();
 
     if (g_hook_keyboard != nullptr) {
         UnhookWindowsHookEx(g_hook_keyboard);

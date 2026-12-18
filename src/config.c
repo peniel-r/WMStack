@@ -49,6 +49,10 @@ static const char *DEFAULT_TOML_TEMPLATE =
     "#   \"shift\", \"ctrl\", or \"alt\"\n"
     "drag_modifier = \"shift\"\n"
     "\n"
+    "# Focus the window under the mouse (and select its zone) after resting on it this long\n"
+    "focus_follows_mouse = false\n"
+    "focus_follows_mouse_delay_ms = 150\n"
+    "\n"
     "[spacing]\n"
     "# Space between adjacent zones in pixels (has no effect on Uniwindow)\n"
     "zone_gap_px = 8\n"
@@ -58,7 +62,7 @@ static const char *DEFAULT_TOML_TEMPLATE =
     "[selection_border]\n"
     "# Draw a crisp border around the currently selected zone\n"
     "enabled = true\n"
-    "# Show the border only after a WMStack action, then fade it out\n"
+    "# Show the border only after a WMStack action or focus change, then fade it out\n"
     "autohide = false\n"
     "thickness_px = 2\n"
     "# Use \"accent\" for the current Windows accent color, or a hex color like \"#38BDF8\"\n"
@@ -478,6 +482,8 @@ void config_set_defaults(WMStackConfig *cfg) {
         .uniwindow_padding_px   = 20,
         .resize_step            = 0.05,
         .drag_modifier_vk       = VK_SHIFT,
+        .focus_follows_mouse    = false,
+        .focus_follows_mouse_delay_ms = 150,
         .overlay_flash_ms       = 850,
         .overlay_card_margin_px = 7,
         .inactive_fill          = { 20, 26, 36, 108 },
@@ -584,6 +590,16 @@ static void parse_general_section(toml_datum_t root, WMStackConfig *cfg) {
     d = toml_seek(root, "general.resize_step");
     if (d.type == TOML_FP64 && d.u.fp64 >= 0.01 && d.u.fp64 <= 0.25) {
         cfg->resize_step = d.u.fp64;
+    }
+
+    d = toml_seek(root, "general.focus_follows_mouse");
+    if (d.type == TOML_BOOLEAN) {
+        cfg->focus_follows_mouse = d.u.boolean;
+    }
+
+    d = toml_seek(root, "general.focus_follows_mouse_delay_ms");
+    if (d.type == TOML_INT64 && d.u.int64 >= 0 && d.u.int64 <= 2000) {
+        cfg->focus_follows_mouse_delay_ms = (UINT)d.u.int64;
     }
 
     d = toml_seek(root, "general.drag_modifier");

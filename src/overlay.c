@@ -471,6 +471,7 @@ static COLORREF resolve_selection_border_rgb(uint8_t *out_alpha) {
 }
 
 static HWND g_last_observed_fg = nullptr;
+static HWND g_last_focused     = nullptr; // Survives cache invalidation, so a reload is not a focus change
 
 // Set while an explicitly selected zone is outlined even though the focused window is unmanaged
 static bool g_explicit_selection    = false;
@@ -495,19 +496,26 @@ static bool foreground_allows_border(HWND fg) {
     return g_explicit_selection;
 }
 
-// Place the border at the BOTTOM of the WS_EX_TOPMOST band:
-//   - Strictly ABOVE every normal managed window (0ms lag, immune to Foreground Lock)
-//   - Strictly BELOW every other visible WS_EX_TOPMOST window (Always-on-Top Task Manager,
-//     Start Menu, context menus, tooltips, drag preview overlay, etc.)
 static bool is_overlay_internal_hwnd(HWND hwnd) {
     return hwnd == g_border_hwnd || hwnd == g_overlay_hwnd || hwnd == g_badge_hwnd;
 }
 
-static HWND find_bottom_of_topmost_band(void) {
-    HWND last_topmost = nullptr;
-    HWND cur = GetTopWindow(nullptr);
+// Returns the window the border goes directly below: the lowest visible one above the focused
+// managed window. Usually that is the bottom of the topmost band. When the focused window is not
+// on top (focus_follows_mouse does not raise it), floating and excluded windows covering it also
+// cover the border. With no managed window focused, use the bottom of the topmost band.
+static HWND find_border_insert_after(void) {
+    HWND fg          = get_foreground_root();
+    bool fg_managed  = fg != nullptr && zones_find_window(fg, nullptr, nullptr, nullptr);
+    HWND above_fg    = nullptr;
+    HWND low_topmost = nullptr;
+    HWND cur         = GetTopWindow(nullptr);
     while (cur != nullptr) {
-        if ((GetWindowLongPtrW(cur, GWL_EXSTYLE) & WS_EX_TOPMOST) == 0) {
+        if (fg_managed && cur == fg) {
+            return (above_fg != nullptr) ? above_fg : HWND_TOPMOST;
+        }
+        bool topmost = (GetWindowLongPtrW(cur, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0;
+        if (!fg_managed && !topmost) {
             break; // Left the topmost band
         }
         if (!is_overlay_internal_hwnd(cur) && IsWindowVisible(cur)) {
@@ -515,12 +523,15 @@ static HWND find_bottom_of_topmost_band(void) {
             bool is_cloaked = SUCCEEDED(DwmGetWindowAttribute(cur, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) &&
                               cloaked != 0;
             if (!is_cloaked) {
-                last_topmost = cur;
+                above_fg = cur;
+                if (topmost) {
+                    low_topmost = cur;
+                }
             }
         }
         cur = GetWindow(cur, GW_HWNDNEXT);
     }
-    return (last_topmost != nullptr) ? last_topmost : HWND_TOPMOST;
+    return (low_topmost != nullptr) ? low_topmost : HWND_TOPMOST;
 }
 
 static void sync_border_with_foreground(void) {
@@ -530,8 +541,8 @@ static void sync_border_with_foreground(void) {
     HWND fg = get_foreground_root();
 
     if (fg == g_last_observed_fg) {
-        // Still keep border below any newly opened WS_EX_TOPMOST window (e.g. Always-on-Top Task Manager)
-        HWND insert_after = find_bottom_of_topmost_band();
+        // Still keep the border below windows newly opened or raised above the focused one
+        HWND insert_after = find_border_insert_after();
         if (g_border_visible && g_border_hwnd != nullptr) {
             SetWindowPos(
                 g_border_hwnd, insert_after,
@@ -554,7 +565,7 @@ static void sync_border_with_foreground(void) {
     if (fg != nullptr && zones_find_window(fg, nullptr, nullptr, nullptr)) {
         zones_on_window_foreground(fg);
     }
-    overlay_update_selection_border();
+    overlay_on_focus_changed(fg);
 }
 
 static LRESULT CALLBACK border_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
@@ -878,6 +889,15 @@ void overlay_reveal_selection_border(void) {
     overlay_update_selection_border();
 }
 
+void overlay_on_focus_changed(HWND focused) {
+    if (focused == nullptr || focused == g_last_focused) {
+        overlay_update_selection_border();
+        return;
+    }
+    g_last_focused = focused;
+    overlay_reveal_selection_border();
+}
+
 void overlay_update_selection_border(void) {
     if (!hooks_sync_virtual_desktop()) {
         overlay_hide_selection_border();
@@ -925,7 +945,7 @@ void overlay_update_selection_border(void) {
     uint8_t alpha     = 255;
     COLORREF rgb      = resolve_selection_border_rgb(&alpha);
     alpha             = border_effective_alpha(alpha);
-    HWND insert_after = find_bottom_of_topmost_band();
+    HWND insert_after = find_border_insert_after();
 
     bool geom_changed  = !g_border_visible || !EqualRect(&g_border_cached_rc, &rc) || g_border_cached_thk != thick;
     bool color_changed = !g_border_visible || g_border_cached_rgb != rgb;
@@ -1319,7 +1339,7 @@ void overlay_show_stack_indicator(HMONITOR hmon, size_t zone_idx) {
     }
 
     // Move onto the target monitor first so GetDpiForWindow returns its real DPI
-    HWND insert_after = find_bottom_of_topmost_band();
+    HWND insert_after = find_border_insert_after();
     SetWindowPos(
         badge_hwnd, insert_after,
         zr.left, zr.top, 1, 1,

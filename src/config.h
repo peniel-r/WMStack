@@ -110,7 +110,7 @@ typedef struct {
 
 typedef struct {
     bool        enabled;
-    bool        autohide; // Show only after a WMStack action, then fade out
+    bool        autohide; // Show only after a WMStack action or focus change, then fade out
     int         thickness_px;
     bool        use_accent_color;
     ConfigColor custom_color;
@@ -161,6 +161,8 @@ typedef struct {
     LONG                  uniwindow_padding_px;
     double                resize_step;
     UINT                  drag_modifier_vk;
+    bool                  focus_follows_mouse;
+    UINT                  focus_follows_mouse_delay_ms;
     UINT                  overlay_flash_ms;
     int                   overlay_card_margin_px;
     ConfigColor           inactive_fill;
