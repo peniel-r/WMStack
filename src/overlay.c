@@ -5,6 +5,7 @@
 #include "zones.h"
 
 #include <dwmapi.h>
+#include <math.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -17,9 +18,9 @@ constexpr UINT_PTR    TIMER_FG_SYNC      = 102;
 constexpr UINT_PTR    TIMER_BADGE_HOLD   = 103;
 constexpr UINT_PTR    TIMER_BADGE_FADE   = 104;
 constexpr UINT        FG_SYNC_INTERVAL_MS = 80;
-constexpr UINT        BADGE_HOLD_MS       = 1000;
+constexpr UINT        BADGE_HOLD_MS       = 950;
 constexpr UINT        BADGE_FADE_TICK_MS  = 16;
-constexpr int         BADGE_FADE_STEP     = 20;
+constexpr int         BADGE_FADE_STEP     = 14;
 constexpr UINT        WM_REFRESH_BORDER   = WM_APP + 0x43;
 constexpr UINT        WM_REFRESH_MONITORS = WM_APP + 0x44;
 
@@ -51,9 +52,9 @@ static uint8_t  g_border_cached_a    = 0;
 static int      g_border_cached_thk  = 0;
 static HBRUSH   g_border_brush       = nullptr;
 
-static HWND     g_badge_hwnds[MAX_MONITORS]   = {};
-static bool     g_badge_visible[MAX_MONITORS] = {};
-static int      g_badge_alpha                 = 255;
+static HWND     g_badge_hwnd    = nullptr;
+static bool     g_badge_visible = false;
+static int      g_badge_alpha   = 255;
 
 static inline uint32_t make_premul_argb(uint8_t a, uint8_t r, uint8_t g, uint8_t b) {
     uint32_t pr = ((uint32_t)r * a + 127u) / 255u;
@@ -427,15 +428,7 @@ static HWND g_last_observed_fg = nullptr;
 //   - Strictly BELOW every other visible WS_EX_TOPMOST window (Always-on-Top Task Manager,
 //     Start Menu, context menus, tooltips, drag preview overlay, etc.)
 static bool is_overlay_internal_hwnd(HWND hwnd) {
-    if (hwnd == g_border_hwnd || hwnd == g_overlay_hwnd) {
-        return true;
-    }
-    for (size_t i = 0; i < MAX_MONITORS; i++) {
-        if (g_badge_hwnds[i] == hwnd) {
-            return true;
-        }
-    }
-    return false;
+    return hwnd == g_border_hwnd || hwnd == g_overlay_hwnd || hwnd == g_badge_hwnd;
 }
 
 static HWND find_bottom_of_topmost_band(void) {
@@ -480,14 +473,12 @@ static void sync_border_with_foreground(void) {
                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE
             );
         }
-        for (size_t i = 0; i < MAX_MONITORS; i++) {
-            if (g_badge_visible[i] && g_badge_hwnds[i] != nullptr) {
-                SetWindowPos(
-                    g_badge_hwnds[i], insert_after,
-                    0, 0, 0, 0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE
-                );
-            }
+        if (g_badge_visible && g_badge_hwnd != nullptr) {
+            SetWindowPos(
+                g_badge_hwnd, insert_after,
+                0, 0, 0, 0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE
+            );
         }
         return;
     }
@@ -595,15 +586,13 @@ static LRESULT CALLBACK overlay_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPA
                         .SourceConstantAlpha = (BYTE)g_badge_alpha,
                         .AlphaFormat         = AC_SRC_ALPHA,
                     };
-                    for (size_t i = 0; i < MAX_MONITORS; i++) {
-                        if (g_badge_visible[i] && g_badge_hwnds[i] != nullptr) {
-                            UpdateLayeredWindow(
-                                g_badge_hwnds[i], nullptr,
-                                nullptr, nullptr,
-                                nullptr, nullptr,
-                                0, &blend, ULW_ALPHA
-                            );
-                        }
+                    if (g_badge_visible && g_badge_hwnd != nullptr) {
+                        UpdateLayeredWindow(
+                            g_badge_hwnd, nullptr,
+                            nullptr, nullptr,
+                            nullptr, nullptr,
+                            0, &blend, ULW_ALPHA
+                        );
                     }
                 }
                 return 0;
@@ -702,13 +691,11 @@ void overlay_shutdown(void) {
     overlay_hide_stack_badges();
     free_dib_surface();
 
-    for (size_t i = 0; i < MAX_MONITORS; i++) {
-        if (g_badge_hwnds[i] != nullptr) {
-            zones_remove_internal_window(g_badge_hwnds[i]);
-            DestroyWindow(g_badge_hwnds[i]);
-            g_badge_hwnds[i]   = nullptr;
-            g_badge_visible[i] = false;
-        }
+    if (g_badge_hwnd != nullptr) {
+        zones_remove_internal_window(g_badge_hwnd);
+        DestroyWindow(g_badge_hwnd);
+        g_badge_hwnd    = nullptr;
+        g_badge_visible = false;
     }
 
     if (g_border_brush != nullptr) {
@@ -817,27 +804,23 @@ void overlay_update_selection_border(void) {
         return;
     }
     if (g_border_hwnd == nullptr) {
-        overlay_update_stack_badges();
         return;
     }
 
     const WMStackConfig *cfg = config_get();
     if (!cfg->selection_border.enabled) {
         overlay_hide_selection_border();
-        overlay_update_stack_badges();
         return;
     }
 
     RECT rc = {};
     if (!zones_get_selected_zone(nullptr, nullptr, &rc)) {
         overlay_hide_selection_border();
-        overlay_update_stack_badges();
         return;
     }
 
     if (!prepare_internal_window(g_border_hwnd)) {
         overlay_hide_selection_border();
-        overlay_update_stack_badges();
         return;
     }
 
@@ -917,16 +900,11 @@ void overlay_update_selection_border(void) {
     if (geom_changed || color_changed) {
         InvalidateRect(g_border_hwnd, nullptr, FALSE);
     }
-
-    overlay_update_stack_badges();
 }
 
-static HWND get_or_create_badge_hwnd(size_t slot_idx) {
-    if (slot_idx >= MAX_MONITORS) {
-        return nullptr;
-    }
-    if (g_badge_hwnds[slot_idx] != nullptr) {
-        return g_badge_hwnds[slot_idx];
+static HWND get_or_create_badge_hwnd(void) {
+    if (g_badge_hwnd != nullptr) {
+        return g_badge_hwnd;
     }
 
     DWORD ex_style = WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST |
@@ -941,7 +919,7 @@ static HWND get_or_create_badge_hwnd(size_t slot_idx) {
     );
     if (hwnd != nullptr) {
         zones_add_internal_window(hwnd);
-        g_badge_hwnds[slot_idx] = hwnd;
+        g_badge_hwnd = hwnd;
     }
     return hwnd;
 }
@@ -998,18 +976,208 @@ static HICON get_window_small_icon(HWND hwnd) {
     return (HICON)GetClassLongPtrW(hwnd, GCLP_HICON);
 }
 
-static void fixup_icon_alpha(RECT rc) {
+static inline float clampf01(float v) {
+    if (v < 0.0f) return 0.0f;
+    if (v > 1.0f) return 1.0f;
+    return v;
+}
+
+static inline float sdf_round_rect(float px, float py, float cx, float cy, float hx, float hy, float r) {
+    float qx       = fabsf(px - cx) - (hx - r);
+    float qy       = fabsf(py - cy) - (hy - r);
+    float ox       = (qx > 0.0f) ? qx : 0.0f;
+    float oy       = (qy > 0.0f) ? qy : 0.0f;
+    float out_dist = sqrtf(ox * ox + oy * oy);
+    float in_dist  = fminf(fmaxf(qx, qy), 0.0f);
+    return out_dist + in_dist - r;
+}
+
+static inline uint32_t blend_premul_over(uint32_t dst, uint8_t sr, uint8_t sg, uint8_t sb, uint8_t sa) {
+    if (sa == 0) {
+        return dst;
+    }
+    uint32_t spr = ((uint32_t)sr * sa + 127u) / 255u;
+    uint32_t spg = ((uint32_t)sg * sa + 127u) / 255u;
+    uint32_t spb = ((uint32_t)sb * sa + 127u) / 255u;
+    if (sa == 255u || (dst >> 24) == 0) {
+        return ((uint32_t)sa << 24) | (spr << 16) | (spg << 8) | spb;
+    }
+
+    uint32_t inv = 255u - sa;
+    uint32_t da  = (dst >> 24) & 0xFFu;
+    uint32_t dpr = (dst >> 16) & 0xFFu;
+    uint32_t dpg = (dst >> 8) & 0xFFu;
+    uint32_t dpb = dst & 0xFFu;
+
+    uint32_t oa  = sa  + (da  * inv + 127u) / 255u;
+    uint32_t opr = spr + (dpr * inv + 127u) / 255u;
+    uint32_t opg = spg + (dpg * inv + 127u) / 255u;
+    uint32_t opb = spb + (dpb * inv + 127u) / 255u;
+    if (oa > 255u) oa = 255u;
+    if (opr > 255u) opr = 255u;
+    if (opg > 255u) opg = 255u;
+    if (opb > 255u) opb = 255u;
+    return (oa << 24) | (opr << 16) | (opg << 8) | opb;
+}
+
+static void draw_aa_round_rect(
+    uint32_t *pixels,
+    int stride_w,
+    int height,
+    float x0,
+    float y0,
+    float x1,
+    float y1,
+    float radius,
+    uint8_t r,
+    uint8_t g,
+    uint8_t b,
+    uint8_t a
+) {
+    if (a == 0 || x1 <= x0 || y1 <= y0) {
+        return;
+    }
+    float cx = (x0 + x1) * 0.5f;
+    float cy = (y0 + y1) * 0.5f;
+    float hx = (x1 - x0) * 0.5f;
+    float hy = (y1 - y0) * 0.5f;
+    float rr = fminf(radius, fminf(hx, hy));
+
+    int ix0 = (int)floorf(x0) - 1;
+    int iy0 = (int)floorf(y0) - 1;
+    int ix1 = (int)ceilf(x1) + 1;
+    int iy1 = (int)ceilf(y1) + 1;
+    if (ix0 < 0) ix0 = 0;
+    if (iy0 < 0) iy0 = 0;
+    if (ix1 > stride_w) ix1 = stride_w;
+    if (iy1 > height) iy1 = height;
+
+    for (int y = iy0; y < iy1; y++) {
+        uint32_t *row = pixels + (size_t)y * (size_t)stride_w;
+        float py = (float)y + 0.5f;
+        for (int x = ix0; x < ix1; x++) {
+            float px  = (float)x + 0.5f;
+            float d   = sdf_round_rect(px, py, cx, cy, hx, hy, rr);
+            float cov = clampf01(0.5f - d);
+            if (cov > 0.0f) {
+                uint8_t ea = (uint8_t)(cov * (float)a + 0.5f);
+                row[x] = blend_premul_over(row[x], r, g, b, ea);
+            }
+        }
+    }
+}
+
+static void draw_aa_round_rect_border(
+    uint32_t *pixels,
+    int stride_w,
+    int height,
+    float x0,
+    float y0,
+    float x1,
+    float y1,
+    float radius,
+    float thickness,
+    uint8_t r,
+    uint8_t g,
+    uint8_t b,
+    uint8_t a
+) {
+    if (a == 0 || thickness <= 0.0f || x1 <= x0 || y1 <= y0) {
+        return;
+    }
+    float cx = (x0 + x1) * 0.5f;
+    float cy = (y0 + y1) * 0.5f;
+    float hx = (x1 - x0) * 0.5f;
+    float hy = (y1 - y0) * 0.5f;
+    float rr = fminf(radius, fminf(hx, hy));
+
+    int ix0 = (int)floorf(x0) - 1;
+    int iy0 = (int)floorf(y0) - 1;
+    int ix1 = (int)ceilf(x1) + 1;
+    int iy1 = (int)ceilf(y1) + 1;
+    if (ix0 < 0) ix0 = 0;
+    if (iy0 < 0) iy0 = 0;
+    if (ix1 > stride_w) ix1 = stride_w;
+    if (iy1 > height) iy1 = height;
+
+    for (int y = iy0; y < iy1; y++) {
+        uint32_t *row = pixels + (size_t)y * (size_t)stride_w;
+        float py = (float)y + 0.5f;
+        for (int x = ix0; x < ix1; x++) {
+            float px    = (float)x + 0.5f;
+            float d     = sdf_round_rect(px, py, cx, cy, hx, hy, rr);
+            float outer = clampf01(0.5f - d);
+            float inner = clampf01(0.5f - (d + thickness));
+            float cov   = outer - inner;
+            if (cov > 0.0f) {
+                uint8_t ea = (uint8_t)(cov * (float)a + 0.5f);
+                row[x] = blend_premul_over(row[x], r, g, b, ea);
+            }
+        }
+    }
+}
+
+static void fill_rect_buf(uint32_t *pixels, int stride_w, int height, RECT rc, uint32_t color) {
     int x0 = (rc.left < 0) ? 0 : rc.left;
     int y0 = (rc.top < 0) ? 0 : rc.top;
-    int x1 = (rc.right > g_dib_w) ? g_dib_w : rc.right;
-    int y1 = (rc.bottom > g_dib_h) ? g_dib_h : rc.bottom;
-
+    int x1 = (rc.right > stride_w) ? stride_w : rc.right;
+    int y1 = (rc.bottom > height) ? height : rc.bottom;
     for (int y = y0; y < y1; y++) {
-        uint32_t *row = g_dib_pixels + (size_t)y * (size_t)g_dib_w;
+        uint32_t *row = pixels + (size_t)y * (size_t)stride_w;
+        for (int x = x0; x < x1; x++) {
+            row[x] = color;
+        }
+    }
+}
+
+static void stroke_rect_buf(uint32_t *pixels, int stride_w, int height, RECT rc, int thickness, uint32_t color) {
+    if (thickness <= 0) {
+        return;
+    }
+    fill_rect_buf(pixels, stride_w, height, (RECT){ rc.left, rc.top, rc.right, rc.top + thickness }, color);
+    fill_rect_buf(pixels, stride_w, height, (RECT){ rc.left, rc.bottom - thickness, rc.right, rc.bottom }, color);
+    fill_rect_buf(pixels, stride_w, height, (RECT){ rc.left, rc.top + thickness, rc.left + thickness, rc.bottom - thickness }, color);
+    fill_rect_buf(pixels, stride_w, height, (RECT){ rc.right - thickness, rc.top + thickness, rc.right, rc.bottom - thickness }, color);
+}
+
+static void fixup_icon_alpha_buf(uint32_t *pixels, int stride_w, int height, RECT rc) {
+    int x0 = (rc.left < 0) ? 0 : rc.left;
+    int y0 = (rc.top < 0) ? 0 : rc.top;
+    int x1 = (rc.right > stride_w) ? stride_w : rc.right;
+    int y1 = (rc.bottom > height) ? height : rc.bottom;
+    for (int y = y0; y < y1; y++) {
+        uint32_t *row = pixels + (size_t)y * (size_t)stride_w;
         for (int x = x0; x < x1; x++) {
             uint32_t px = row[x];
             if ((px >> 24) == 0 && (px & 0x00FFFFFFu) != 0) {
                 row[x] = px | 0xFF000000u;
+            }
+        }
+    }
+}
+
+static void fixup_text_alpha_buf(uint32_t *pixels, int stride_w, int height, RECT rc, uint32_t bg_premul) {
+    int x0 = (rc.left < 0) ? 0 : rc.left;
+    int y0 = (rc.top < 0) ? 0 : rc.top;
+    int x1 = (rc.right > stride_w) ? stride_w : rc.right;
+    int y1 = (rc.bottom > height) ? height : rc.bottom;
+    if (x0 >= x1 || y0 >= y1) {
+        return;
+    }
+    uint32_t bg_a = (bg_premul >> 24) & 0xFFu;
+    uint32_t bg_r = (bg_premul >> 16) & 0xFFu;
+    uint32_t den  = (bg_r < 255u) ? (255u - bg_r) : 1u;
+
+    for (int y = y0; y < y1; y++) {
+        uint32_t *row = pixels + (size_t)y * (size_t)stride_w;
+        for (int x = x0; x < x1; x++) {
+            uint32_t px = row[x];
+            if ((px >> 24) == 0 && px != 0) {
+                uint32_t out_r = (px >> 16) & 0xFFu;
+                uint32_t num   = (out_r > bg_r) ? (out_r - bg_r) : 0u;
+                uint32_t new_a = bg_a + ((255u - bg_a) * num + den / 2u) / den;
+                if (new_a > 255u) new_a = 255u;
+                row[x] = (px & 0x00FFFFFFu) | (new_a << 24);
             }
         }
     }
@@ -1020,17 +1188,39 @@ void overlay_hide_stack_badges(void) {
         KillTimer(g_overlay_hwnd, TIMER_BADGE_HOLD);
         KillTimer(g_overlay_hwnd, TIMER_BADGE_FADE);
     }
-    for (size_t i = 0; i < MAX_MONITORS; i++) {
-        if (g_badge_visible[i] && g_badge_hwnds[i] != nullptr) {
-            ShowWindow(g_badge_hwnds[i], SW_HIDE);
-            g_badge_visible[i] = false;
-        }
+    if (g_badge_visible && g_badge_hwnd != nullptr) {
+        ShowWindow(g_badge_hwnd, SW_HIDE);
+        g_badge_visible = false;
     }
 }
 
-void overlay_update_stack_badges(void) {
+void overlay_show_stack_indicator(HMONITOR hmon, size_t zone_idx) {
+    if (!hooks_sync_virtual_desktop()) {
+        overlay_hide_stack_badges();
+        return;
+    }
+
     const WMStackConfig *cfg = config_get();
     if (!cfg->stack_indicator.enabled) {
+        overlay_hide_stack_badges();
+        return;
+    }
+
+    MonitorZones *mon = zones_get_monitor(hmon);
+    if (mon == nullptr || !mon->connected || zone_idx >= mon->zone_count ||
+        is_monitor_covered_by_fullscreen(mon)) {
+        overlay_hide_stack_badges();
+        return;
+    }
+
+    const ZoneStack *z = &mon->zones[zone_idx];
+    if (z->count <= 1) {
+        overlay_hide_stack_badges();
+        return;
+    }
+
+    HWND badge_hwnd = get_or_create_badge_hwnd();
+    if (badge_hwnd == nullptr || !prepare_internal_window(badge_hwnd)) {
         overlay_hide_stack_badges();
         return;
     }
@@ -1040,113 +1230,90 @@ void overlay_update_stack_badges(void) {
     }
     g_badge_alpha = 255;
 
-    HMONITOR sel_hmon = nullptr;
-    size_t sel_zone   = 0;
-    bool have_sel     = zones_get_selected_zone(&sel_hmon, &sel_zone, nullptr);
+    RECT work = mon->work_area;
+    RECT zr   = zones_compute_pixel_rect(work, z->rect);
+    int zone_w = zr.right - zr.left;
+    int zone_h = zr.bottom - zr.top;
+    if (zone_w <= 0 || zone_h <= 0) {
+        overlay_hide_stack_badges();
+        return;
+    }
 
+    // Move onto the target monitor first so GetDpiForWindow returns its real DPI
     HWND insert_after = find_bottom_of_topmost_band();
-    size_t slot_count = zones_get_monitor_slot_count();
-    bool any_shown    = false;
+    SetWindowPos(
+        badge_hwnd, insert_after,
+        zr.left, zr.top, 1, 1,
+        SWP_NOACTIVATE | SWP_NOREDRAW
+    );
+    UINT dpi = GetDpiForWindow(badge_hwnd);
+    if (dpi == 0) {
+        dpi = 96;
+    }
+    float scale = (float)dpi / 96.0f;
 
-    for (size_t m_idx = 0; m_idx < MAX_MONITORS; m_idx++) {
-        MonitorZones *mon = (m_idx < slot_count) ? zones_get_monitor_at(m_idx) : nullptr;
-        if (mon == nullptr || !mon->connected || is_monitor_covered_by_fullscreen(mon)) {
-            if (g_badge_visible[m_idx] && g_badge_hwnds[m_idx] != nullptr) {
-                ShowWindow(g_badge_hwnds[m_idx], SW_HIDE);
-                g_badge_visible[m_idx] = false;
-            }
-            continue;
-        }
+    int win_x = 0;
+    int win_y = 0;
+    int win_w = 0;
+    int win_h = 0;
 
-        bool any_multi = false;
-        for (size_t z_idx = 0; z_idx < mon->zone_count; z_idx++) {
-            if (mon->zones[z_idx].count > 1) {
-                any_multi = true;
-                break;
-            }
-        }
+    HDC screen_dc = GetDC(nullptr);
+    if (screen_dc == nullptr) {
+        return;
+    }
 
-        if (!any_multi) {
-            if (g_badge_visible[m_idx] && g_badge_hwnds[m_idx] != nullptr) {
-                ShowWindow(g_badge_hwnds[m_idx], SW_HIDE);
-                g_badge_visible[m_idx] = false;
-            }
-            continue;
-        }
+    HDC mem_dc = CreateCompatibleDC(screen_dc);
+    if (mem_dc == nullptr) {
+        ReleaseDC(nullptr, screen_dc);
+        return;
+    }
 
-        HWND badge_hwnd = get_or_create_badge_hwnd(m_idx);
-        if (badge_hwnd == nullptr) {
-            continue;
-        }
+    HBITMAP dib_bmp    = nullptr;
+    HBITMAP old_bmp    = nullptr;
+    uint32_t *pixels   = nullptr;
+    bool rendered      = false;
 
-        if (!prepare_internal_window(badge_hwnd)) {
-            if (g_badge_visible[m_idx]) {
-                ShowWindow(badge_hwnd, SW_HIDE);
-                g_badge_visible[m_idx] = false;
-            }
-            continue;
-        }
+    if (cfg->stack_indicator.style == STACK_STYLE_TABS) {
+        int margin  = MulDiv(8, (int)dpi, 96);
+        int strip_w = zone_w - margin * 2;
+        int pill_h  = MulDiv(24, (int)dpi, 96);
+        if (strip_w > 20 && pill_h > 0) {
+            bool at_bottom = (cfg->stack_indicator.position == STACK_POS_BOTTOM_LEFT ||
+                              cfg->stack_indicator.position == STACK_POS_BOTTOM_RIGHT);
+            win_x = zr.left + margin;
+            win_y = at_bottom ? (zr.bottom - margin - pill_h) : (zr.top + margin);
+            win_w = strip_w;
+            win_h = pill_h;
 
-        RECT work  = mon->work_area;
-        int width  = work.right - work.left;
-        int height = work.bottom - work.top;
-        if (!ensure_dib_surface(width, height)) {
-            continue;
-        }
+            BITMAPINFO bmi = {};
+            bmi.bmiHeader.biSize        = sizeof(BITMAPINFOHEADER);
+            bmi.bmiHeader.biWidth       = win_w;
+            bmi.bmiHeader.biHeight      = -win_h;
+            bmi.bmiHeader.biPlanes      = 1;
+            bmi.bmiHeader.biBitCount    = 32;
+            bmi.bmiHeader.biCompression = BI_RGB;
 
-        SetWindowPos(
-            badge_hwnd, insert_after,
-            work.left, work.top, width, height,
-            SWP_NOACTIVATE
-        );
+            void *bits = nullptr;
+            dib_bmp = CreateDIBSection(screen_dc, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0);
+            if (dib_bmp != nullptr && bits != nullptr) {
+                old_bmp = (HBITMAP)SelectObject(mem_dc, dib_bmp);
+                pixels  = (uint32_t *)bits;
+                memset(pixels, 0, (size_t)win_w * (size_t)win_h * sizeof(uint32_t));
 
-        UINT dpi = GetDpiForWindow(badge_hwnd);
-        if (dpi == 0) {
-            dpi = 96;
-        }
+                HFONT font = CreateFontW(
+                    -MulDiv(12, (int)dpi, 96), 0, 0, 0, FW_SEMIBOLD,
+                    FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
+                    CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE,
+                    L"Segoe UI"
+                );
+                HGDIOBJ prev_font = (font != nullptr) ? SelectObject(mem_dc, font) : nullptr;
+                SetBkMode(mem_dc, TRANSPARENT);
 
-        memset(g_dib_pixels, 0, (size_t)width * (size_t)height * sizeof(uint32_t));
+                uint32_t bg_norm   = make_premul_argb(215, 20, 26, 36);
+                uint32_t bg_active = make_premul_argb(230, cfg->active_fill.r, cfg->active_fill.g, cfg->active_fill.b);
+                uint32_t bd_norm   = make_premul_argb(220, cfg->inactive_border.r, cfg->inactive_border.g, cfg->inactive_border.b);
+                uint32_t bd_active = make_premul_argb(255, cfg->active_border.r, cfg->active_border.g, cfg->active_border.b);
 
-        HFONT font = CreateFontW(
-            -MulDiv(12, (int)dpi, 96), 0, 0, 0, FW_SEMIBOLD,
-            FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
-            CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE,
-            L"Segoe UI"
-        );
-        HGDIOBJ prev_font = (font != nullptr) ? SelectObject(g_mem_dc, font) : nullptr;
-        SetBkMode(g_mem_dc, TRANSPARENT);
-
-        uint32_t bg_norm   = make_premul_argb(215, 20, 26, 36);
-        uint32_t bg_active = make_premul_argb(230, cfg->active_fill.r, cfg->active_fill.g, cfg->active_fill.b);
-        uint32_t bd_norm   = make_premul_argb(220, cfg->inactive_border.r, cfg->inactive_border.g, cfg->inactive_border.b);
-        uint32_t bd_active = make_premul_argb(255, cfg->active_border.r, cfg->active_border.g, cfg->active_border.b);
-
-        int margin = MulDiv(8, (int)dpi, 96);
-        int pill_h = MulDiv(24, (int)dpi, 96);
-
-        for (size_t z_idx = 0; z_idx < mon->zone_count; z_idx++) {
-            const ZoneStack *z = &mon->zones[z_idx];
-            if (z->count <= 1) {
-                continue;
-            }
-
-            RECT zr = zones_compute_pixel_rect(work, z->rect);
-            RECT zl = {
-                .left   = zr.left - work.left,
-                .top    = zr.top - work.top,
-                .right  = zr.right - work.left,
-                .bottom = zr.bottom - work.top,
-            };
-            bool is_sel = have_sel && (sel_hmon == mon->handle) && (sel_zone == z_idx);
-
-            if (cfg->stack_indicator.style == STACK_STYLE_TABS) {
-                int strip_w = (zl.right - zl.left) - margin * 2;
-                if (strip_w <= 20) {
-                    continue;
-                }
-                bool at_bottom = (cfg->stack_indicator.position == STACK_POS_BOTTOM_LEFT ||
-                                  cfg->stack_indicator.position == STACK_POS_BOTTOM_RIGHT);
-                int strip_top = at_bottom ? (zl.bottom - margin - pill_h) : (zl.top + margin);
                 int gap       = MulDiv(3, (int)dpi, 96);
                 int total_gap = gap * (int)(z->count - 1);
                 int tab_w     = (strip_w - total_gap) / (int)z->count;
@@ -1158,24 +1325,24 @@ void overlay_update_stack_badges(void) {
                 int pad_x   = MulDiv(6, (int)dpi, 96);
 
                 for (size_t w_idx = 0; w_idx < z->count; w_idx++) {
-                    int tx = zl.left + margin + (int)w_idx * (tab_w + gap);
-                    if (tx + tab_w > zl.right - margin) {
+                    int tx = (int)w_idx * (tab_w + gap);
+                    if (tx + tab_w > strip_w) {
                         break;
                     }
-                    RECT tab_rc = { tx, strip_top, tx + tab_w, strip_top + pill_h };
+                    RECT tab_rc     = { tx, 0, tx + tab_w, pill_h };
                     bool active_tab = (w_idx == z->active_idx);
                     uint32_t fill   = active_tab ? bg_active : bg_norm;
                     uint32_t border = active_tab ? bd_active : bd_norm;
 
-                    fill_rect_argb(tab_rc, fill);
-                    stroke_rect_argb(tab_rc, 1, border);
+                    fill_rect_buf(pixels, win_w, win_h, tab_rc, fill);
+                    stroke_rect_buf(pixels, win_w, win_h, tab_rc, 1, border);
 
                     int content_left = tab_rc.left + pad_x;
                     HICON icon = get_window_small_icon(z->windows[w_idx]);
                     if (icon != nullptr && tab_w >= icon_sz + pad_x * 2) {
-                        int iy = tab_rc.top + (pill_h - icon_sz) / 2;
-                        DrawIconEx(g_mem_dc, content_left, iy, icon, icon_sz, icon_sz, 0, nullptr, DI_NORMAL);
-                        fixup_icon_alpha((RECT){ content_left, iy, content_left + icon_sz, iy + icon_sz });
+                        int iy = (pill_h - icon_sz) / 2;
+                        DrawIconEx(mem_dc, content_left, iy, icon, icon_sz, icon_sz, 0, nullptr, DI_NORMAL);
+                        fixup_icon_alpha_buf(pixels, win_w, win_h, (RECT){ content_left, iy, content_left + icon_sz, iy + icon_sz });
                         content_left += icon_sz + MulDiv(4, (int)dpi, 96);
                     }
 
@@ -1184,98 +1351,190 @@ void overlay_update_stack_badges(void) {
                         if (GetWindowTextW(z->windows[w_idx], title, 64) <= 0) {
                             swprintf(title, 64, L"%zu", w_idx + 1);
                         }
-                        RECT text_rc = { content_left, tab_rc.top, tab_rc.right - pad_x, tab_rc.bottom };
-                        SetTextColor(g_mem_dc, RGB(242, 246, 252));
-                        DrawTextW(g_mem_dc, title, -1, &text_rc,
+                        RECT text_rc = { content_left, 0, tab_rc.right - pad_x, pill_h };
+                        SetTextColor(mem_dc, RGB(242, 246, 252));
+                        DrawTextW(mem_dc, title, -1, &text_rc,
                                   DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
-                        fixup_gdi_text_alpha(text_rc, fill);
+                        fixup_text_alpha_buf(pixels, win_w, win_h, text_rc, fill);
                     }
                 }
-            } else {
-                wchar_t label[32] = {};
-                swprintf(label, 32, L"%zu/%zu", z->active_idx + 1, z->count);
 
-                RECT measure = { 0, 0, 200, pill_h };
-                DrawTextW(g_mem_dc, label, -1, &measure, DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX);
-                int pad_x   = MulDiv(10, (int)dpi, 96);
-                int badge_w = (measure.right - measure.left) + pad_x * 2;
-                int badge_h = pill_h;
-
-                int bx = 0;
-                int by = 0;
-                switch (cfg->stack_indicator.position) {
-                    case STACK_POS_TOP_LEFT:
-                        bx = zl.left + margin;
-                        by = zl.top + margin;
-                        break;
-                    case STACK_POS_BOTTOM_RIGHT:
-                        bx = zl.right - margin - badge_w;
-                        by = zl.bottom - margin - badge_h;
-                        break;
-                    case STACK_POS_BOTTOM_LEFT:
-                        bx = zl.left + margin;
-                        by = zl.bottom - margin - badge_h;
-                        break;
-                    case STACK_POS_TOP_RIGHT:
-                    default:
-                        bx = zl.right - margin - badge_w;
-                        by = zl.top + margin;
-                        break;
+                if (prev_font != nullptr) {
+                    SelectObject(mem_dc, prev_font);
                 }
-
-                RECT badge_rc = { bx, by, bx + badge_w, by + badge_h };
-                uint32_t fill   = is_sel ? bg_active : bg_norm;
-                uint32_t border = is_sel ? bd_active : bd_norm;
-
-                fill_rect_argb(badge_rc, fill);
-                stroke_rect_argb(badge_rc, 1, border);
-                SetTextColor(g_mem_dc, RGB(244, 248, 255));
-                DrawTextW(g_mem_dc, label, -1, &badge_rc,
-                          DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-                fixup_gdi_text_alpha(badge_rc, fill);
+                if (font != nullptr) {
+                    DeleteObject(font);
+                }
+                rendered = true;
             }
         }
+    } else {
+        // Subtle vertical segmented capsule pill along the zone edge
+        float pill_w     = 10.0f * scale;
+        float bar_w      = 3.2f * scale;
+        float active_h   = 18.0f * scale;
+        float inactive_h = 10.0f * scale;
+        float gap_y      = 4.5f * scale;
+        float pad_y      = 5.0f * scale;
+        float border_thk = fmaxf(1.0f, 1.0f * scale);
 
-        if (prev_font != nullptr) {
-            SelectObject(g_mem_dc, prev_font);
-        }
-        if (font != nullptr) {
-            DeleteObject(font);
-        }
+        float content_h = active_h + (float)(z->count - 1) * inactive_h + (float)(z->count - 1) * gap_y;
+        float pill_h    = content_h + pad_y * 2.0f;
 
-        HDC screen_dc = GetDC(nullptr);
-        if (screen_dc != nullptr) {
-            POINT pt_dst = { work.left, work.top };
-            SIZE  sz_wnd = { width, height };
-            POINT pt_src = { 0, 0 };
-            BLENDFUNCTION blend = {
-                .BlendOp             = AC_SRC_OVER,
-                .BlendFlags          = 0,
-                .SourceConstantAlpha = 255,
-                .AlphaFormat         = AC_SRC_ALPHA,
-            };
-            UpdateLayeredWindow(
-                badge_hwnd, screen_dc,
-                &pt_dst, &sz_wnd,
-                g_mem_dc, &pt_src,
-                0, &blend, ULW_ALPHA
-            );
-            ReleaseDC(nullptr, screen_dc);
+        float max_pill_h = fminf(180.0f * scale, (float)zone_h * 0.45f);
+        if (pill_h > max_pill_h && max_pill_h > pad_y * 2.0f + 8.0f * scale) {
+            float shrink = (max_pill_h - pad_y * 2.0f) / content_h;
+            active_h   = fmaxf(4.0f * scale, active_h * shrink);
+            inactive_h = fmaxf(2.5f * scale, inactive_h * shrink);
+            gap_y      = fmaxf(2.0f * scale, gap_y * shrink);
+            content_h  = active_h + (float)(z->count - 1) * inactive_h + (float)(z->count - 1) * gap_y;
+            pill_h     = content_h + pad_y * 2.0f;
         }
 
-        if (!g_badge_visible[m_idx]) {
-            ShowWindow(badge_hwnd, SW_SHOWNOACTIVATE);
-            g_badge_visible[m_idx] = true;
+        int aa_pad = 2;
+        win_w = (int)ceilf(pill_w) + aa_pad * 2;
+        win_h = (int)ceilf(pill_h) + aa_pad * 2;
+
+        int inset = MulDiv(10, (int)dpi, 96);
+        int edge_clamp = MulDiv(2, (int)dpi, 96);
+        switch (cfg->stack_indicator.position) {
+            case STACK_POS_RIGHT:
+                win_x = zr.right - win_w / 2;
+                win_y = (zr.top + zr.bottom - win_h) / 2;
+                break;
+            case STACK_POS_TOP_LEFT:
+                win_x = zr.left + inset - aa_pad;
+                win_y = zr.top + inset - aa_pad;
+                break;
+            case STACK_POS_TOP_RIGHT:
+                win_x = zr.right - inset - win_w + aa_pad;
+                win_y = zr.top + inset - aa_pad;
+                break;
+            case STACK_POS_BOTTOM_LEFT:
+                win_x = zr.left + inset - aa_pad;
+                win_y = zr.bottom - inset - win_h + aa_pad;
+                break;
+            case STACK_POS_BOTTOM_RIGHT:
+                win_x = zr.right - inset - win_w + aa_pad;
+                win_y = zr.bottom - inset - win_h + aa_pad;
+                break;
+            case STACK_POS_LEFT:
+            default:
+                win_x = zr.left - win_w / 2;
+                win_y = (zr.top + zr.bottom - win_h) / 2;
+                break;
         }
-        any_shown = true;
+
+        if (win_x < work.left + edge_clamp) {
+            win_x = work.left + edge_clamp;
+        }
+        if (win_x + win_w > work.right - edge_clamp) {
+            win_x = work.right - edge_clamp - win_w;
+        }
+        if (win_y < work.top + edge_clamp) {
+            win_y = work.top + edge_clamp;
+        }
+        if (win_y + win_h > work.bottom - edge_clamp) {
+            win_y = work.bottom - edge_clamp - win_h;
+        }
+
+        BITMAPINFO bmi = {};
+        bmi.bmiHeader.biSize        = sizeof(BITMAPINFOHEADER);
+        bmi.bmiHeader.biWidth       = win_w;
+        bmi.bmiHeader.biHeight      = -win_h;
+        bmi.bmiHeader.biPlanes      = 1;
+        bmi.bmiHeader.biBitCount    = 32;
+        bmi.bmiHeader.biCompression = BI_RGB;
+
+        void *bits = nullptr;
+        dib_bmp = CreateDIBSection(screen_dc, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0);
+        if (dib_bmp != nullptr && bits != nullptr) {
+            old_bmp = (HBITMAP)SelectObject(mem_dc, dib_bmp);
+            pixels  = (uint32_t *)bits;
+            memset(pixels, 0, (size_t)win_w * (size_t)win_h * sizeof(uint32_t));
+
+            float px0 = ((float)win_w - pill_w) * 0.5f;
+            float py0 = ((float)win_h - pill_h) * 0.5f;
+            float px1 = px0 + pill_w;
+            float py1 = py0 + pill_h;
+            float pr  = pill_w * 0.5f;
+
+            // Dark translucent capsule body + crisp subtle rim
+            draw_aa_round_rect(pixels, win_w, win_h, px0, py0, px1, py1, pr, 24, 27, 33, 228);
+            draw_aa_round_rect_border(pixels, win_w, win_h, px0, py0, px1, py1, pr, border_thk, 118, 126, 140, 115);
+
+            COLORREF accent_rgb = resolve_selection_border_rgb(nullptr);
+            uint8_t ar = GetRValue(accent_rgb);
+            uint8_t ag = GetGValue(accent_rgb);
+            uint8_t ab = GetBValue(accent_rgb);
+
+            float bx0 = ((float)win_w - bar_w) * 0.5f;
+            float bx1 = bx0 + bar_w;
+            float br  = bar_w * 0.5f;
+            float cur_y = py0 + pad_y;
+
+            for (size_t w_idx = 0; w_idx < z->count; w_idx++) {
+                bool is_active = (w_idx == z->active_idx);
+                float seg_h = is_active ? active_h : inactive_h;
+                if (is_active) {
+                    draw_aa_round_rect(pixels, win_w, win_h, bx0, cur_y, bx1, cur_y + seg_h, br, ar, ag, ab, 255);
+                } else {
+                    draw_aa_round_rect(pixels, win_w, win_h, bx0, cur_y, bx1, cur_y + seg_h, br, 206, 211, 220, 204);
+                }
+                cur_y += seg_h + gap_y;
+            }
+
+            rendered = true;
+        }
     }
 
-    if (g_overlay_hwnd != nullptr) {
-        if (any_shown) {
-            SetTimer(g_overlay_hwnd, TIMER_BADGE_HOLD, BADGE_HOLD_MS, nullptr);
-        } else {
-            KillTimer(g_overlay_hwnd, TIMER_BADGE_HOLD);
+    if (rendered) {
+        POINT pt_dst = { win_x, win_y };
+        SIZE  sz_wnd = { win_w, win_h };
+        POINT pt_src = { 0, 0 };
+        BLENDFUNCTION blend = {
+            .BlendOp             = AC_SRC_OVER,
+            .BlendFlags          = 0,
+            .SourceConstantAlpha = 255,
+            .AlphaFormat         = AC_SRC_ALPHA,
+        };
+        UpdateLayeredWindow(
+            badge_hwnd, screen_dc,
+            &pt_dst, &sz_wnd,
+            mem_dc, &pt_src,
+            0, &blend, ULW_ALPHA
+        );
+        SetWindowPos(
+            badge_hwnd, insert_after,
+            win_x, win_y, win_w, win_h,
+            SWP_NOACTIVATE
+        );
+        if (!g_badge_visible) {
+            ShowWindow(badge_hwnd, SW_SHOWNOACTIVATE);
+            g_badge_visible = true;
         }
+        if (g_overlay_hwnd != nullptr) {
+            SetTimer(g_overlay_hwnd, TIMER_BADGE_HOLD, BADGE_HOLD_MS, nullptr);
+        }
+    } else {
+        overlay_hide_stack_badges();
+    }
+
+    if (old_bmp != nullptr) {
+        SelectObject(mem_dc, old_bmp);
+    }
+    if (dib_bmp != nullptr) {
+        DeleteObject(dib_bmp);
+    }
+    DeleteDC(mem_dc);
+    ReleaseDC(nullptr, screen_dc);
+}
+
+void overlay_show_stack_indicator_for_selected(void) {
+    HMONITOR hmon   = nullptr;
+    size_t zone_idx = 0;
+    if (zones_get_selected_zone(&hmon, &zone_idx, nullptr)) {
+        overlay_show_stack_indicator(hmon, zone_idx);
     }
 }
 

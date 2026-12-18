@@ -64,10 +64,10 @@ static const char *DEFAULT_TOML_TEMPLATE =
     "alpha = 255\n"
     "\n"
     "[stack_indicator]\n"
-    "# Show an indicator on zones that hold more than one window\n"
+    "# Show a subtle indicator when cycling a stack or stacking a new window\n"
     "enabled  = true\n"
-    "style    = \"badge\"       # \"badge\" | \"tabs\"\n"
-    "position = \"top-right\"   # \"top-right\" | \"top-left\" | \"bottom-right\" | \"bottom-left\"\n"
+    "style    = \"pill\"        # \"pill\" | \"tabs\"\n"
+    "position = \"left\"        # \"left\" | \"right\" | \"top-left\" | \"top-right\" | \"bottom-left\" | \"bottom-right\"\n"
     "\n"
     "[keybindings]\n"
     "# Format: Modifier+...+Key (Win, Alt, Ctrl, Shift + key name, or \"none\" to unbind)\n"
@@ -495,8 +495,8 @@ void config_set_defaults(WMStackConfig *cfg) {
         },
         .stack_indicator        = {
             .enabled  = true,
-            .style    = STACK_STYLE_BADGE,
-            .position = STACK_POS_TOP_RIGHT,
+            .style    = STACK_STYLE_PILL,
+            .position = STACK_POS_LEFT,
         },
         .exclusions             = {
             .exclude_dialogs = true,
@@ -723,14 +723,18 @@ static void parse_stack_indicator_section(toml_datum_t root, WMStackConfig *cfg)
     if (d.type == TOML_STRING && d.u.s != nullptr) {
         if (ascii_iequals(d.u.s, "tabs")) {
             cfg->stack_indicator.style = STACK_STYLE_TABS;
-        } else if (ascii_iequals(d.u.s, "badge")) {
-            cfg->stack_indicator.style = STACK_STYLE_BADGE;
+        } else if (ascii_iequals(d.u.s, "pill") || ascii_iequals(d.u.s, "badge")) {
+            cfg->stack_indicator.style = STACK_STYLE_PILL;
         }
     }
 
     d = toml_seek(root, "stack_indicator.position");
     if (d.type == TOML_STRING && d.u.s != nullptr) {
-        if (ascii_iequals(d.u.s, "top-right") || ascii_iequals(d.u.s, "top_right")) {
+        if (ascii_iequals(d.u.s, "left")) {
+            cfg->stack_indicator.position = STACK_POS_LEFT;
+        } else if (ascii_iequals(d.u.s, "right")) {
+            cfg->stack_indicator.position = STACK_POS_RIGHT;
+        } else if (ascii_iequals(d.u.s, "top-right") || ascii_iequals(d.u.s, "top_right")) {
             cfg->stack_indicator.position = STACK_POS_TOP_RIGHT;
         } else if (ascii_iequals(d.u.s, "top-left") || ascii_iequals(d.u.s, "top_left")) {
             cfg->stack_indicator.position = STACK_POS_TOP_LEFT;

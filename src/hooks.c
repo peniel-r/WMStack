@@ -272,14 +272,17 @@ static VOID CALLBACK pending_show_timer_proc(
         return;
     }
 
-    ULONGLONG now   = GetTickCount64();
-    bool any_placed = false;
+    ULONGLONG now    = GetTickCount64();
+    bool any_placed  = false;
+    bool any_stacked = false;
 
     for (size_t i = 0; i < g_pending_show_count;) {
         if (now >= g_pending_show[i].due_tick) {
             HWND target = g_pending_show[i].hwnd;
             g_pending_show[i] = g_pending_show[--g_pending_show_count];
-            zones_on_window_shown(target);
+            if (zones_on_window_shown(target)) {
+                any_stacked = true;
+            }
             any_placed = true;
         } else {
             i++;
@@ -288,6 +291,9 @@ static VOID CALLBACK pending_show_timer_proc(
 
     if (any_placed) {
         overlay_update_selection_border();
+    }
+    if (any_stacked) {
+        overlay_show_stack_indicator_for_selected();
     }
 
     if (g_pending_show_count == 0 && g_pending_timer_id != 0) {
@@ -414,8 +420,11 @@ static void handle_movesize_end(HWND hwnd) {
     HMONITOR hmon   = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
     size_t zone_idx = 0;
     if (zones_hit_test(hmon, pt, &zone_idx)) {
-        zones_add_window(hmon, zone_idx, target);
+        bool stacked = zones_add_window(hmon, zone_idx, target);
         overlay_update_selection_border();
+        if (stacked) {
+            overlay_show_stack_indicator(hmon, zone_idx);
+        }
     }
 }
 

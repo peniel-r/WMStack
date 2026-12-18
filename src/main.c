@@ -379,25 +379,41 @@ static void handle_hotkey(WPARAM action_id) {
     HWND active = GetForegroundWindow();
 
     switch ((HotkeyAction)action_id) {
-        case ACTION_MOVE_LEFT:
-            zones_move_window_direction(active, -1, 0);
+        case ACTION_MOVE_LEFT: {
+            bool stacked = zones_move_window_direction(active, -1, 0);
             overlay_update_selection_border();
+            if (stacked) {
+                overlay_show_stack_indicator_for_selected();
+            }
             break;
+        }
 
-        case ACTION_MOVE_RIGHT:
-            zones_move_window_direction(active, 1, 0);
+        case ACTION_MOVE_RIGHT: {
+            bool stacked = zones_move_window_direction(active, 1, 0);
             overlay_update_selection_border();
+            if (stacked) {
+                overlay_show_stack_indicator_for_selected();
+            }
             break;
+        }
 
-        case ACTION_MOVE_UP:
-            zones_move_window_direction(active, 0, -1);
+        case ACTION_MOVE_UP: {
+            bool stacked = zones_move_window_direction(active, 0, -1);
             overlay_update_selection_border();
+            if (stacked) {
+                overlay_show_stack_indicator_for_selected();
+            }
             break;
+        }
 
-        case ACTION_MOVE_DOWN:
-            zones_move_window_direction(active, 0, 1);
+        case ACTION_MOVE_DOWN: {
+            bool stacked = zones_move_window_direction(active, 0, 1);
             overlay_update_selection_border();
+            if (stacked) {
+                overlay_show_stack_indicator_for_selected();
+            }
             break;
+        }
 
         case ACTION_SELECT_LEFT:
             zones_select_direction(-1, 0);
@@ -419,15 +435,23 @@ static void handle_hotkey(WPARAM action_id) {
             overlay_update_selection_border();
             break;
 
-        case ACTION_CYCLE_PREV:
-            zones_cycle_active_stack(active, -1);
+        case ACTION_CYCLE_PREV: {
+            bool cycled = zones_cycle_active_stack(active, -1);
             overlay_update_selection_border();
+            if (cycled) {
+                overlay_show_stack_indicator_for_selected();
+            }
             break;
+        }
 
-        case ACTION_CYCLE_NEXT:
-            zones_cycle_active_stack(active, 1);
+        case ACTION_CYCLE_NEXT: {
+            bool cycled = zones_cycle_active_stack(active, 1);
             overlay_update_selection_border();
+            if (cycled) {
+                overlay_show_stack_indicator_for_selected();
+            }
             break;
+        }
 
         case ACTION_SNAP_ZONE_1:
         case ACTION_SNAP_ZONE_2:
@@ -439,8 +463,11 @@ static void handle_hotkey(WPARAM action_id) {
         case ACTION_SNAP_ZONE_8: {
             size_t idx    = (size_t)((int)action_id - (int)ACTION_SNAP_ZONE_1);
             HMONITOR hmon = zones_get_target_monitor(active);
-            zones_add_window(hmon, idx, active);
+            bool stacked  = zones_add_window(hmon, idx, active);
             overlay_update_selection_border();
+            if (stacked) {
+                overlay_show_stack_indicator(hmon, idx);
+            }
             break;
         }
 

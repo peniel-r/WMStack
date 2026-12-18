@@ -1770,9 +1770,9 @@ static bool remove_window_from_all_zones_ex(HWND hwnd, bool focus_replacement) {
     return false;
 }
 
-void zones_add_window(HMONITOR hmon, size_t zone_idx, HWND hwnd) {
+bool zones_add_window(HMONITOR hmon, size_t zone_idx, HWND hwnd) {
     if (!zones_is_manageable_window(hwnd)) {
-        return;
+        return false;
     }
 
     if (hmon == nullptr) {
@@ -1781,7 +1781,7 @@ void zones_add_window(HMONITOR hmon, size_t zone_idx, HWND hwnd) {
 
     MonitorZones *mon = zones_get_monitor(hmon);
     if (mon == nullptr || zone_idx >= mon->zone_count) {
-        return;
+        return false;
     }
 
     // Check if already the active window of this exact zone; if so, just re-snap it
@@ -1790,7 +1790,7 @@ void zones_add_window(HMONITOR hmon, size_t zone_idx, HWND hwnd) {
     if (target_zone->count > 0 && target_zone->windows[target_zone->active_idx] == hwnd) {
         zones_snap_window(hwnd, mon->handle, target_zone->rect);
         stack_focus(hwnd);
-        return;
+        return false;
     }
 
     // A full destination must not detach the window from its source stack.
@@ -1803,7 +1803,7 @@ void zones_add_window(HMONITOR hmon, size_t zone_idx, HWND hwnd) {
             }
         }
         if (!already_here) {
-            return;
+            return false;
         }
     }
 
@@ -1837,6 +1837,7 @@ void zones_add_window(HMONITOR hmon, size_t zone_idx, HWND hwnd) {
     zones_snap_window(hwnd, mon->handle, target_zone->rect);
     stack_focus(hwnd);
     zones_set_selected_zone(mon->handle, zone_idx);
+    return target_zone->count > 1;
 }
 
 void zones_toggle_float(HWND hwnd) {
@@ -2267,9 +2268,9 @@ HWND zones_get_selected_window(void) {
     return (h != nullptr && IsWindow(h) && window_on_active_desktop(h)) ? h : nullptr;
 }
 
-void zones_move_window_direction(HWND hwnd, int dx, int dy) {
+bool zones_move_window_direction(HWND hwnd, int dx, int dy) {
     if (!zones_is_manageable_window(hwnd)) {
-        return;
+        return false;
     }
 
     HMONITOR cur_mon = nullptr;
@@ -2278,19 +2279,18 @@ void zones_move_window_direction(HWND hwnd, int dx, int dy) {
         MonitorZones *mon = zones_get_monitor(cur_mon);
         if (mon != nullptr && mon->zone_count > 0) {
             size_t next_zone = find_neighbor_zone(mon, cur_zone, dx, dy, &mon);
-            zones_add_window(mon->handle, next_zone, hwnd);
-            return;
+            return zones_add_window(mon->handle, next_zone, hwnd);
         }
     }
 
     HMONITOR target_mon = zones_get_target_monitor(hwnd);
     MonitorZones *mon   = zones_get_monitor(target_mon);
     if (mon == nullptr || mon->zone_count == 0) {
-        return;
+        return false;
     }
 
     size_t target_zone = find_edge_zone(mon, dx, dy);
-    zones_add_window(mon->handle, target_zone, hwnd);
+    return zones_add_window(mon->handle, target_zone, hwnd);
 }
 
 void zones_select_direction(int dx, int dy) {
@@ -2375,10 +2375,10 @@ bool zones_find_window(
     return false;
 }
 
-void zones_cycle_stack(HMONITOR hmon, size_t zone_idx, int delta) {
+bool zones_cycle_stack(HMONITOR hmon, size_t zone_idx, int delta) {
     MonitorZones *mon = zones_get_monitor(hmon);
     if (mon == nullptr || zone_idx >= mon->zone_count) {
-        return;
+        return false;
     }
 
     prune_dead_windows(mon, zone_idx, false);
@@ -2388,7 +2388,7 @@ void zones_cycle_stack(HMONITOR hmon, size_t zone_idx, int delta) {
             stack_show(z->windows[0], SW_SHOW);
             stack_focus(z->windows[0]);
         }
-        return;
+        return false;
     }
 
     size_t old_active = z->active_idx;
@@ -2402,7 +2402,7 @@ void zones_cycle_stack(HMONITOR hmon, size_t zone_idx, int delta) {
         }
         // Never hide the last visible window until its replacement is actually shown.
         if (!zones_snap_window(next, mon->handle, z->rect) || !IsWindowVisible(next)) {
-            return;
+            return false;
         }
         HWND current = z->windows[old_active];
         z->active_idx = next_idx;
@@ -2410,22 +2410,21 @@ void zones_cycle_stack(HMONITOR hmon, size_t zone_idx, int delta) {
         stack_focus(next);
         stack_hide(current);
         zones_set_selected_zone(mon->handle, zone_idx);
-        return;
+        return true;
     }
+    return false;
 }
 
-void zones_cycle_active_stack(HWND active_hwnd, int delta) {
+bool zones_cycle_active_stack(HWND active_hwnd, int delta) {
     HMONITOR hmon   = nullptr;
     size_t zone_idx = 0;
 
     if (active_hwnd != nullptr && zones_find_window(active_hwnd, &hmon, &zone_idx, nullptr)) {
-        zones_cycle_stack(hmon, zone_idx, delta);
-        return;
+        return zones_cycle_stack(hmon, zone_idx, delta);
     }
 
     if (zones_get_selected_zone(&hmon, &zone_idx, nullptr)) {
-        zones_cycle_stack(hmon, zone_idx, delta);
-        return;
+        return zones_cycle_stack(hmon, zone_idx, delta);
     }
 
     // Fallback: cycle the zone currently under the cursor
@@ -2433,9 +2432,10 @@ void zones_cycle_active_stack(HWND active_hwnd, int delta) {
     if (GetCursorPos(&pt)) {
         hmon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
         if (zones_hit_test(hmon, pt, &zone_idx)) {
-            zones_cycle_stack(hmon, zone_idx, delta);
+            return zones_cycle_stack(hmon, zone_idx, delta);
         }
     }
+    return false;
 }
 
 typedef struct {
@@ -2742,9 +2742,9 @@ LayoutId zones_cycle_layout(HMONITOR hmon) {
     return zones_set_layout(hmon, next_layout);
 }
 
-void zones_on_window_shown(HWND hwnd) {
+bool zones_on_window_shown(HWND hwnd) {
     if (!g_desktop_ready || hwnd == nullptr || !IsWindow(hwnd) || !IsWindowVisible(hwnd)) {
-        return;
+        return false;
     }
 
     HWND root = GetAncestor(hwnd, GA_ROOT);
@@ -2753,16 +2753,16 @@ void zones_on_window_shown(HWND hwnd) {
     }
 
     if (zones_find_window(hwnd, nullptr, nullptr, nullptr)) {
-        return;
+        return false;
     }
     if (!zones_is_manageable_window(hwnd)) {
-        return;
+        return false;
     }
 
     const WMStackConfig *cfg = config_get();
     const ConfigRule *rule   = find_matching_rule(hwnd, cfg);
     if (rule == nullptr && !cfg->auto_tile_new) {
-        return;
+        return false;
     }
 
     if (rule != nullptr && rule->has_float && rule->float_window) {
@@ -2778,7 +2778,7 @@ void zones_on_window_shown(HWND hwnd) {
             st->is_floating   = true;
             st->is_fullscreen = false;
         }
-        return;
+        return false;
     }
 
     MonitorZones *mon = nullptr;
@@ -2790,7 +2790,7 @@ void zones_on_window_shown(HWND hwnd) {
         mon           = zones_get_monitor(hmon);
     }
     if (mon == nullptr || mon->zone_count == 0) {
-        return;
+        return false;
     }
 
     if (rule != nullptr && rule->layout[0] != '\0') {
@@ -2811,7 +2811,7 @@ void zones_on_window_shown(HWND hwnd) {
         target_zone = find_least_populated_zone(mon);
     }
 
-    zones_add_window(mon->handle, target_zone, hwnd);
+    return zones_add_window(mon->handle, target_zone, hwnd);
 }
 
 void zones_on_window_destroyed(HWND hwnd) {

@@ -88,15 +88,18 @@ typedef struct {
 } ConfigColor;
 
 typedef enum StackIndicatorStyle : int {
-    STACK_STYLE_BADGE = 0,
+    STACK_STYLE_PILL  = 0,
+    STACK_STYLE_BADGE = 0, // Alias for subtle pill style
     STACK_STYLE_TABS  = 1,
 } StackIndicatorStyle;
 
 typedef enum StackIndicatorPos : int {
-    STACK_POS_TOP_RIGHT    = 0,
-    STACK_POS_TOP_LEFT     = 1,
-    STACK_POS_BOTTOM_RIGHT = 2,
-    STACK_POS_BOTTOM_LEFT  = 3,
+    STACK_POS_LEFT         = 0,
+    STACK_POS_RIGHT        = 1,
+    STACK_POS_TOP_RIGHT    = 2,
+    STACK_POS_TOP_LEFT     = 3,
+    STACK_POS_BOTTOM_RIGHT = 4,
+    STACK_POS_BOTTOM_LEFT  = 5,
 } StackIndicatorPos;
 
 typedef struct {

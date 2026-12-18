@@ -85,8 +85,8 @@ RECT zones_compute_pixel_rect(RECT work_area, Zone zone);
 bool zones_hit_test(HMONITOR hmon, POINT pt_screen, size_t *out_zone_idx);
 
 bool zones_snap_window(HWND hwnd, HMONITOR hmon, Zone zone);
-void zones_add_window(HMONITOR hmon, size_t zone_idx, HWND hwnd);
-void zones_move_window_direction(HWND hwnd, int dx, int dy);
+bool zones_add_window(HMONITOR hmon, size_t zone_idx, HWND hwnd);
+bool zones_move_window_direction(HWND hwnd, int dx, int dy);
 void zones_select_direction(int dx, int dy);
 void zones_toggle_float(HWND hwnd);
 void zones_toggle_fullscreen(HWND hwnd);
@@ -105,13 +105,13 @@ bool zones_find_window(
     size_t *out_stack_idx
 );
 
-void zones_cycle_stack(HMONITOR hmon, size_t zone_idx, int delta);
-void zones_cycle_active_stack(HWND active_hwnd, int delta);
+bool zones_cycle_stack(HMONITOR hmon, size_t zone_idx, int delta);
+bool zones_cycle_active_stack(HWND active_hwnd, int delta);
 LayoutId zones_cycle_layout(HMONITOR hmon);
 
 void zones_on_window_destroyed(HWND hwnd);
 void zones_on_window_foreground(HWND hwnd);
-void zones_on_window_shown(HWND hwnd);
+bool zones_on_window_shown(HWND hwnd);
 
 void restore_all_windows(void);
 

@@ -65,10 +65,10 @@ color = "accent"
 alpha = 255
 
 [stack_indicator]
-# Show an indicator on zones that hold more than one window
+# Show a subtle indicator when cycling a stack or stacking a new window
 enabled  = true
-style    = "badge"       # "badge" | "tabs"
-position = "top-right"   # "top-right" | "top-left" | "bottom-right" | "bottom-left"
+style    = "pill"        # "pill" | "tabs"
+position = "left"        # "left" | "right" | "top-left" | "top-right" | "bottom-left" | "bottom-right"
 
 [keybindings]
 # Format: Modifier+...+Key (or "none" / "" to unbind)
