@@ -423,6 +423,29 @@ static COLORREF resolve_selection_border_rgb(uint8_t *out_alpha) {
 
 static HWND g_last_observed_fg = nullptr;
 
+// Set while an explicitly selected zone is outlined even though the focused window is unmanaged
+static bool g_explicit_selection    = false;
+static HWND g_explicit_selection_fg = nullptr;
+
+static HWND get_foreground_root(void) {
+    HWND fg   = GetForegroundWindow();
+    HWND root = (fg != nullptr) ? GetAncestor(fg, GA_ROOT) : nullptr;
+    return (root != nullptr) ? root : fg;
+}
+
+// The border belongs to the focused managed window. Floating, excluded and other unmanaged
+// windows must never have it drawn over them, whichever event triggered the refresh.
+static bool foreground_allows_border(HWND fg) {
+    if (fg != nullptr && zones_find_window(fg, nullptr, nullptr, nullptr)) {
+        g_explicit_selection = false;
+        return true;
+    }
+    if (g_explicit_selection && fg != g_explicit_selection_fg) {
+        g_explicit_selection = false;
+    }
+    return g_explicit_selection;
+}
+
 // Place the border at the BOTTOM of the WS_EX_TOPMOST band:
 //   - Strictly ABOVE every normal managed window (0ms lag, immune to Foreground Lock)
 //   - Strictly BELOW every other visible WS_EX_TOPMOST window (Always-on-Top Task Manager,
@@ -455,13 +478,7 @@ static void sync_border_with_foreground(void) {
     if (!hooks_sync_virtual_desktop()) {
         return;
     }
-    HWND fg = GetForegroundWindow();
-    if (fg != nullptr) {
-        HWND root = GetAncestor(fg, GA_ROOT);
-        if (root != nullptr) {
-            fg = root;
-        }
-    }
+    HWND fg = get_foreground_root();
 
     if (fg == g_last_observed_fg) {
         // Still keep border below any newly opened WS_EX_TOPMOST window (e.g. Always-on-Top Task Manager)
@@ -487,10 +504,8 @@ static void sync_border_with_foreground(void) {
 
     if (fg != nullptr && zones_find_window(fg, nullptr, nullptr, nullptr)) {
         zones_on_window_foreground(fg);
-        overlay_update_selection_border();
-    } else {
-        overlay_hide_selection_border();
     }
+    overlay_update_selection_border();
 }
 
 static LRESULT CALLBACK border_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
@@ -814,7 +829,7 @@ void overlay_update_selection_border(void) {
     }
 
     RECT rc = {};
-    if (!zones_get_selected_zone(nullptr, nullptr, &rc)) {
+    if (!foreground_allows_border(get_foreground_root()) || !zones_get_selected_zone(nullptr, nullptr, &rc)) {
         overlay_hide_selection_border();
         return;
     }
@@ -838,14 +853,6 @@ void overlay_update_selection_border(void) {
     uint8_t alpha     = 255;
     COLORREF rgb      = resolve_selection_border_rgb(&alpha);
     HWND insert_after = find_bottom_of_topmost_band();
-
-    // Update observed foreground so the UIPI sync timer knows about explicit selection changes
-    HWND fg = GetForegroundWindow();
-    if (fg != nullptr) {
-        HWND root = GetAncestor(fg, GA_ROOT);
-        if (root != nullptr) fg = root;
-    }
-    g_last_observed_fg = fg;
 
     bool geom_changed  = !g_border_visible || !EqualRect(&g_border_cached_rc, &rc) || g_border_cached_thk != thick;
     bool color_changed = !g_border_visible || g_border_cached_rgb != rgb;
@@ -900,6 +907,13 @@ void overlay_update_selection_border(void) {
     if (geom_changed || color_changed) {
         InvalidateRect(g_border_hwnd, nullptr, FALSE);
     }
+}
+
+void overlay_show_explicit_selection(void) {
+    g_explicit_selection    = true;
+    g_explicit_selection_fg = get_foreground_root();
+    g_last_observed_fg      = g_explicit_selection_fg; // Keep the sync timer from overriding the selection
+    overlay_update_selection_border();
 }
 
 static HWND get_or_create_badge_hwnd(void) {

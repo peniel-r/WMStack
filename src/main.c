@@ -417,22 +417,22 @@ static void handle_hotkey(WPARAM action_id) {
 
         case ACTION_SELECT_LEFT:
             zones_select_direction(-1, 0);
-            overlay_update_selection_border();
+            overlay_show_explicit_selection();
             break;
 
         case ACTION_SELECT_RIGHT:
             zones_select_direction(1, 0);
-            overlay_update_selection_border();
+            overlay_show_explicit_selection();
             break;
 
         case ACTION_SELECT_UP:
             zones_select_direction(0, -1);
-            overlay_update_selection_border();
+            overlay_show_explicit_selection();
             break;
 
         case ACTION_SELECT_DOWN:
             zones_select_direction(0, 1);
-            overlay_update_selection_border();
+            overlay_show_explicit_selection();
             break;
 
         case ACTION_CYCLE_PREV: {

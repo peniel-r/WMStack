@@ -260,7 +260,7 @@ void ipc_dispatch_request(IpcRequest *req, void (*on_reload)(void)) {
         int dx = 0, dy = 0;
         if (parse_direction(arg, &dx, &dy)) {
             zones_select_direction(dx, dy);
-            overlay_update_selection_border();
+            overlay_show_explicit_selection();
         } else {
             ok  = false;
             err = "direction must be left, right, up, or down";
@@ -296,10 +296,10 @@ void ipc_dispatch_request(IpcRequest *req, void (*on_reload)(void)) {
     else if (_stricmp(cmd, "move_right") == 0)    { zones_move_window_direction(active,  1,  0); overlay_update_selection_border(); }
     else if (_stricmp(cmd, "move_up") == 0)       { zones_move_window_direction(active,  0, -1); overlay_update_selection_border(); }
     else if (_stricmp(cmd, "move_down") == 0)     { zones_move_window_direction(active,  0,  1); overlay_update_selection_border(); }
-    else if (_stricmp(cmd, "select_left") == 0)   { zones_select_direction(-1,  0); overlay_update_selection_border(); }
-    else if (_stricmp(cmd, "select_right") == 0)  { zones_select_direction( 1,  0); overlay_update_selection_border(); }
-    else if (_stricmp(cmd, "select_up") == 0)     { zones_select_direction( 0, -1); overlay_update_selection_border(); }
-    else if (_stricmp(cmd, "select_down") == 0)   { zones_select_direction( 0,  1); overlay_update_selection_border(); }
+    else if (_stricmp(cmd, "select_left") == 0)   { zones_select_direction(-1,  0); overlay_show_explicit_selection(); }
+    else if (_stricmp(cmd, "select_right") == 0)  { zones_select_direction( 1,  0); overlay_show_explicit_selection(); }
+    else if (_stricmp(cmd, "select_up") == 0)     { zones_select_direction( 0, -1); overlay_show_explicit_selection(); }
+    else if (_stricmp(cmd, "select_down") == 0)   { zones_select_direction( 0,  1); overlay_show_explicit_selection(); }
     else if (_stricmp(cmd, "grow_left") == 0)     { zones_resize_zone(hmon, -1,  0, true);  overlay_update_selection_border(); }
     else if (_stricmp(cmd, "grow_right") == 0)    { zones_resize_zone(hmon,  1,  0, true);  overlay_update_selection_border(); }
     else if (_stricmp(cmd, "grow_up") == 0)       { zones_resize_zone(hmon,  0, -1, true);  overlay_update_selection_border(); }

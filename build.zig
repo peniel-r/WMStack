@@ -105,36 +105,46 @@ pub fn build(b: *std.Build) !void {
         test_step.dependOn(&test_run.step);
     }
 
-    const feat_test = b.addExecutable(.{
-        .name = "resize_and_ipc",
-        .root_module = b.createModule(.{
-            .target = target,
-            .optimize = optimize,
-            .link_libc = true,
-            .sanitize_c = if (sanitize) .full else .off,
-        }),
-    });
-    feat_test.subsystem = .console;
-    feat_test.root_module.addIncludePath(b.path("src"));
-    feat_test.root_module.addCSourceFiles(.{
-        .files = &.{
-            "tests/resize_and_ipc.c",
-            "src/config.c",
-            "src/desktops.c",
-            "src/zones.c",
-            "src/overlay.c",
-            "src/hooks.c",
-            "src/tray.c",
-            "src/ipc.c",
-        },
-        .flags = &.{ "-std=c23", "-Wall", "-Wextra", "-pedantic" },
-    });
-    feat_test.root_module.linkLibrary(toml_lib);
-    for ([_][]const u8{ "user32", "gdi32", "dwmapi", "shell32", "advapi32", "ole32", "uuid" }) |name| {
-        feat_test.root_module.linkSystemLibrary(name, .{});
+    const feature_tests = [_]struct {
+        name: []const u8,
+        step: []const u8,
+        description: []const u8,
+    }{
+        .{ .name = "resize_and_ipc", .step = "test-features", .description = "Run keyboard zone resize and IPC regression tests" },
+        .{ .name = "selection_border", .step = "test-border", .description = "Run live selection border visibility tests" },
+    };
+    for (feature_tests) |feature_test| {
+        const feat_test = b.addExecutable(.{
+            .name = feature_test.name,
+            .root_module = b.createModule(.{
+                .target = target,
+                .optimize = optimize,
+                .link_libc = true,
+                .sanitize_c = if (sanitize) .full else .off,
+            }),
+        });
+        feat_test.subsystem = .console;
+        feat_test.root_module.addIncludePath(b.path("src"));
+        feat_test.root_module.addCSourceFiles(.{
+            .files = &.{
+                b.fmt("tests/{s}.c", .{feature_test.name}),
+                "src/config.c",
+                "src/desktops.c",
+                "src/zones.c",
+                "src/overlay.c",
+                "src/hooks.c",
+                "src/tray.c",
+                "src/ipc.c",
+            },
+            .flags = &.{ "-std=c23", "-Wall", "-Wextra", "-pedantic" },
+        });
+        feat_test.root_module.linkLibrary(toml_lib);
+        for ([_][]const u8{ "user32", "gdi32", "dwmapi", "shell32", "advapi32", "ole32", "uuid" }) |name| {
+            feat_test.root_module.linkSystemLibrary(name, .{});
+        }
+        const feat_run = b.addRunArtifact(feat_test);
+        b.step(feature_test.step, feature_test.description).dependOn(&feat_run.step);
     }
-    const feat_run = b.addRunArtifact(feat_test);
-    b.step("test-features", "Run keyboard zone resize and IPC regression tests").dependOn(&feat_run.step);
 
     const run = b.addRunArtifact(exe);
     run.step.dependOn(b.getInstallStep());

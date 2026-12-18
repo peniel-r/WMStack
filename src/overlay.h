@@ -22,6 +22,7 @@ bool overlay_is_visible(void);
 void overlay_show_zones(HMONITOR hmon, int hovered_zone_idx);
 void overlay_flash_layout(HMONITOR hmon);
 void overlay_update_selection_border(void);
+void overlay_show_explicit_selection(void); // Also outlines an empty zone while an unmanaged window is focused
 void overlay_hide_selection_border(void);
 void overlay_show_stack_indicator(HMONITOR hmon, size_t zone_idx);
 void overlay_show_stack_indicator_for_selected(void);
