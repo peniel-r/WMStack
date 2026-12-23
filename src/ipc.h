@@ -29,6 +29,9 @@ void ipc_shutdown(void);
 // Must be called on the main thread when WM_WMSTACK_IPC is received. Releases the request.
 void ipc_dispatch_request(IpcRequest *req, void (*on_reload)(void));
 
+// Something visible to subscribers may have changed. Cheap when there are none.
+void ipc_notify_change(void);
+
 // Client entry point for `wmstack.exe msg <command> [arg]`.
 int ipc_client_main(int argc, char *argv[]);
 

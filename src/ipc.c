@@ -13,6 +13,17 @@ static HANDLE g_ipc_thread       = nullptr;
 static HANDLE g_ipc_stop_event   = nullptr;
 static HANDLE g_ipc_pipe         = INVALID_HANDLE_VALUE;
 static DWORD  g_ipc_main_tid     = 0;
+static HANDLE g_ipc_changed_event = nullptr;
+static HANDLE g_ipc_io_event      = nullptr;
+static PACL   g_ipc_dacl          = nullptr; // Used by g_ipc_sd
+static SECURITY_DESCRIPTOR g_ipc_sd        = {};
+static volatile LONG g_ipc_has_subscribers = 0;
+
+constexpr DWORD  READ_TIMEOUT_MS    = 2000;
+constexpr DWORD  SEND_TIMEOUT_MS    = 500;
+constexpr DWORD  SETTLE_MS          = 30;
+constexpr DWORD  MAX_PIPE_INSTANCES = 32;
+constexpr size_t MAX_SUBSCRIBERS    = 8;
 
 static void get_pipe_name(wchar_t *out, size_t cap) {
     DWORD session_id = 0;
@@ -163,6 +174,10 @@ static void build_query_reply(char *reply, size_t cap) {
     size_t pos = 0;
     pos = json_appendf(reply, cap, pos, "{\"monitors\":[");
 
+    HMONITOR selected_mon  = nullptr;
+    size_t   selected_zone = 0;
+    bool     has_selected  = zones_get_selected_zone(&selected_mon, &selected_zone, nullptr);
+
     size_t slot_count   = zones_get_monitor_slot_count();
     bool   first_mon    = true;
     for (size_t m = 0; m < slot_count && pos + 64 < cap; m++) {
@@ -195,7 +210,8 @@ static void build_query_reply(char *reply, size_t cap) {
             }
             pos = json_appendf(reply, cap, pos, "{\"count\":%zu,\"active\":", zs->count);
             pos = json_append_wide(reply, cap, pos, title);
-            pos = json_appendf(reply, cap, pos, "}");
+            pos = json_appendf(reply, cap, pos, ",\"selected\":%s}",
+                               has_selected && mon->handle == selected_mon && z == selected_zone ? "true" : "false");
         }
         pos = json_appendf(reply, cap, pos, "]}");
     }
@@ -293,6 +309,18 @@ static void dispatch_request(IpcRequest *req, void (*on_reload)(void)) {
             ok  = false;
             err = "direction must be left, right, up, or down";
         }
+    } else if (_stricmp(cmd, "swap") == 0) {
+        int dx = 0, dy = 0;
+        if (parse_direction(arg, &dx, &dy)) {
+            zones_swap_direction(dx, dy);
+            overlay_update_selection_border();
+        } else {
+            ok  = false;
+            err = "direction must be left, right, up, or down";
+        }
+    } else if (_stricmp(cmd, "last") == 0 || _stricmp(cmd, "last_window") == 0) {
+        zones_focus_last();
+        overlay_update_selection_border();
     } else if (_stricmp(cmd, "grow") == 0) {
         int dx = 0, dy = 0;
         if (parse_direction(arg, &dx, &dy)) {
@@ -336,6 +364,10 @@ static void dispatch_request(IpcRequest *req, void (*on_reload)(void)) {
     else if (_stricmp(cmd, "shrink_right") == 0)  { zones_resize_zone(hmon,  1,  0, false); overlay_update_selection_border(); }
     else if (_stricmp(cmd, "shrink_up") == 0)     { zones_resize_zone(hmon,  0, -1, false); overlay_update_selection_border(); }
     else if (_stricmp(cmd, "shrink_down") == 0)   { zones_resize_zone(hmon,  0,  1, false); overlay_update_selection_border(); }
+    else if (_stricmp(cmd, "swap_left") == 0)     { zones_swap_direction(-1,  0); overlay_update_selection_border(); }
+    else if (_stricmp(cmd, "swap_right") == 0)    { zones_swap_direction( 1,  0); overlay_update_selection_border(); }
+    else if (_stricmp(cmd, "swap_up") == 0)       { zones_swap_direction( 0, -1); overlay_update_selection_border(); }
+    else if (_stricmp(cmd, "swap_down") == 0)     { zones_swap_direction( 0,  1); overlay_update_selection_border(); }
     else if (_stricmp(cmd, "cycle_prev") == 0)    { zones_cycle_active_stack(active, -1); overlay_update_selection_border(); }
     else if (_stricmp(cmd, "cycle_next") == 0)    { zones_cycle_active_stack(active,  1); overlay_update_selection_border(); }
     else if (_stricmp(cmd, "cycle_layout") == 0)  { zones_cycle_layout(hmon); overlay_update_selection_border(); overlay_flash_layout(hmon); }
@@ -365,89 +397,249 @@ void ipc_dispatch_request(IpcRequest *req, void (*on_reload)(void)) {
     request_release(req);
 }
 
+// One read or write, limited in time so that an idle client cannot block everyone else
+static bool pipe_transfer(HANDLE pipe, bool write, char *buf, DWORD len, DWORD timeout_ms, DWORD *done) {
+    *done = 0;
+    ResetEvent(g_ipc_io_event);
+    OVERLAPPED ov = { .hEvent = g_ipc_io_event };
+    BOOL ok = write ? WriteFile(pipe, buf, len, nullptr, &ov) : ReadFile(pipe, buf, len, nullptr, &ov);
+    if (!ok && GetLastError() != ERROR_IO_PENDING) {
+        return false;
+    }
+    HANDLE waits[2] = { g_ipc_stop_event, g_ipc_io_event };
+    if (WaitForMultipleObjects(2, waits, FALSE, timeout_ms) != WAIT_OBJECT_0 + 1) {
+        CancelIoEx(pipe, &ov);
+    }
+    return GetOverlappedResult(pipe, &ov, done, TRUE) && *done > 0;
+}
+
+static bool pipe_send(HANDLE pipe, char *text) {
+    DWORD len = (DWORD)strlen(text), done = 0;
+    return pipe_transfer(pipe, true, text, len, SEND_TIMEOUT_MS, &done) && done == len;
+}
+
+static bool pipe_read_line(HANDLE pipe, char *line, size_t cap) {
+    ULONGLONG deadline = GetTickCount64() + READ_TIMEOUT_MS;
+    size_t    total    = 0;
+    while (total + 1 < cap) {
+        ULONGLONG now = GetTickCount64();
+        DWORD     got = 0;
+        if (now >= deadline ||
+            !pipe_transfer(pipe, false, line + total, (DWORD)(cap - 1 - total), (DWORD)(deadline - now), &got)) {
+            return false;
+        }
+        char *end = memchr(line + total, '\n', got);
+        total += got;
+        if (end != nullptr) {
+            *end = '\0';
+            if (end > line && end[-1] == '\r') {
+                end[-1] = '\0';
+            }
+            return line[0] != '\0';
+        }
+    }
+    return false;
+}
+
+// Runs the request on the main thread. False if it did not answer in time.
+static bool run_on_main_thread(IpcRequest *req) {
+    // The main thread holds its own reference: it may only get to it after we give up
+    InterlockedIncrement(&req->refs);
+    if (!PostThreadMessageW(g_ipc_main_tid, WM_WMSTACK_IPC, (WPARAM)req, 0)) {
+        request_release(req);
+        return false;
+    }
+    HANDLE waits[2] = { g_ipc_stop_event, req->done_event };
+    return WaitForMultipleObjects(2, waits, FALSE, 5000) == WAIT_OBJECT_0 + 1;
+}
+
+static HANDLE create_pipe_instance(bool first) {
+    wchar_t pipe_name[64] = {};
+    get_pipe_name(pipe_name, 64);
+    SECURITY_ATTRIBUTES sa = { .nLength = sizeof(sa), .lpSecurityDescriptor = &g_ipc_sd, .bInheritHandle = FALSE };
+    return CreateNamedPipeW(pipe_name,
+                            PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED | (first ? FILE_FLAG_FIRST_PIPE_INSTANCE : 0),
+                            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+                            MAX_PIPE_INSTANCES, 65536, 1024, 0, &sa);
+}
+
+// Disconnecting throws away what the client has not read yet, so wait for it, but not here
+static DWORD WINAPI finish_pipe(LPVOID param) {
+    HANDLE pipe = (HANDLE)param;
+    FlushFileBuffers(pipe);
+    DisconnectNamedPipe(pipe);
+    CloseHandle(pipe);
+    return 0;
+}
+
+// Used by the pipe thread only
+static HANDLE g_subscribers[MAX_SUBSCRIBERS] = {};
+static size_t g_subscriber_count             = 0;
+static char   g_sent_state[sizeof(((IpcRequest *)nullptr)->reply)] = {};
+
+static void drop_subscriber(size_t i) {
+    CloseHandle(g_subscribers[i]);
+    g_subscribers[i] = g_subscribers[--g_subscriber_count];
+    InterlockedExchange(&g_ipc_has_subscribers, g_subscriber_count > 0);
+}
+
+static void send_state_to_subscribers(void) {
+    IpcRequest *req = request_create();
+    if (req == nullptr) {
+        return;
+    }
+    strcpy(req->request, "{\"cmd\":\"query\"}");
+    if (run_on_main_thread(req) && strcmp(req->reply, g_sent_state) != 0) {
+        strcpy(g_sent_state, req->reply);
+        for (size_t i = g_subscriber_count; i-- > 0;) {
+            if (!pipe_send(g_subscribers[i], req->reply)) {
+                drop_subscriber(i); // Gone, or too slow to keep up
+            }
+        }
+    }
+    request_release(req);
+}
+
+static bool add_subscriber(HANDLE pipe) {
+    for (size_t i = g_subscriber_count; i-- > 0;) {
+        DWORD waiting = 0;
+        if (!PeekNamedPipe(g_subscribers[i], nullptr, 0, nullptr, &waiting, nullptr)) {
+            drop_subscriber(i);
+        }
+    }
+    if (g_subscriber_count >= MAX_SUBSCRIBERS) {
+        char full[] = "{\"ok\":false,\"error\":\"too many subscribers\"}\n";
+        pipe_send(pipe, full);
+        return false;
+    }
+    IpcRequest *req = request_create();
+    if (req == nullptr) {
+        return false;
+    }
+    strcpy(req->request, "{\"cmd\":\"query\"}");
+    bool ok = run_on_main_thread(req) && pipe_send(pipe, req->reply);
+    if (ok) {
+        if (g_subscriber_count == 0) {
+            strcpy(g_sent_state, req->reply);
+        }
+        g_subscribers[g_subscriber_count++] = pipe;
+        InterlockedExchange(&g_ipc_has_subscribers, 1);
+        SetEvent(g_ipc_changed_event); // Something may have changed in between
+    }
+    request_release(req);
+    return ok;
+}
+
+// Returns true if the client subscribed, which keeps its pipe open
+static bool serve_client(HANDLE pipe, bool can_subscribe) {
+    IpcRequest *req = request_create();
+    if (req == nullptr) {
+        return false;
+    }
+    bool subscribed = false;
+    if (pipe_read_line(pipe, req->request, sizeof(req->request))) {
+        char cmd[64] = {};
+        json_extract_string(req->request, "cmd", cmd, sizeof(cmd));
+        if (_stricmp(cmd, "subscribe") == 0) {
+            subscribed = can_subscribe && add_subscriber(pipe);
+        } else if (run_on_main_thread(req)) {
+            pipe_send(pipe, req->reply);
+        }
+    }
+    request_release(req);
+    return subscribed;
+}
+
 static DWORD WINAPI ipc_server_thread([[maybe_unused]] LPVOID param) {
     HANDLE connect_ev = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     if (connect_ev == nullptr) {
         return 0;
     }
 
-    for (;;) {
+    bool stopping = false;
+    while (!stopping) {
         ResetEvent(connect_ev);
-        OVERLAPPED ov = { .hEvent = connect_ev };
-        BOOL connected = ConnectNamedPipe(g_ipc_pipe, &ov);
+        OVERLAPPED ov  = { .hEvent = connect_ev };
+        bool connected = ConnectNamedPipe(g_ipc_pipe, &ov) != 0;
         if (!connected) {
             DWORD err = GetLastError();
-            if (err == ERROR_IO_PENDING) {
-                HANDLE waits[2] = { g_ipc_stop_event, connect_ev };
-                DWORD wr = WaitForMultipleObjects(2, waits, FALSE, INFINITE);
-                if (wr == WAIT_OBJECT_0) {
-                    CancelIoEx(g_ipc_pipe, &ov);
-                    break;
-                }
-                if (wr != WAIT_OBJECT_0 + 1) {
-                    break;
-                }
-                DWORD dummy = 0;
-                if (!GetOverlappedResult(g_ipc_pipe, &ov, &dummy, FALSE)) {
+            connected = err == ERROR_PIPE_CONNECTED;
+            while (err == ERROR_IO_PENDING) {
+                HANDLE waits[3] = { g_ipc_stop_event, connect_ev, g_ipc_changed_event };
+                DWORD  wr       = WaitForMultipleObjects(3, waits, FALSE, INFINITE);
+                if (wr == WAIT_OBJECT_0 + 2) {
+                    WaitForSingleObject(g_ipc_stop_event, SETTLE_MS); // Changes come in bursts
+                    send_state_to_subscribers();
                     continue;
                 }
-            } else if (err != ERROR_PIPE_CONNECTED) {
-                if (WaitForSingleObject(g_ipc_stop_event, 50) == WAIT_OBJECT_0) {
-                    break;
+                DWORD unused = 0;
+                stopping = wr != WAIT_OBJECT_0 + 1;
+                if (stopping) {
+                    CancelIoEx(g_ipc_pipe, &ov);
                 }
-                continue;
-            }
-        }
-
-        IpcRequest *req = request_create();
-        if (req == nullptr) {
-            DisconnectNamedPipe(g_ipc_pipe);
-            continue;
-        }
-        size_t total = 0;
-        while (total + 1 < sizeof(req->request)) {
-            char  ch   = 0;
-            DWORD read = 0;
-            if (!ReadFile(g_ipc_pipe, &ch, 1, &read, nullptr) || read == 0) {
+                connected = GetOverlappedResult(g_ipc_pipe, &ov, &unused, TRUE) != 0 && !stopping;
                 break;
             }
-            if (ch == '\n') {
-                break;
-            }
-            if (ch != '\r') {
-                req->request[total++] = ch;
-            }
         }
-        req->request[total] = '\0';
-
-        bool stopping = false;
-        if (total > 0 && g_ipc_main_tid != 0) {
-            // The main thread holds its own reference: it may only get here after we time out
-            InterlockedIncrement(&req->refs);
-            if (PostThreadMessageW(g_ipc_main_tid, WM_WMSTACK_IPC, (WPARAM)req, 0)) {
-                HANDLE waits[2] = { g_ipc_stop_event, req->done_event };
-                DWORD wr = WaitForMultipleObjects(2, waits, FALSE, 5000);
-                stopping = wr == WAIT_OBJECT_0;
-                if (wr == WAIT_OBJECT_0 + 1) {
-                    DWORD written = 0;
-                    WriteFile(g_ipc_pipe, req->reply, (DWORD)strlen(req->reply), &written, nullptr);
-                    FlushFileBuffers(g_ipc_pipe);
-                }
-            } else {
-                request_release(req);
-            }
-        }
-        request_release(req);
-
-        DisconnectNamedPipe(g_ipc_pipe);
         if (stopping) {
             break;
         }
+        if (!connected) {
+            DisconnectNamedPipe(g_ipc_pipe); // The client left again
+            stopping = WaitForSingleObject(g_ipc_stop_event, 50) == WAIT_OBJECT_0;
+            continue;
+        }
+
+        // Listen again before this pipe goes away: clients must never find none at all
+        HANDLE pipe = g_ipc_pipe;
+        HANDLE next = create_pipe_instance(false);
+        bool   kept = serve_client(pipe, next != INVALID_HANDLE_VALUE);
+        if (next == INVALID_HANDLE_VALUE) {
+            char  ignored = 0;
+            DWORD done    = 0;
+            pipe_transfer(pipe, false, &ignored, 1, 1000, &done); // Until the client has read and left
+            DisconnectNamedPipe(pipe);
+        } else {
+            g_ipc_pipe = next;
+            if (!kept && !QueueUserWorkItem(finish_pipe, pipe, WT_EXECUTELONGFUNCTION)) {
+                DisconnectNamedPipe(pipe);
+                CloseHandle(pipe);
+            }
+        }
+        stopping = WaitForSingleObject(g_ipc_stop_event, 0) == WAIT_OBJECT_0;
+    }
+
+    while (g_subscriber_count > 0) {
+        drop_subscriber(g_subscriber_count - 1);
     }
     CloseHandle(connect_ev);
     return 0;
 }
 
+void ipc_notify_change(void) {
+    if (g_ipc_has_subscribers != 0 && g_ipc_changed_event != nullptr) {
+        SetEvent(g_ipc_changed_event);
+    }
+}
+
+static void close_handles(void) {
+    HANDLE *events[] = { &g_ipc_stop_event, &g_ipc_changed_event, &g_ipc_io_event };
+    for (size_t i = 0; i < 3; i++) {
+        if (*events[i] != nullptr) {
+            CloseHandle(*events[i]);
+            *events[i] = nullptr;
+        }
+    }
+    if (g_ipc_pipe != INVALID_HANDLE_VALUE) {
+        CloseHandle(g_ipc_pipe);
+        g_ipc_pipe = INVALID_HANDLE_VALUE;
+    }
+    if (g_ipc_dacl != nullptr) {
+        LocalFree(g_ipc_dacl);
+        g_ipc_dacl = nullptr;
+    }
+    g_ipc_main_tid = 0;
+}
 bool ipc_init(DWORD main_thread_id) {
     if (main_thread_id == 0) {
         return false;
@@ -478,55 +670,27 @@ bool ipc_init(DWORD main_thread_id) {
         },
     };
 
-    PACL dacl = nullptr;
-    if (SetEntriesInAclW(1, &ea, nullptr, &dacl) != ERROR_SUCCESS) {
+    if (SetEntriesInAclW(1, &ea, nullptr, &g_ipc_dacl) != ERROR_SUCCESS) {
+        g_ipc_dacl = nullptr;
+        return false;
+    }
+    if (!InitializeSecurityDescriptor(&g_ipc_sd, SECURITY_DESCRIPTOR_REVISION) ||
+        !SetSecurityDescriptorDacl(&g_ipc_sd, TRUE, g_ipc_dacl, FALSE)) {
+        close_handles();
         return false;
     }
 
-    SECURITY_DESCRIPTOR sd = {};
-    if (!InitializeSecurityDescriptor(&sd, SECURITY_DESCRIPTOR_REVISION) ||
-        !SetSecurityDescriptorDacl(&sd, TRUE, dacl, FALSE)) {
-        LocalFree(dacl);
-        return false;
+    g_ipc_main_tid      = main_thread_id;
+    g_ipc_pipe          = create_pipe_instance(true);
+    g_ipc_stop_event    = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    g_ipc_changed_event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    g_ipc_io_event      = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (g_ipc_pipe != INVALID_HANDLE_VALUE && g_ipc_stop_event != nullptr && g_ipc_changed_event != nullptr &&
+        g_ipc_io_event != nullptr) {
+        g_ipc_thread = CreateThread(nullptr, 0, ipc_server_thread, nullptr, 0, nullptr);
     }
-
-    SECURITY_ATTRIBUTES sa = {
-        .nLength              = sizeof(sa),
-        .lpSecurityDescriptor = &sd,
-        .bInheritHandle       = FALSE,
-    };
-
-    wchar_t pipe_name[64] = {};
-    get_pipe_name(pipe_name, 64);
-
-    HANDLE pipe = CreateNamedPipeW(
-        pipe_name,
-        PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED | FILE_FLAG_FIRST_PIPE_INSTANCE,
-        PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
-        1, 8192, 1024, 0, &sa
-    );
-    LocalFree(dacl);
-
-    if (pipe == INVALID_HANDLE_VALUE) {
-        return false;
-    }
-
-    HANDLE stop_ev = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-    if (stop_ev == nullptr) {
-        CloseHandle(pipe);
-        return false;
-    }
-
-    g_ipc_main_tid   = main_thread_id;
-    g_ipc_pipe       = pipe;
-    g_ipc_stop_event = stop_ev;
-    g_ipc_thread     = CreateThread(nullptr, 0, ipc_server_thread, nullptr, 0, nullptr);
     if (g_ipc_thread == nullptr) {
-        CloseHandle(g_ipc_stop_event);
-        CloseHandle(g_ipc_pipe);
-        g_ipc_stop_event = nullptr;
-        g_ipc_pipe       = INVALID_HANDLE_VALUE;
-        g_ipc_main_tid   = 0;
+        close_handles();
         return false;
     }
     return true;
@@ -541,20 +705,11 @@ void ipc_shutdown(void) {
         CloseHandle(g_ipc_thread);
         g_ipc_thread = nullptr;
     }
-    if (g_ipc_stop_event != nullptr) {
-        CloseHandle(g_ipc_stop_event);
-        g_ipc_stop_event = nullptr;
-    }
-    if (g_ipc_pipe != INVALID_HANDLE_VALUE) {
-        CloseHandle(g_ipc_pipe);
-        g_ipc_pipe = INVALID_HANDLE_VALUE;
-    }
-    g_ipc_main_tid = 0;
+    close_handles();
 }
-
 int ipc_client_main(int argc, char *argv[]) {
     if (argc < 3) {
-        fputs("Usage: wmstack msg <layout|snap|cycle|move|select|grow|shrink|reset|float|fullscreen|reload|quit|query> [arg]\n", stderr);
+        fputs("Usage: wmstack msg <layout|snap|cycle|move|select|swap|last|grow|shrink|reset|float|fullscreen|reload|quit|query|subscribe> [arg]\n", stderr);
         return 1;
     }
 
@@ -599,6 +754,18 @@ int ipc_client_main(int argc, char *argv[]) {
 
     char   reply[8192] = {};
     size_t total       = 0;
+    if (_stricmp(cmd, "subscribe") == 0) { // One line per change, until WMStack or the reader quits
+        DWORD read = 0;
+        bool  any  = false;
+        while (ReadFile(pipe, reply, sizeof(reply), &read, nullptr) && read > 0) {
+            any = true;
+            if (fwrite(reply, 1, read, stdout) != read || fflush(stdout) != 0) {
+                break;
+            }
+        }
+        CloseHandle(pipe);
+        return any ? 0 : 1;
+    }
     while (total + 1 < sizeof(reply)) {
         DWORD read = 0;
         if (!ReadFile(pipe, reply + total, (DWORD)(sizeof(reply) - 1 - total), &read, nullptr) || read == 0) {

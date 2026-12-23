@@ -77,6 +77,88 @@ static WMStackConfig expect_config(const char *name, const char *toml, bool enab
     return cfg;
 }
 
+// Returns whether the diagnostics mention `text`; every one of them counts
+static bool reports(const char *toml, size_t count, const char *text) {
+    WMStackConfig cfg = expect_config(text, toml, true);
+    if (cfg.diagnostic_count != count || strstr(cfg.diagnostics, text) == nullptr) {
+        fprintf(stderr, "%zu problems:\n%s\n", cfg.diagnostic_count, cfg.diagnostics);
+        return false;
+    }
+    return true;
+}
+
+static void test_diagnostics(void) {
+    CHECK(expect_config("nothing to report", "", true).diagnostic_count == 0);
+    CHECK(reports("[general]\nauto_arange = true\n", 1, "line 2: unknown setting general.auto_arange"));
+    CHECK(reports("[genral]\nauto_arrange = true\n", 1, "unknown section [genral]"));
+    CHECK(reports("[general]\nresize_step = 0.9\n", 1, "general.resize_step must be a number from 0.01 to 0.25"));
+    CHECK(reports("[general]\nanimations = \"yes\"\n", 1, "general.animations must be true or false"));
+    CHECK(reports("[general]\nstacked_windows = \"below\"\n", 1, "general.stacked_windows has a value"));
+    CHECK(reports("[general]\ndefault_layout = \"grid\"\n", 1, "no layout named \"grid\""));
+    CHECK(reports("[keybindings]\nquit = \"Win+Nope\"\n", 1, "keybindings.quit is not a valid shortcut"));
+    CHECK(reports("[keybindings]\nquit = \"Win+Alt+X\"\nreset_layout = \"Win+Alt+X\"\n", 1, "has the same shortcut as"));
+    CHECK(reports("[[layouts]]\nname = \"A\"\nzones = [ { x = 0.5, y = 0, w = 0.6, h = 1 } ]\n", 1, "does not fit"));
+    CHECK(reports("[[rules]]\nfloat = true\n", 1, "needs a process, class or title"));
+    CHECK(reports("[general]\na = 1\nb = 1\nc = 1\nd = 1\ne = 1\n", 5, "general.c"));
+    // Everything documented must be accepted: the file a new user gets, and the example
+    WMStackConfig fresh = {};
+    char error[256] = {};
+    CHECK(config_load(nullptr, &fresh, error, sizeof(error)));
+    if (fresh.diagnostic_count != 0) {
+        fprintf(stderr, "%s\n", fresh.diagnostics);
+    }
+    CHECK(fresh.diagnostic_count == 0);
+    CHECK(config_load(L"wmstack.toml", &fresh, error, sizeof(error)));
+    if (fresh.diagnostic_count != 0) {
+        fprintf(stderr, "%s\n", fresh.diagnostics);
+    }
+    CHECK(fresh.diagnostic_count == 0);
+    puts("PASS problems are named, and the shipped configurations have none");
+}
+
+static void test_shortcut_conflicts(void) {
+    WMStackConfig cfg = expect_config("own shortcut on a default of another action",
+        "[keybindings]\ntoggle_float = \"Win+Alt+S\"\n", true);
+    CHECK(cfg.diagnostic_count == 0);
+    CHECK(cfg.keybindings[ACTION_TOGGLE_FLOAT].vk == 'S' && !cfg.keybindings[ACTION_STACK_PICKER].bound);
+}
+
+static void test_append_layout(void) {
+    const char *original = "# My comment\r\n[general]\r\nauto_arrange = false\r\n[[layouts]]\r\nname = \"custom 1\"\r\n"
+                           "zones = [ { x = 0, y = 0, w = 1, h = 1 } ]"; // No newline at the end
+    WMStackConfig cfg = expect_config("existing layout", original, true);
+    config_set_current(&cfg);
+    ConfigCustomLayout layout = { .zone_count = 2, .zones = {
+        { .x = 0.0, .y = 0.0, .w = 1.0 / 3.0, .h = 1.0 }, { .x = 1.0 / 3.0, .y = 0.0, .w = 2.0 / 3.0, .h = 1.0 } } };
+    char error[256] = {};
+    CHECK(config_append_layout(&layout, error, sizeof(error)));
+    CHECK(wcscmp(layout.name, L"Custom 2") == 0);
+    CHECK(config_load(config_path, &cfg, error, sizeof(error)));
+    CHECK(cfg.diagnostic_count == 0 && !cfg.auto_arrange && cfg.custom_layout_count == 2);
+    CHECK(wcscmp(cfg.custom_layouts[1].name, L"Custom 2") == 0 && cfg.custom_layouts[1].zone_count == 2);
+    CHECK(cfg.custom_layouts[1].zones[1].x > 0.33333 && cfg.custom_layouts[1].zones[1].x < 0.33334);
+
+    char  text[1024] = {};
+    FILE *file = _wfopen(config_path, L"rb");
+    CHECK(file != nullptr);
+    fread(text, 1, sizeof(text) - 1, file);
+    fclose(file);
+    CHECK(strncmp(text, original, strlen(original)) == 0); // Untouched
+
+    // A file that was broken in the meantime must not get any worse
+    file = _wfopen(config_path, L"wb");
+    CHECK(file != nullptr);
+    fputs("[general\n", file);
+    fclose(file);
+    CHECK(!config_append_layout(&layout, error, sizeof(error)) && error[0] != '\0');
+    file = _wfopen(config_path, L"rb");
+    CHECK(file != nullptr);
+    size_t size = fread(text, 1, sizeof(text) - 1, file);
+    fclose(file);
+    CHECK(size == strlen("[general\n"));
+    puts("PASS a saved layout is added without touching the rest of the file");
+}
+
 int main(void) {
     CHECK(atexit(cleanup) == 0);
     isolate_config();
@@ -107,6 +189,17 @@ int main(void) {
     looks = expect_config("bad corner radius and color keep the defaults",
         "[general]\ncorner_radius = 99\n[overlay]\nactive_fill = \"blue\"\n", true);
     CHECK(looks.corner_radius == -1 && looks.active_fill_accent);
+    CHECK(looks.diagnostic_count == 2);
+    WMStackConfig fresh = expect_config("new options default to hidden stacks and snapping back", "", true);
+    CHECK(!fresh.stack_behind && fresh.drag_release == DRAG_RELEASE_SNAP_BACK && fresh.stack_indicator.autohide);
+    fresh = expect_config("new options are read",
+        "[general]\nstacked_windows = \"behind\"\ndrag_without_modifier = \"float\"\n"
+        "[stack_indicator]\nautohide = false\n[keybindings]\nswap_left = \"Ctrl+Alt+J\"\n", true);
+    CHECK(fresh.stack_behind && fresh.drag_release == DRAG_RELEASE_FLOAT && !fresh.stack_indicator.autohide);
+    CHECK(fresh.keybindings[ACTION_SWAP_LEFT].vk == 'J' && fresh.diagnostic_count == 0);
+    test_diagnostics();
+    test_shortcut_conflicts();
+    test_append_layout();
     puts("PASS all real desktop configuration regressions");
     return 0;
 }

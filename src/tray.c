@@ -1,7 +1,9 @@
 #include "tray.h"
 #include "config.h"
+#include "editor.h"
 #include "hooks.h"
 #include "overlay.h"
+#include "panel.h"
 #include "resource.h"
 #include "zones.h"
 
@@ -30,6 +32,7 @@ enum TrayMenuId : UINT {
     IDM_RELOAD_CONFIG        = 1004,
     IDM_RESTORE_ALL          = 1005,
     IDM_EXIT                 = 1006,
+    IDM_EDIT_LAYOUT          = 1007,
     IDM_LAYOUT_BASE          = 2000,
 };
 
@@ -40,6 +43,37 @@ static UINT          g_msg_taskbar_created = 0;
 static bool          g_icon_added          = false;
 static wchar_t       g_version_wide[64]    = L"0.1.0";
 static TrayCallbacks g_callbacks           = {};
+
+static HMONITOR      g_menu_monitor        = nullptr; // Where the menu was opened
+static bool          g_ignore_button_up    = false;   // Second half of a double-click
+
+// Native menus follow the dark app theme only when asked to, through uxtheme exports that have no
+// name. They exist since Windows 10 1809; without them the menu simply stays light.
+static bool enable_dark_menus(void) {
+    typedef LONG(WINAPI * RtlGetVersionFn)(OSVERSIONINFOW *);
+    typedef int(WINAPI * SetPreferredAppModeFn)(int);
+    typedef void(WINAPI * FlushMenuThemesFn)(void);
+    static SetPreferredAppModeFn set_mode = nullptr;
+    static FlushMenuThemesFn     flush    = nullptr;
+    static bool                  looked   = false;
+    if (!looked) {
+        looked = true;
+        OSVERSIONINFOW  info = { .dwOSVersionInfoSize = sizeof(info) };
+        RtlGetVersionFn get  = (RtlGetVersionFn)(void *)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "RtlGetVersion");
+        HMODULE uxtheme = (get != nullptr && get(&info) == 0 && info.dwBuildNumber >= 17763)
+            ? LoadLibraryExW(L"uxtheme.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32) : nullptr;
+        if (uxtheme != nullptr) {
+            set_mode = (SetPreferredAppModeFn)(void *)GetProcAddress(uxtheme, MAKEINTRESOURCEA(135));
+            flush    = (FlushMenuThemesFn)(void *)GetProcAddress(uxtheme, MAKEINTRESOURCEA(136));
+        }
+    }
+    if (set_mode == nullptr || flush == nullptr) {
+        return false;
+    }
+    set_mode(1); // Allow dark: follow the app theme
+    flush();
+    return panel_system_uses_dark();
+}
 
 static HICON load_tray_icon(void) {
     // The tray shows small icons; pick the closest size from the embedded .ico.
@@ -151,6 +185,8 @@ void tray_notify(const wchar_t *title, const wchar_t *message, bool is_error) {
 
 static void show_context_menu(void) {
     bool ready = hooks_sync_virtual_desktop();
+    bool dark  = enable_dark_menus();
+    HBITMAP pictures[MAX_LAYOUTS] = {};
     HMENU menu = CreatePopupMenu();
     if (menu == nullptr) {
         return;
@@ -166,14 +202,20 @@ static void show_context_menu(void) {
     if (layout_menu != nullptr) {
         POINT pt = {};
         GetCursorPos(&pt);
-        HMONITOR hmon    = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
-        LayoutId current = zones_get_layout(hmon);
+        g_menu_monitor   = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+        LayoutId current = zones_get_layout(g_menu_monitor);
         size_t count     = zones_get_layout_count();
+        UINT dpi         = GetDpiForSystem();
 
         for (size_t i = 0; i < count && i < MAX_LAYOUTS; i++) {
             UINT flags = MF_STRING | ((LayoutId)i == current ? MF_CHECKED : MF_UNCHECKED);
             AppendMenuW(layout_menu, flags, IDM_LAYOUT_BASE + (UINT)i, zones_layout_name((LayoutId)i));
+            pictures[i] = panel_create_layout_bitmap((LayoutId)i, MulDiv(28, (int)dpi, 96), MulDiv(18, (int)dpi, 96), dark);
+            MENUITEMINFOW item = { .cbSize = sizeof(item), .fMask = MIIM_BITMAP, .hbmpItem = pictures[i] };
+            SetMenuItemInfoW(layout_menu, IDM_LAYOUT_BASE + (UINT)i, FALSE, &item);
         }
+        AppendMenuW(layout_menu, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(layout_menu, MF_STRING, IDM_EDIT_LAYOUT, L"Edit Layout...");
 
         AppendMenuW(menu, MF_POPUP, (UINT_PTR)layout_menu, L"Layout (Active Monitor)");
     } else if (!ready) {
@@ -208,6 +250,11 @@ static void show_context_menu(void) {
     PostMessageW(g_tray_hwnd, WM_NULL, 0, 0);
 
     DestroyMenu(menu);
+    for (size_t i = 0; i < MAX_LAYOUTS; i++) {
+        if (pictures[i] != nullptr) {
+            DeleteObject(pictures[i]);
+        }
+    }
 }
 
 static void handle_menu_command(UINT cmd_id) {
@@ -217,12 +264,9 @@ static void handle_menu_command(UINT cmd_id) {
             return;
         }
         LayoutId selected = (LayoutId)(cmd_id - IDM_LAYOUT_BASE);
-        POINT pt = {};
-        GetCursorPos(&pt);
-        HMONITOR hmon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
-        zones_set_layout(hmon, selected);
+        zones_set_layout(g_menu_monitor, selected);
         overlay_reveal_selection_border();
-        overlay_flash_layout(hmon);
+        overlay_flash_layout(g_menu_monitor);
         return;
     }
 
@@ -258,6 +302,12 @@ static void handle_menu_command(UINT cmd_id) {
             tray_notify(L"WMStack", L"Restored all hidden stacked windows.", false);
             break;
 
+        case IDM_EDIT_LAYOUT:
+            if (ready) {
+                editor_open(g_menu_monitor);
+            }
+            break;
+
         case IDM_EXIT:
             PostQuitMessage(0);
             break;
@@ -285,7 +335,22 @@ static LRESULT CALLBACK tray_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM
                     show_context_menu();
                     return 0;
 
+                case WM_LBUTTONUP: {
+                    if (g_ignore_button_up) {
+                        g_ignore_button_up = false;
+                        return 0;
+                    }
+                    POINT pt = {};
+                    // The click itself has just closed an open picker
+                    if (!panel_closed_just_now() && hooks_sync_virtual_desktop() && GetCursorPos(&pt)) {
+                        panel_show_layouts(MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST), pt);
+                    }
+                    return 0;
+                }
+
                 case WM_LBUTTONDBLCLK: {
+                    g_ignore_button_up = true;
+                    panel_close(); // Opened by the first click
                     if (!hooks_sync_virtual_desktop()) {
                         return 0;
                     }

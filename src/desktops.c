@@ -164,6 +164,69 @@ bool desktops_get_current_id(GUID *out) {
     return g_allow_primary_fallback && read_first_desktop_id(out);
 }
 
+// Windows 11 keeps the current desktop in the first key, Windows 10 in the second
+static struct {
+    HKEY   key;
+    HANDLE event;
+    HANDLE wait;
+} g_watches[2] = {};
+static HWND g_watch_hwnd = nullptr;
+static UINT g_watch_msg  = 0;
+
+static bool arm_watch(size_t i) {
+    return RegNotifyChangeKeyValue(g_watches[i].key, FALSE,
+                                   REG_NOTIFY_CHANGE_LAST_SET | REG_NOTIFY_THREAD_AGNOSTIC,
+                                   g_watches[i].event, TRUE) == ERROR_SUCCESS;
+}
+
+static VOID CALLBACK watch_callback(PVOID context, [[maybe_unused]] BOOLEAN timed_out) {
+    arm_watch((size_t)(uintptr_t)context); // First, so a change right after this one is not missed
+    PostMessageW(g_watch_hwnd, g_watch_msg, 0, 0);
+}
+
+bool desktops_watch(HWND notify, UINT msg) {
+    desktops_unwatch();
+    g_watch_hwnd = notify;
+    g_watch_msg  = msg;
+
+    DWORD session_id = 0;
+    ProcessIdToSessionId(GetCurrentProcessId(), &session_id);
+    wchar_t session_path[256] = {};
+    swprintf(session_path, 256,
+             L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\SessionInfo\\%lu\\VirtualDesktops", session_id);
+    const wchar_t *paths[2] = { VIRTUAL_DESKTOPS_KEY, session_path };
+    bool any = false;
+    for (size_t i = 0; i < 2; i++) {
+        if (RegOpenKeyExW(HKEY_CURRENT_USER, paths[i], 0, KEY_NOTIFY, &g_watches[i].key) != ERROR_SUCCESS) {
+            g_watches[i].key = nullptr;
+            continue;
+        }
+        g_watches[i].event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        if (g_watches[i].event != nullptr && arm_watch(i) &&
+            RegisterWaitForSingleObject(&g_watches[i].wait, g_watches[i].event, watch_callback,
+                                        (PVOID)(uintptr_t)i, INFINITE, WT_EXECUTEDEFAULT)) {
+            GUID id = {};
+            any |= read_current_id(paths[i], &id) == DESKTOP_ID_VALID;
+        }
+    }
+    return any;
+}
+
+void desktops_unwatch(void) {
+    for (size_t i = 0; i < 2; i++) {
+        if (g_watches[i].wait != nullptr) {
+            UnregisterWaitEx(g_watches[i].wait, INVALID_HANDLE_VALUE); // Waits for a running callback
+        }
+        if (g_watches[i].key != nullptr) {
+            RegCloseKey(g_watches[i].key);
+        }
+        if (g_watches[i].event != nullptr) {
+            CloseHandle(g_watches[i].event);
+        }
+        g_watches[i] = (typeof(g_watches[i])){};
+    }
+}
+
 bool desktops_get_window_id(HWND hwnd, GUID *out) {
     if (hwnd == nullptr || out == nullptr || !can_call_manager()) {
         return false;

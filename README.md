@@ -32,6 +32,10 @@ It is a single native executable with no runtime dependencies. It runs from the 
 - **Zone layouts per monitor**: five built-in layouts and up to 11 custom layouts with up to 8 zones each.
 - **Window stacks**: each zone holds up to 32 windows. Cycle through them with <kbd>Win</kbd>+<kbd>PgUp</kbd> / <kbd>PgDn</kbd>.
 - **Drag-to-zone overlay**: hold a modifier while dragging a window to see the zones on that monitor and drop the window into one.
+- **Mouse resizing**: drag the edge of a tiled window and the neighboring zones follow.
+- **Stack picker and tabs**: choose a stacked window from a list, or click its tab.
+- **Layout editor**: split, merge and resize zones on screen and save the result as a new layout.
+- **Alt+Tab-friendly stacks** (optional): keep stacked windows behind the active one instead of hiding them.
 - **Keyboard driven**: move windows between zones and across monitors, select zones, snap to a zone by number and switch layouts. Every binding can be changed.
 - **Multi-monitor and per-monitor DPI aware**: each monitor has its own layout. Windows on a monitor you unplug are shown again, and return to their stacks when you plug it back in.
 - **Virtual desktop isolation**: each Windows virtual desktop keeps its own monitor layouts, stacks and zone selection while WMStack runs. Switch desktops without pulling other desktops' windows into view.
@@ -43,7 +47,7 @@ It is a single native executable with no runtime dependencies. It runs from the 
 - **Takes over Windows Snap** (optional): turns off Aero Snap and the Windows 11 Snap bar while WMStack runs and turns them back on when it exits.
 - **Follows your windows**: minimizing a window or closing it to the tray reveals the next one in its stack; bringing it back returns it to its zone.
 - **Safe exit**: hidden windows and Snap settings are restored on quit, crash, logoff or from the tray menu.
-- **Live reload**: saving `wmstack.toml` applies it right away. A notification reports any errors.
+- **Live reload**: saving `wmstack.toml` applies it right away. A notification names unknown settings and values that can't be used.
 - **Start with Windows**: a tray menu option. No installer or service needed.
 
 ## Requirements
@@ -86,8 +90,15 @@ This builds a release package, copies it to `%LOCALAPPDATA%\Programs\wmstack`, a
 | <kbd>Win</kbd> + <kbd>PgUp</kbd> / <kbd>PgDn</kbd> | Cycle through the windows stacked in the current zone |
 | <kbd>Win</kbd> + <kbd>Alt</kbd> + <kbd>1</kbd> … <kbd>8</kbd> | Snap the focused window into zone 1–8 |
 | <kbd>Win</kbd> + <kbd>Alt</kbd> + <kbd>L</kbd> | Switch to the next layout on the active monitor and re-snap its windows |
-| <kbd>Win</kbd> + <kbd>Alt</kbd> + <kbd>Shift</kbd> + <kbd>←</kbd> <kbd>→</kbd> <kbd>↑</kbd> <kbd>↓</kbd> | Grow the selected zone's edge |
-| <kbd>Win</kbd> + <kbd>Alt</kbd> + <kbd>Ctrl</kbd> + <kbd>Shift</kbd> + <kbd>←</kbd> <kbd>→</kbd> <kbd>↑</kbd> <kbd>↓</kbd> | Shrink the selected zone's edge |
+| Drag an edge of a tiled window | Resize its zone; the neighboring zones follow |
+| <kbd>Win</kbd> + <kbd>Alt</kbd> + <kbd>S</kbd> | Choose a window of the current stack from a list |
+| <kbd>Win</kbd> + <kbd>Alt</kbd> + <kbd>Backspace</kbd> | Go back to the previously focused tiled window |
+| <kbd>Win</kbd> + <kbd>Alt</kbd> + <kbd>Ctrl</kbd> + <kbd>←</kbd> <kbd>→</kbd> <kbd>↑</kbd> <kbd>↓</kbd> | Swap the windows of the current zone with those of the neighboring zone |
+| <kbd>Win</kbd> + <kbd>Alt</kbd> + <kbd>F</kbd> | Float the focused window, or tile it again |
+| <kbd>Win</kbd> + <kbd>Alt</kbd> + <kbd>Enter</kbd> | Toggle fullscreen for the focused window |
+| <kbd>Win</kbd> + <kbd>Alt</kbd> + <kbd>E</kbd> | Open the [layout editor](#layout-editor) |
+| <kbd>Win</kbd> + <kbd>Alt</kbd> + <kbd>Shift</kbd> + <kbd>←</kbd> <kbd>→</kbd> <kbd>↑</kbd> <kbd>↓</kbd> | Grow the selected zone's edge; hold to keep going |
+| <kbd>Win</kbd> + <kbd>Alt</kbd> + <kbd>Ctrl</kbd> + <kbd>Shift</kbd> + <kbd>←</kbd> <kbd>→</kbd> <kbd>↑</kbd> <kbd>↓</kbd> | Shrink the selected zone's edge; hold to keep going |
 | <kbd>Win</kbd> + <kbd>Alt</kbd> + <kbd>R</kbd> | Reset zone sizes on the active monitor to the layout preset |
 | <kbd>Win</kbd> + <kbd>Alt</kbd> + <kbd>Q</kbd> | Restore all hidden windows and Windows Snap, then quit |
 
@@ -115,11 +126,20 @@ If Windows cannot report the current desktop, WMStack pauses managed window acti
 | `grid_2x2` | 2x2 Grid | Four equal quadrants |
 | `uniwindow` | Uniwindow | One padded full-screen zone |
 
+### Layout editor
+
+<kbd>Win</kbd>+<kbd>Alt</kbd>+<kbd>E</kbd> or **Edit Layout** in the tray menu opens the current monitor's zones for editing:
+
+- Click a zone to split it left and right, or <kbd>Shift</kbd>+click to split it top and bottom.
+- Drag a line to move it. Lines snap to halves, thirds and quarters.
+- Right-click a zone to remove it. Its neighbors take over the space.
+- <kbd>Enter</kbd> adds the result to `wmstack.toml` as a new layout and switches to it. <kbd>Esc</kbd> cancels.
+
 ### Tray menu
 
-Right-click the tray icon for:
+Click the tray icon to pick a layout from thumbnails, or double-click it for the next layout. Right-click it for:
 
-- **Layout (Active Monitor)**: choose a layout for the monitor you are working on
+- **Layout (Active Monitor)**: choose or edit a layout for the monitor you are working on
 - **Override Windows Snap**: turn native Snap suppression on or off
 - **Start with Windows**: add or remove WMStack from `HKCU\...\Run`
 - **Open Config** / **Reload Config**
@@ -133,13 +153,15 @@ wmstack.exe [options]
 
   msg <cmd> [arg]       Send a command to the running instance over its named pipe
                         (layout <name>, snap <1..8>, cycle <prev|next|layout>,
-                         move/select/grow/shrink <left|right|up|down>, reset,
-                         float, fullscreen, reload, quit, query)
+                         move/select/swap/grow/shrink <left|right|up|down>, last,
+                         reset, float, fullscreen, reload, quit, query, subscribe)
   --config <path>       Load a specific wmstack.toml
   --keep-windows-snap   Do not disable native Windows Snap / Win+Arrows
   --version, -v         Print the version and exit
   --help,    -h         Print help (including the config path in use) and exit
 ```
+
+`query` prints the monitors, layouts, zones and active windows as one line of JSON. `subscribe` prints that line right away and again whenever something changes, until you stop it, which suits status bars. Up to 8 programs can subscribe at a time.
 
 Only one copy of WMStack runs at a time.
 
@@ -162,15 +184,24 @@ Saving the file applies it automatically. With `[general] watch_config = false`,
 default_layout        = "split_50_50"  # built-in name or a custom layout's `name`
 override_windows_snap = true           # disable Aero Snap + Win+Arrows while running
 auto_arrange          = true           # arrange existing windows on startup/layout change/reload
+auto_tile_new         = true           # tile newly opened windows
+watch_config          = true           # apply this file whenever it is saved
+remember_layouts      = true           # keep each monitor's layout and zone sizes across restarts
 virtual_desktops      = true           # separate layouts/stacks/selection per Windows desktop
 animations            = true           # spring motion; also off when Windows' "Animation effects" are off
 corner_radius         = "auto"         # border and overlay corners: "auto" (like Windows) or 0..32
 uniwindow_padding_px  = 20             # 0..400, used when [spacing].edge_padding is "0px"
 resize_step           = 0.05           # 0.01..0.25, keyboard zone resize step
 drag_modifier         = "shift"        # "shift" | "ctrl" | "alt"
+drag_without_modifier = "snap_back"    # "snap_back" | "float" | "ignore"
+stacked_windows       = "hidden"       # "hidden" | "behind" the active window
 focus_follows_mouse   = false          # hovering a window focuses it and selects its zone
 focus_follows_mouse_delay_ms = 150     # 0..2000, how long the mouse must rest on it
 ```
+
+`drag_without_modifier` decides what happens to a tiled window that you drag without the modifier key: return to its zone, float where you dropped it (short drags still snap back), or stay there while remaining in its stack.
+
+`stacked_windows = "behind"` leaves stacked windows open behind the active one, so they stay in <kbd>Alt</kbd>+<kbd>Tab</kbd> and on the taskbar. The catch: you can see them through a transparent window, or around an app that refuses to fill its zone.
 
 `virtual_desktops = true` (the default) keeps separate monitor layouts, stacks and zone selection for each desktop in memory while WMStack runs; `false` uses shared state. Switching this option with **Reload Config** restores hidden windows without activating them, clears stack memberships and resets layouts to `default_layout`. Explicit Task View transfers stay on their destination desktop: `auto_arrange` can place them in that desktop's layout; otherwise they remain floating.
 </details>
@@ -196,6 +227,40 @@ thickness_px = 2         # 1..16, scaled with the display
 color        = "accent"  # "accent" / "system" or "#RRGGBB"
 alpha        = 255       # 0..255
 ```
+</details>
+
+<details>
+<summary><b><code>[stack_indicator]</code></b></summary>
+
+```toml
+[stack_indicator]
+enabled  = true
+autohide = true    # false: stay visible on the selected zone
+style    = "pill"  # "pill" | "tabs" (click a tab to switch to its window)
+position = "left"  # "left" | "right" | "top-left" | "top-right" | "bottom-left" | "bottom-right"
+```
+
+Tabs run along the top of the zone, or along the bottom with one of the bottom positions.
+</details>
+
+<details>
+<summary><b><code>[[rules]]</code></b></summary>
+
+Place or float windows by app. Each rule needs a `process`, `class` or `title`; the rest is optional. Up to 64 rules.
+
+```toml
+[[rules]]
+process = "Code.exe"      # process / class / title, case-insensitive
+zone    = 1               # 1-based zone number
+monitor = 1               # 1-based monitor number
+layout  = "main_60_40"    # switch that monitor to this layout first
+
+[[rules]]
+title = "Calculator"
+float = true              # never tile
+```
+
+Rules apply to new windows and, with `auto_arrange`, to windows that are already open. Only new windows switch the `layout`.
 </details>
 
 <details id="keybindings">
@@ -227,8 +292,19 @@ snap_zone_5  = "Win+Alt+5"   # snap_zone_5..8 are for layouts with more than 4 z
 snap_zone_6  = "Win+Alt+6"
 snap_zone_7  = "Win+Alt+7"
 snap_zone_8  = "Win+Alt+8"
+toggle_float      = "Win+Alt+F"
+toggle_fullscreen = "Win+Alt+Enter"
+grow_left    = "Win+Alt+Shift+Left"        # also grow_right, grow_up, grow_down
+shrink_left  = "Win+Alt+Ctrl+Shift+Left"   # also shrink_right, shrink_up, shrink_down
+reset_layout = "Win+Alt+R"
+swap_left    = "Win+Alt+Ctrl+Left"         # also swap_right, swap_up, swap_down
+last_window  = "Win+Alt+Backspace"
+stack_picker = "Win+Alt+S"
+edit_layout  = "Win+Alt+E"
 quit         = "Win+Alt+Q"
 ```
+
+If you give an action the default shortcut of another one, that other action loses it.
 
 If a shortcut can't be registered as a backup hotkey because Windows or another app already uses it, WMStack shows a notification listing it. The shortcut still works, except while an administrator window is focused.
 </details>
@@ -312,15 +388,17 @@ src/
 ├── hooks.c/h   WinEvent hooks (drag/focus/destroy), low-level keyboard hook, Snap override
 ├── overlay.c/h Drag overlay, layout flash, selection border, stack indicator
 ├── motion.c/h  Spring animation clock, gliding windows
+├── panel.c/h   Stack picker and layout picker
+├── editor.c/h  Layout editor
 ├── ipc.c/h     Named-pipe commands from other processes
 └── tray.c/h    Notification-area icon, menu, autostart, toast notifications
 ```
 
 ## How it works
 
-- **Window events** (`SetWinEventHook`) report window move/resize start and end, focus changes, window destruction and cloak changes. WMStack uses them to track drags and keep stack membership consistent with Task View transfers. A periodic desktop check also catches switches when the foreground window stays the same or the desktop is empty.
-- A **low-level keyboard hook** catches your configured shortcuts before Explorer does, so <kbd>Win</kbd>+arrow keys reach WMStack instead of Windows Snap. `RegisterHotKey` is registered as a backup for when an elevated window has focus.
-- **Hidden stack windows** are hidden with `ShowWindow(SW_HIDE)` and shown again when you cycle to them on their desktop, explicitly restore them or exit WMStack. Each hidden window is also recorded on disk (handle, process ID and window class), so the next run can show them if WMStack was killed. Recovery shows a window only if its process ID and class still match, because Windows reuses window handles.
+- **Window events** (`SetWinEventHook`) report window move/resize start and end, focus changes, window destruction and cloak changes. WMStack uses them to track drags and keep stack membership consistent with Task View transfers. A registry notification reports desktop switches, also when the foreground window stays the same or the desktop is empty. A check once per second catches anything the events miss.
+- A **low-level keyboard hook** catches your configured shortcuts before Explorer does, so <kbd>Win</kbd>+arrow keys reach WMStack instead of Windows Snap. It runs on its own thread, so typing never waits for WMStack to place windows. `RegisterHotKey` is registered as a backup for when an elevated window has focus.
+- **Hidden stack windows** (unless `stacked_windows = "behind"`) are hidden with `ShowWindow(SW_HIDE)` and shown again when you cycle to them on their desktop, explicitly restore them or exit WMStack. Each hidden window is also recorded on disk (handle, process ID and window class), so the next run can show them if WMStack was killed. Recovery shows a window only if its process ID and class still match, because Windows reuses window handles.
 - **Virtual desktop ownership** uses the public Windows virtual desktop API; identifying the current desktop also reads Explorer's desktop ID from the registry, using the Windows 11 global or Windows 10 session value without modifying either. This follows the PowerToys approach and does not use undocumented COM interfaces. Layouts and stacks are kept separately in memory; managed windows are never moved between desktops by WMStack.
 - **Monitor geometry** is cached and refreshed when the display or taskbar changes and when a drag starts, instead of on every 16 ms drag poll.
 - **Placement** reads `DWMWA_EXTENDED_FRAME_BOUNDS` to account for invisible window borders, so windows fit their zones exactly on any DPI.

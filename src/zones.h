@@ -81,6 +81,7 @@ size_t zones_get_monitor_slot_count(void);
 MonitorZones *zones_get_monitor_at(size_t index);
 size_t zones_get_connected_monitor_count(void);
 size_t zones_get_layout_count(void);
+size_t zones_get_layout_zones(LayoutId layout, Zone out[MAX_ZONES_PER_LAYOUT]); // As defined, without resizing
 
 const wchar_t *zones_layout_name(LayoutId layout);
 LayoutId zones_get_layout(HMONITOR hmon);
@@ -96,6 +97,23 @@ void zones_toggle_float(HWND hwnd);
 void zones_toggle_fullscreen(HWND hwnd);
 bool zones_resize_zone(HMONITOR hmon, int dx, int dy, bool grow);
 void zones_reset_layout(HMONITOR hmon);
+
+// Moves a dividing line and every zone edge on it. Returns false if nothing could move.
+bool zones_move_split(Zone *zones, size_t count, bool horizontal, double line, double delta, bool *changed);
+
+// Resizing a tiled window with the mouse: its neighbors follow while it is dragged
+constexpr unsigned EDGE_LEFT = 1, EDGE_TOP = 2, EDGE_RIGHT = 4, EDGE_BOTTOM = 8;
+void zones_begin_edge_drag(HWND hwnd);
+bool zones_drag_edges(HWND hwnd, unsigned edges, RECT frame); // `frame`: visible bounds of the window
+void zones_finish_edge_drag(HWND hwnd);                       // Fits the window and saves the sizes
+
+bool zones_is_floating(HWND hwnd);
+void zones_float_in_place(HWND hwnd);
+bool zones_drop_window(HMONITOR hmon, size_t zone_idx, HWND hwnd); // Like zones_add_window, also un-floats
+
+bool zones_swap_direction(int dx, int dy); // Exchange the selected zone's windows with its neighbor's
+bool zones_focus_last(void);               // Back to the previously focused tiled window
+bool zones_activate_window(HWND hwnd);     // Bring a window to the front of its stack and focus it
 bool zones_set_layout_by_name(HMONITOR hmon, const char *name);
 
 bool zones_get_selected_zone(HMONITOR *out_hmon, size_t *out_zone_idx, RECT *out_rect);

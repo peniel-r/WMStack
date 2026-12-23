@@ -1,6 +1,7 @@
 // Unit & integration tests for keyboard zone resizing, reset_layout, config resize_step, and IPC.
 #include "../src/config.h"
 #include "../src/desktops.h"
+#include "../src/editor.h"
 #include "../src/ipc.h"
 #include "../src/zones.h"
 
@@ -98,6 +99,55 @@ static void test_zone_resize_and_reset(void) {
     printf("PASS zone resize, clamping, cycle persistence, reset_layout, and layout_by_name\n");
 }
 
+static double total_area(const Zone *zones, size_t count) {
+    double area = 0.0;
+    for (size_t i = 0; i < count; i++) {
+        area += zones[i].w * zones[i].h;
+    }
+    return area;
+}
+
+static void test_layout_editing(void) {
+    Zone   z[MAX_ZONES_PER_LAYOUT] = { { .w = 1.0, .h = 1.0 } };
+    size_t n = 1;
+    CHECK(!editor_remove_zone(z, &n, 0)); // The last one stays
+    CHECK(editor_split_zone(z, &n, 0, false, 0.6) && n == 2);
+    CHECK(approx_eq(z[0].w, 0.6) && approx_eq(z[1].x, 0.6) && approx_eq(z[1].w, 0.4));
+    CHECK(editor_split_zone(z, &n, 1, true, 0.01) && n == 3); // Clamped to the smallest zone
+    CHECK(approx_eq(z[1].h, 0.10) && approx_eq(z[2].y, 0.10) && approx_eq(z[2].h, 0.90));
+    CHECK(!editor_split_zone(z, &n, 1, true, 0.05)); // Too small to split again
+    CHECK(approx_eq(total_area(z, n), 1.0));
+
+    bool changed[MAX_ZONES_PER_LAYOUT] = {};
+    CHECK(zones_move_split(z, n, true, 0.6, -0.1, changed) && changed[0] && changed[1] && changed[2]);
+    CHECK(approx_eq(z[0].w, 0.5) && approx_eq(z[1].x, 0.5) && approx_eq(z[2].w, 0.5));
+    CHECK(!zones_move_split(z, n, true, 1.0, -0.1, changed)); // Screen edge
+    CHECK(zones_move_split(z, n, true, 0.5, 5.0, changed) && approx_eq(z[0].w, 0.9));
+    CHECK(approx_eq(total_area(z, n), 1.0));
+
+    CHECK(editor_remove_zone(z, &n, 0) && n == 2); // Both neighbors take over
+    CHECK(approx_eq(z[0].x, 0.0) && approx_eq(z[0].w, 1.0) && approx_eq(z[1].w, 1.0));
+    CHECK(editor_remove_zone(z, &n, 1) && n == 1 && approx_eq(z[0].h, 1.0));
+
+    for (size_t i = 0; i < MAX_ZONES_PER_LAYOUT + 2; i++) {
+        size_t largest = 0;
+        for (size_t k = 1; k < n; k++) {
+            largest = z[k].w * z[k].h > z[largest].w * z[largest].h ? k : largest;
+        }
+        bool top_bottom = z[largest].h > z[largest].w;
+        editor_split_zone(z, &n, largest, top_bottom,
+                          top_bottom ? z[largest].y + z[largest].h / 2 : z[largest].x + z[largest].w / 2);
+    }
+    CHECK(n == MAX_ZONES_PER_LAYOUT && approx_eq(total_area(z, n), 1.0));
+
+    // A pinwheel: no neighbor fills a whole side of the middle
+    Zone   wheel[MAX_ZONES_PER_LAYOUT] = { { 0.0, 0.0, 0.7, 0.3, 0 }, { 0.7, 0.0, 0.3, 0.7, 0 }, { 0.3, 0.7, 0.7, 0.3, 0 },
+                                           { 0.0, 0.3, 0.3, 0.7, 0 }, { 0.3, 0.3, 0.4, 0.4, 0 } };
+    size_t five = 5;
+    CHECK(!editor_remove_zone(wheel, &five, 4) && five == 5);
+    puts("PASS splitting, merging and moving lines keep the layout complete");
+}
+
 static bool g_reload_called = false;
 static void test_on_reload(void) {
     g_reload_called = true;
@@ -139,6 +189,87 @@ static void run_ipc_roundtrip(int argc, const char *a2, const char *a3, int expe
     }
     CloseHandle(th);
     CHECK(ca.rc == expected_rc);
+}
+
+static HANDLE open_client_pipe(void) {
+    DWORD session = 0;
+    ProcessIdToSessionId(GetCurrentProcessId(), &session);
+    wchar_t name[64] = {};
+    swprintf(name, 64, L"\\\\.\\pipe\\wmstack-%lu", session);
+    for (int i = 0; i < 100; i++) {
+        HANDLE pipe = CreateFileW(name, GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+        if (pipe != INVALID_HANDLE_VALUE) {
+            return pipe;
+        }
+        CHECK(GetLastError() == ERROR_PIPE_BUSY); // Never "not found": there is always one listening
+        Sleep(10);
+    }
+    CHECK(!"no pipe became free");
+    return INVALID_HANDLE_VALUE;
+}
+
+// Keeps the main thread responsive until the pipe has a line, or the time is up
+static bool read_line(HANDLE pipe, char *line, size_t cap, DWORD timeout_ms) {
+    size_t used = 0;
+    for (ULONGLONG end = GetTickCount64() + timeout_ms; GetTickCount64() < end;) {
+        MSG msg = {};
+        while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+            if (msg.message == WM_WMSTACK_IPC) {
+                ipc_dispatch_request((IpcRequest *)msg.wParam, nullptr);
+            } else {
+                DispatchMessageW(&msg);
+            }
+        }
+        DWORD waiting = 0;
+        if (!PeekNamedPipe(pipe, nullptr, 0, nullptr, &waiting, nullptr)) {
+            return false;
+        }
+        while (waiting-- > 0 && used + 1 < cap) {
+            DWORD got = 0;
+            CHECK(ReadFile(pipe, line + used, 1, &got, nullptr) && got == 1);
+            if (line[used++] == '\n') {
+                line[used] = '\0';
+                return true;
+            }
+        }
+        Sleep(5);
+    }
+    return false;
+}
+
+static void test_ipc_subscribers(HMONITOR hmon) {
+    static char line[8192];
+    HANDLE idle = open_client_pipe(); // Connects and never says anything
+    run_ipc_roundtrip(3, "query", nullptr, 0);
+    CloseHandle(idle);
+    puts("PASS an idle client does not block the others");
+
+    HANDLE clients[2] = {};
+    DWORD  written    = 0;
+    const char *request = "{\"cmd\":\"subscribe\"}\n";
+    for (size_t i = 0; i < 2; i++) {
+        clients[i] = open_client_pipe();
+        CHECK(WriteFile(clients[i], request, (DWORD)strlen(request), &written, nullptr));
+        CHECK(read_line(clients[i], line, sizeof(line), 3000) && strstr(line, "\"monitors\"") != nullptr);
+    }
+    ipc_notify_change();
+    CHECK(!read_line(clients[0], line, sizeof(line), 300)); // Nothing is different
+
+    zones_set_layout(hmon, LAYOUT_COLUMNS_3);
+    zones_set_selected_zone(hmon, 2);
+    ipc_notify_change();
+    for (size_t i = 0; i < 2; i++) {
+        CHECK(read_line(clients[i], line, sizeof(line), 3000));
+        CHECK(strstr(line, "3-Column") != nullptr || strstr(line, "olumn") != nullptr);
+        CHECK(strstr(line, "\"selected\":true") != nullptr);
+    }
+    CloseHandle(clients[0]);
+    run_ipc_roundtrip(3, "query", nullptr, 0); // Ordinary requests still work next to subscribers
+    zones_set_layout(hmon, LAYOUT_GRID_2X2);
+    ipc_notify_change();
+    CHECK(read_line(clients[1], line, sizeof(line), 3000)); // Survives the other one leaving
+    CloseHandle(clients[1]);
+    puts("PASS subscribers get the state, then every change once");
 }
 
 static void test_ipc_pipe_roundtrip(void) {
@@ -183,6 +314,10 @@ static void test_ipc_pipe_roundtrip(void) {
     run_ipc_roundtrip(3, "query", nullptr, 0); // Dispatches both; the late one must not answer this
     puts("PASS a request that timed out is still safe to dispatch");
 
+    run_ipc_roundtrip(4, "swap", "sideways", 1);
+    run_ipc_roundtrip(3, "last", nullptr, 0);
+    test_ipc_subscribers(target_hmon);
+
     ipc_shutdown();
     zones_shutdown();
     printf("PASS IPC named-pipe roundtrip\n");
@@ -191,6 +326,7 @@ static void test_ipc_pipe_roundtrip(void) {
 int main(void) {
     test_config_resize_step_and_bindings();
     test_zone_resize_and_reset();
+    test_layout_editing();
     test_ipc_pipe_roundtrip();
     printf("PASS all resize and IPC tests\n");
     return 0;

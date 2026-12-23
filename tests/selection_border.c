@@ -3,6 +3,7 @@
 #include "../src/config.h"
 #include "../src/hooks.h"
 #include "../src/motion.h"
+#include "../src/panel.h"
 #include "../src/overlay.c" // The border and overlay are checked part by part
 #include "../src/zones.h"
 
@@ -128,6 +129,7 @@ static void focus(HWND hwnd) {
         AttachThreadInput(GetCurrentThreadId(), tid, FALSE);
     }
     WAIT_FOR(GetForegroundWindow() == hwnd);
+    overlay_request_sync(); // From the foreground event, which ignores windows of this process
 }
 
 static BYTE border_alpha(void) {
@@ -221,6 +223,80 @@ static void test_stack_indicator_fade(HMONITOR hmon, HWND managed) {
     }
     WAIT_FOR(!badge_visible());
     puts("PASS stack indicator holds, restarts and fades out");
+}
+
+// Expects two windows in zone 1
+static void test_tabs(WMStackConfig *cfg, HMONITOR hmon, HWND in_zone_0) {
+    const ZoneStack *z = &zones_get_monitor(hmon)->zones[1];
+    CHECK(z->count == 2);
+    cfg->stack_indicator.style = STACK_STYLE_TABS;
+    config_set_current(cfg);
+    focus(z->windows[z->active_idx]);
+    overlay_show_stack_indicator(hmon, 1);
+    CHECK(badge_visible() && g_badge_look.tab_step > 0);
+    CHECK((GetWindowLongPtrW(g_badge_hwnd, GWL_EXSTYLE) & WS_EX_TRANSPARENT) == 0);
+    for (size_t i = 0; i < 2; i++) {
+        size_t target = 1 - z->active_idx;
+        int    x      = (int)target * g_badge_look.tab_step + g_badge_look.tab_step / 2;
+        PostMessageW(g_badge_hwnd, WM_LBUTTONUP, 0, MAKELPARAM(x, 5));
+        WAIT_FOR(z->active_idx == target && GetForegroundWindow() == z->windows[target]);
+        CHECK(!IsWindowVisible(z->windows[1 - target]));
+    }
+    puts("PASS clicking a tab switches to its window");
+
+    cfg->stack_indicator.autohide = false;
+    config_set_current(cfg);
+    overlay_show_stack_indicator(hmon, 1);
+    for (ULONGLONG end = GetTickCount64() + 1500; GetTickCount64() < end;) {
+        pump();
+        CHECK(badge_visible());
+    }
+    CHECK(is_above(g_badge_hwnd, z->windows[z->active_idx]));
+    focus(in_zone_0);
+    zones_set_selected_zone(hmon, 0);
+    WAIT_FOR(!badge_visible()); // One window there, so nothing to show
+    focus(z->windows[z->active_idx]);
+    zones_set_selected_zone(hmon, 1);
+    WAIT_FOR(badge_visible());
+
+    cfg->stack_indicator.autohide = true;
+    cfg->stack_indicator.style    = STACK_STYLE_PILL;
+    config_set_current(cfg);
+    overlay_invalidate_cache();
+    WAIT_FOR(!badge_visible());
+    overlay_show_stack_indicator(hmon, 1);
+    CHECK((GetWindowLongPtrW(g_badge_hwnd, GWL_EXSTYLE) & WS_EX_TRANSPARENT) != 0);
+    puts("PASS a permanent indicator stays with the selected zone");
+}
+
+static void test_stack_picker(HMONITOR hmon) {
+    const ZoneStack *z = &zones_get_monitor(hmon)->zones[1];
+    HWND active = z->windows[z->active_idx], other = z->windows[1 - z->active_idx];
+    focus(active);
+    CHECK(!panel_show_stack(hmon, 0)); // A single window
+    CHECK(panel_show_stack(hmon, 1) && panel_is_open());
+    WAIT_FOR(GetForegroundWindow() == panel_get_hwnd());
+    PostMessageW(panel_get_hwnd(), WM_KEYDOWN, VK_ESCAPE, 0);
+    WAIT_FOR(!panel_is_open() && GetForegroundWindow() == active);
+
+    CHECK(panel_show_stack(hmon, 1));
+    PostMessageW(panel_get_hwnd(), WM_KEYDOWN, VK_RETURN, 0); // The other one is preselected
+    WAIT_FOR(!panel_is_open() && GetForegroundWindow() == other);
+    CHECK(z->windows[z->active_idx] == other && !IsWindowVisible(active));
+
+    CHECK(panel_show_stack(hmon, 1));
+    CHECK(panel_handle_action(ACTION_STACK_PICKER)); // Pressing the shortcut again moves on
+    focus(other);
+    WAIT_FOR(!panel_is_open());
+    CHECK(z->windows[z->active_idx] == other);
+    puts("PASS the stack picker switches, cancels and closes when it loses the focus");
+
+    CHECK(panel_show_layouts(hmon, (POINT){ 100, 100 }));
+    PostMessageW(panel_get_hwnd(), WM_KEYDOWN, '3', 0);
+    WAIT_FOR(!panel_is_open());
+    CHECK(zones_get_layout(hmon) == LAYOUT_MAIN_60_40_STACK);
+    zones_set_layout(hmon, LAYOUT_SPLIT_50_50);
+    puts("PASS the layout picker sets the layout");
 }
 
 static void test_painting(void) {
@@ -524,7 +600,13 @@ int main(void) {
     test_zone_overlay(hmon);
     test_autohide(&cfg, hmon, managed, other, excluded);
     test_stack_indicator_fade(hmon, managed);
-    test_window_motion(&cfg, hmon, other);
+    HWND third = create_window(MANAGED_CLASS);
+    zones_add_window(hmon, 0, third);
+    test_tabs(&cfg, hmon, third);
+    test_stack_picker(hmon);
+    DestroyWindow(third);
+    zones_on_window_destroyed(third);
+    test_window_motion(&cfg, hmon, zones_get_monitor(hmon)->zones[1].windows[zones_get_monitor(hmon)->zones[1].active_idx]);
 
     DestroyWindow(excluded);
     DestroyWindow(other);

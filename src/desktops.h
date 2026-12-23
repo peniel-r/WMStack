@@ -20,4 +20,9 @@ bool desktops_get_window_id(HWND hwnd, GUID *out);
 bool desktops_is_window_current(HWND hwnd);
 bool desktops_move_internal_window(HWND hwnd, const GUID *id);
 
+// Post `msg` to `notify` whenever Explorer records a desktop switch. Returns false while it is not
+// known where Explorer does so, which can be the case until the first switch of a session.
+bool desktops_watch(HWND notify, UINT msg);
+void desktops_unwatch(void);
+
 #endif // WMSTACK_DESKTOPS_H

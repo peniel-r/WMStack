@@ -54,7 +54,14 @@ typedef enum HotkeyAction : int {
     ACTION_SHRINK_DOWN       = 29,
     ACTION_RESET_LAYOUT      = 30,
     ACTION_QUIT              = 31,
-    ACTION_COUNT             = 32
+    ACTION_SWAP_LEFT         = 32,
+    ACTION_SWAP_RIGHT        = 33,
+    ACTION_SWAP_UP           = 34,
+    ACTION_SWAP_DOWN         = 35,
+    ACTION_LAST_WINDOW       = 36,
+    ACTION_STACK_PICKER      = 37,
+    ACTION_EDIT_LAYOUT       = 38,
+    ACTION_COUNT             = 39
 } HotkeyAction;
 
 static_assert(ACTION_SNAP_ZONE_8 - ACTION_SNAP_ZONE_1 + 1 == CONFIG_MAX_ZONES,
@@ -102,8 +109,16 @@ typedef enum StackIndicatorPos : int {
     STACK_POS_BOTTOM_LEFT  = 5,
 } StackIndicatorPos;
 
+// What happens to a tiled window that is dragged and dropped without the drag modifier
+typedef enum DragRelease : int {
+    DRAG_RELEASE_SNAP_BACK = 0,
+    DRAG_RELEASE_FLOAT     = 1,
+    DRAG_RELEASE_IGNORE    = 2,
+} DragRelease;
+
 typedef struct {
     bool                enabled;
+    bool                autohide; // Fade out after a moment; otherwise stay on the selected zone
     StackIndicatorStyle style;
     StackIndicatorPos   position;
 } ConfigStackIndicator;
@@ -163,6 +178,8 @@ typedef struct {
     LONG                  uniwindow_padding_px;
     double                resize_step;
     UINT                  drag_modifier_vk;
+    DragRelease           drag_release;
+    bool                  stack_behind; // Keep stacked windows behind the active one instead of hiding them
     bool                  focus_follows_mouse;
     UINT                  focus_follows_mouse_delay_ms;
     UINT                  overlay_flash_ms;
@@ -182,12 +199,18 @@ typedef struct {
     ConfigCustomLayout    custom_layouts[CONFIG_MAX_CUSTOM_LAYOUTS];
     size_t                rule_count;
     ConfigRule            rules[CONFIG_MAX_RULES];
+    size_t                diagnostic_count; // Unknown keys and unusable values found in the file
+    char                  diagnostics[400]; // The first few, readable
 } WMStackConfig;
 
 void config_set_defaults(WMStackConfig *cfg);
 bool config_parse_keychord(const char *str, KeyChord *out_chord);
 const char *config_action_name(HotkeyAction action); // TOML key, e.g. "cycle_layout"
 bool config_load(const wchar_t *explicit_path, WMStackConfig *out_cfg, char *err_buf, size_t err_cap);
+
+// Adds a [[layouts]] entry to the end of the config file under a new name, which is stored in
+// `layout`. The rest of the file is left alone; nothing is written if the result would not parse.
+bool config_append_layout(ConfigCustomLayout *layout, char *err_buf, size_t err_cap);
 
 const WMStackConfig *config_get(void);
 void config_set_current(const WMStackConfig *cfg);

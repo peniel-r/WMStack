@@ -23,6 +23,10 @@ void overlay_show_zones(HMONITOR hmon, int hovered_zone_idx);
 void overlay_flash_layout(HMONITOR hmon);
 void overlay_update_selection_border(void); // Refresh only; never brings back an autohidden border
 void overlay_reveal_selection_border(void); // Refresh after a WMStack action; restarts the autohide timer
+void overlay_track_selection_border(void);  // Refresh in place, without gliding: the zone follows the mouse
+void overlay_request_sync(void);            // Something may have changed; look shortly, once per burst
+COLORREF overlay_accent_color(void);
+HICON overlay_window_icon(HWND hwnd);       // Belongs to the window
 void overlay_on_focus_changed(HWND focused); // Reveal if another window took the focus, otherwise refresh
 void overlay_show_explicit_selection(void); // Also outlines an empty zone while an unmanaged window is focused
 void overlay_hide_selection_border(void);

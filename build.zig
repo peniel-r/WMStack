@@ -48,6 +48,8 @@ pub fn build(b: *std.Build) !void {
             "src/hooks.c",
             "src/tray.c",
             "src/ipc.c",
+            "src/panel.c",
+            "src/editor.c",
         },
         .flags = &.{ "-std=c23", "-O2", "-Wall", "-Wextra", "-pedantic" },
     });
@@ -139,6 +141,8 @@ pub fn build(b: *std.Build) !void {
                 "src/hooks.c",
                 "src/tray.c",
                 "src/ipc.c",
+                "src/panel.c",
+                "src/editor.c",
             },
             .flags = &.{ "-std=c23", "-Wall", "-Wextra", "-pedantic" },
         });

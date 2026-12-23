@@ -13,7 +13,11 @@
 
 #include <windows.h>
 
+// wparam: HotkeyAction. lparam: 1 if the key is being held down; call hooks_repeat_done() after it.
 constexpr UINT WM_WMSTACK_HOTKEY = WM_APP + 0x42;
+
+// Marks keystrokes sent by WMStack itself, which the keyboard hook lets through
+constexpr ULONG_PTR WMSTACK_SYNTHETIC_TAG = 0x574D5354u; // 'WMST'
 
 void hooks_disable_windows_snap(void);
 void hooks_restore_windows_snap(void);
@@ -25,6 +29,8 @@ void hooks_restore_focus_follows_mouse(void);
 
 bool hooks_init(bool override_windows_snap, UINT drag_modifier_vk);
 void hooks_shutdown(void);
+void hooks_apply_keybindings(void); // Take over the shortcuts of the current config
+void hooks_repeat_done(void);
 
 // Synchronize desktop state before managed operations; unknown identity fails closed.
 bool hooks_sync_virtual_desktop(void);

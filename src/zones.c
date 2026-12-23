@@ -241,6 +241,7 @@ static ULONGLONG g_last_desktop_reconcile = 0;
 
 static bool hidden_on_active_desktop(HWND hwnd);
 static bool just_shown_on_active_desktop(HWND hwnd);
+static ZoneStack *find_stack(MonitorZones *monitors, size_t count, HWND hwnd, size_t *out_mon, size_t *out_zone);
 static bool remove_window_from_all_zones_ex(HWND hwnd, bool focus_replacement);
 
 static bool window_on_active_desktop(HWND hwnd) {
@@ -342,7 +343,8 @@ static bool just_shown_on_active_desktop(HWND hwnd) {
     return false;
 }
 
-static bool hidden_on_active_desktop(HWND hwnd) {    DWORD pid = 0;
+static bool hidden_on_active_desktop(HWND hwnd) {
+    DWORD pid = 0;
     GetWindowThreadProcessId(hwnd, &pid);
     for (size_t i = 0; i < g_hidden_count; i++) {
         JournalEntry *entry = &g_hidden[i];
@@ -724,7 +726,18 @@ static void get_monitor_storage_key(const wchar_t *sz_device, wchar_t *out_key, 
 
 static LayoutId zones_set_layout_ex(HMONITOR hmon, LayoutId next_layout, bool save_state);
 
+// Before a window is hidden the journal must be on disk. Taking windows off it can wait: recovery
+// skips windows that are visible, so one write can cover many changes.
+constexpr UINT  JOURNAL_DELAY_MS = 400;
+static bool     g_journal_dirty  = false;
+static UINT_PTR g_journal_timer  = 0;
+
 static void journal_save(void) {
+    g_journal_dirty = false;
+    if (g_journal_timer != 0) {
+        KillTimer(nullptr, g_journal_timer);
+        g_journal_timer = 0;
+    }
     wchar_t path[MAX_PATH] = {};
     if (!journal_path(path, MAX_PATH, g_hidden_count > 0)) {
         return;
@@ -767,8 +780,32 @@ static void journal_save(void) {
               WriteFile(f, g_hidden, body, &bytes, nullptr) && bytes == body;
     CloseHandle(f);
 
-    if (!ok || !MoveFileExW(tmp, path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+    // No write-through: window handles do not outlive Windows, only this process
+    if (!ok || !MoveFileExW(tmp, path, MOVEFILE_REPLACE_EXISTING)) {
         DeleteFileW(tmp);
+    }
+}
+
+static VOID CALLBACK journal_timer_proc(
+    [[maybe_unused]] HWND hwnd,
+    [[maybe_unused]] UINT msg,
+    UINT_PTR timer_id,
+    [[maybe_unused]] DWORD tick_ms
+) {
+    KillTimer(nullptr, timer_id);
+    if (timer_id == g_journal_timer) {
+        g_journal_timer = 0;
+        journal_save();
+    }
+}
+
+static void journal_save_later(void) {
+    g_journal_dirty = true;
+    if (g_journal_timer == 0) {
+        g_journal_timer = SetTimer(nullptr, 0, JOURNAL_DELAY_MS, journal_timer_proc);
+        if (g_journal_timer == 0) {
+            journal_save();
+        }
     }
 }
 
@@ -790,7 +827,16 @@ static void hidden_track(HWND hwnd) {
     GetWindowThreadProcessId(hwnd, &pid);
     e->pid = pid;
     GetClassNameW(hwnd, e->class_name, (int)JOURNAL_CLASS_LEN);
-    journal_save();
+    g_journal_dirty = true;
+}
+
+static bool hidden_is_tracked(HWND hwnd) {
+    for (size_t i = 0; i < g_hidden_count; i++) {
+        if (g_hidden[i].hwnd == (uint64_t)(uintptr_t)hwnd) {
+            return true;
+        }
+    }
+    return false;
 }
 
 static void hidden_untrack(HWND hwnd) {
@@ -810,8 +856,67 @@ static void hidden_untrack(HWND hwnd) {
             }
             g_hidden[i] = g_hidden[--g_hidden_count];
             g_hidden_desktops[i] = g_hidden_desktops[g_hidden_count];
-            journal_save();
+            journal_save_later();
             return;
+        }
+    }
+}
+
+// While held, windows to hide are only collected, so one journal write covers all of them
+static bool   g_hide_held                = false;
+static HWND   g_hide_queue[MAX_HIDDEN]   = {};
+static size_t g_hide_queue_count         = 0;
+
+static RECT outer_rect_in_zone(HWND hwnd, HMONITOR hmon, RECT target, RECT *out_insets);
+
+static bool is_window_above(HWND upper, HWND lower) {
+    for (HWND h = GetWindow(lower, GW_HWNDPREV); h != nullptr; h = GetWindow(h, GW_HWNDPREV)) {
+        if (h == upper) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// stacked_windows = "behind": an inactive window sits right below the active one, in the same place
+static void tuck_behind_active(HWND hwnd) {
+    size_t mon_idx = 0, zone_idx = 0;
+    const ZoneStack *z = find_stack(g_monitors, g_monitor_count, hwnd, &mon_idx, &zone_idx);
+    if (z == nullptr || z->windows[z->active_idx] == hwnd || !g_monitors[mon_idx].connected ||
+        IsHungAppWindow(hwnd)) {
+        return;
+    }
+    if (!IsWindowVisible(hwnd)) {
+        ShowWindow(hwnd, SW_SHOWNA);
+        hidden_untrack(hwnd);
+    }
+    if (IsIconic(hwnd)) {
+        return;
+    }
+    if (IsZoomed(hwnd)) {
+        ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+    }
+    motion_cancel(hwnd);
+
+    HWND active = z->windows[z->active_idx];
+    RECT insets = {};
+    RECT outer  = outer_rect_in_zone(hwnd, g_monitors[mon_idx].handle,
+                                     zones_compute_pixel_rect(g_monitors[mon_idx].work_area, z->rect), &insets);
+    UINT flags  = SWP_NOACTIVATE | SWP_NOOWNERZORDER;
+    HWND after  = active;
+    if (!is_window_above(hwnd, active)) {
+        flags |= SWP_NOZORDER; // Keeps the Alt+Tab order of the windows further down
+    } else if ((GetWindowLongPtrW(active, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0 &&
+               (GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST) == 0) {
+        after = HWND_TOP; // Directly below an always-on-top window it would become one itself
+    }
+    SetWindowPos(hwnd, after, outer.left, outer.top, outer.right - outer.left, outer.bottom - outer.top, flags);
+}
+
+static void tuck_all_behind(const ZoneStack *z) {
+    for (size_t i = 0; config_get()->stack_behind && i < z->count; i++) {
+        if (i != z->active_idx && window_on_active_desktop(z->windows[i])) {
+            tuck_behind_active(z->windows[i]);
         }
     }
 }
@@ -820,9 +925,37 @@ static void stack_hide(HWND hwnd) {
     if (hwnd == nullptr || !IsWindow(hwnd) || !window_on_active_desktop(hwnd)) {
         return;
     }
+    if (config_get()->stack_behind) {
+        tuck_behind_active(hwnd);
+        return;
+    }
     // Record before hiding so the window is never hidden without a journal entry
     hidden_track(hwnd);
+    if (g_hide_held && g_hide_queue_count < MAX_HIDDEN) {
+        g_hide_queue[g_hide_queue_count++] = hwnd;
+        return;
+    }
+    if (g_journal_dirty) {
+        journal_save();
+    }
     ShowWindow(hwnd, SW_HIDE);
+}
+
+static void release_held_hides(void) {
+    g_hide_held = false;
+    if (g_hide_queue_count > 0 && g_journal_dirty) {
+        journal_save();
+    }
+    for (size_t i = 0; i < g_hide_queue_count; i++) {
+        HWND hwnd    = g_hide_queue[i];
+        ZoneStack *z = find_stack(g_monitors, g_monitor_count, hwnd, nullptr, nullptr);
+        if (z != nullptr && z->windows[z->active_idx] == hwnd) {
+            hidden_untrack(hwnd); // Became the active window in the meantime
+        } else {
+            ShowWindow(hwnd, SW_HIDE);
+        }
+    }
+    g_hide_queue_count = 0;
 }
 
 static void stack_show(HWND hwnd, int show_cmd) {
@@ -831,6 +964,12 @@ static void stack_show(HWND hwnd, int show_cmd) {
     }
     ShowWindow(hwnd, show_cmd);
     hidden_untrack(hwnd);
+    if (config_get()->stack_behind) {
+        const ZoneStack *z = find_stack(g_monitors, g_monitor_count, hwnd, nullptr, nullptr);
+        if (z != nullptr && z->windows[z->active_idx] == hwnd) {
+            tuck_all_behind(z);
+        }
+    }
 }
 
 size_t zones_recover_orphaned_windows(void) {
@@ -1698,6 +1837,14 @@ const wchar_t *zones_layout_name(LayoutId layout) {
     return g_layouts[layout].name;
 }
 
+size_t zones_get_layout_zones(LayoutId layout, Zone out[MAX_ZONES_PER_LAYOUT]) {
+    if (layout < 0 || (size_t)layout >= zones_get_layout_count()) {
+        return 0;
+    }
+    memcpy(out, g_layouts[layout].zones, g_layouts[layout].zone_count * sizeof(Zone));
+    return g_layouts[layout].zone_count;
+}
+
 LayoutId zones_get_layout(HMONITOR hmon) {
     MonitorZones *mon = zones_get_monitor(hmon);
     if (mon == nullptr) {
@@ -1706,7 +1853,8 @@ LayoutId zones_get_layout(HMONITOR hmon) {
     return mon->layout;
 }
 
-RECT zones_compute_pixel_rect(RECT work_area, Zone zone) {
+// The part of the work area that zone coordinates 0..1 span
+static RECT padded_area(RECT work_area, Zone zone) {
     const WMStackConfig *cfg = config_get();
     LONG work_w = work_area.right - work_area.left;
     LONG work_h = work_area.bottom - work_area.top;
@@ -1742,6 +1890,12 @@ RECT zones_compute_pixel_rect(RECT work_area, Zone zone) {
         inner.top    = mid;
         inner.bottom = mid;
     }
+    return inner;
+}
+
+RECT zones_compute_pixel_rect(RECT work_area, Zone zone) {
+    const WMStackConfig *cfg = config_get();
+    RECT inner = padded_area(work_area, zone);
 
     double iw = (double)(inner.right - inner.left);
     double ih = (double)(inner.bottom - inner.top);
@@ -1808,6 +1962,21 @@ static RECT measure_insets(HWND hwnd) {
     return insets;
 }
 
+// Window rectangle that makes the visible frame fill `target`
+static RECT outer_rect_in_zone(HWND hwnd, HMONITOR hmon, RECT target, RECT *out_insets) {
+    // If crossing onto a different monitor, move there first so the window receives
+    // WM_DPICHANGED and reports accurate DWM extended frame bounds for the new DPI.
+    if (MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) != hmon) {
+        motion_cancel(hwnd);
+        SetWindowPos(hwnd, HWND_TOP, target.left, target.top, target.right - target.left, target.bottom - target.top,
+                     SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+    RECT insets = measure_insets(hwnd);
+    *out_insets = insets;
+    return (RECT){ target.left - insets.left, target.top - insets.top,
+                   target.right + insets.right, target.bottom + insets.bottom };
+}
+
 bool zones_snap_window(HWND hwnd, HMONITOR hmon, Zone zone) {
     if (hwnd == nullptr || !IsWindow(hwnd) || !window_on_active_desktop(hwnd)) {
         return false;
@@ -1827,31 +1996,8 @@ bool zones_snap_window(HWND hwnd, HMONITOR hmon, Zone zone) {
         return false;
     }
 
-    RECT target = zones_compute_pixel_rect(mi.rcWork, zone);
-    LONG target_x = target.left;
-    LONG target_y = target.top;
-    LONG target_w = target.right - target.left;
-    LONG target_h = target.bottom - target.top;
-
-    // If crossing onto a different monitor, move there first so the window receives
-    // WM_DPICHANGED and reports accurate DWM extended frame bounds for the new DPI.
-    HMONITOR cur_mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
-    if (cur_mon != hmon) {
-        motion_cancel(hwnd);
-        SetWindowPos(
-            hwnd, HWND_TOP,
-            target_x, target_y, target_w, target_h,
-            SWP_NOZORDER | SWP_NOACTIVATE
-        );
-    }
-
-    RECT insets = measure_insets(hwnd);
-    RECT outer  = {
-        target_x - insets.left,
-        target_y - insets.top,
-        target_x + target_w + insets.right,
-        target_y + target_h + insets.bottom,
-    };
+    RECT insets = {};
+    RECT outer  = outer_rect_in_zone(hwnd, hmon, zones_compute_pixel_rect(mi.rcWork, zone), &insets);
 
     // Windows already animates a restore; a second motion on top would look like a stumble
     if (restored) {
@@ -1906,6 +2052,7 @@ static void resnap_active(MonitorZones *mon, size_t zone_idx, bool keep_expanded
     if (!IsWindowVisible(active)) {
         stack_show(active, SW_SHOWNA); // Keeps the minimized/maximized state
     }
+    tuck_all_behind(z);
 }
 
 static bool remove_window_from_all_zones_ex(HWND hwnd, bool focus_replacement) {
@@ -2030,6 +2177,40 @@ bool zones_add_window(HMONITOR hmon, size_t zone_idx, HWND hwnd) {
     }
     zones_set_selected_zone(mon->handle, zone_idx);
     return target_zone->count > 1;
+}
+
+bool zones_is_floating(HWND hwnd) {
+    return is_window_floating(hwnd);
+}
+
+void zones_float_in_place(HWND hwnd) {
+    HMONITOR hmon   = nullptr;
+    size_t zone_idx = 0;
+    WindowState *st = zones_find_window(hwnd, &hmon, &zone_idx, nullptr) ? get_or_create_window_state(hwnd) : nullptr;
+    if (st == nullptr) {
+        return;
+    }
+    st->last_hmon        = hmon;
+    st->last_zone_idx    = zone_idx;
+    st->has_last_zone    = true;
+    st->has_last_desktop = g_active_desktop != nullptr;
+    st->last_desktop_id  = g_active_desktop != nullptr ? g_active_desktop->id : (GUID){};
+    st->is_floating      = true;
+    st->is_fullscreen    = false;
+    remove_window_from_all_zones_ex(hwnd, false);
+}
+
+bool zones_drop_window(HMONITOR hmon, size_t zone_idx, HWND hwnd) {
+    WindowState *st = find_window_state(hwnd);
+    if (st == nullptr || !st->is_floating) {
+        return zones_add_window(hmon, zone_idx, hwnd);
+    }
+    st->is_floating = false;
+    bool stacked    = zones_add_window(hmon, zone_idx, hwnd);
+    if (!zones_find_window(hwnd, nullptr, nullptr, nullptr)) {
+        st->is_floating = true; // The zone was full, or it cannot be tiled
+    }
+    return stacked;
 }
 
 void zones_toggle_float(HWND hwnd) {
@@ -2563,6 +2744,99 @@ bool zones_find_window(
     return false;
 }
 
+// Never hides the last visible window until its replacement is actually shown
+static bool activate_stack_index(MonitorZones *mon, size_t zone_idx, size_t next_idx) {
+    ZoneStack *z = &mon->zones[zone_idx];
+    HWND current = z->windows[z->active_idx];
+    HWND next    = z->windows[next_idx];
+    if (!zones_snap_window(next, mon->handle, z->rect) || !IsWindowVisible(next)) {
+        return false;
+    }
+    z->active_idx = next_idx;
+    stack_show(next, SW_SHOWNOACTIVATE);
+    stack_focus(next);
+    if (current != next) {
+        stack_hide(current);
+    }
+    zones_set_selected_zone(mon->handle, zone_idx);
+    return true;
+}
+
+bool zones_activate_window(HWND hwnd) {
+    HMONITOR hmon   = nullptr;
+    size_t zone_idx = 0, stack_idx = 0;
+    if (!zones_find_window(hwnd, &hmon, &zone_idx, &stack_idx)) {
+        return false;
+    }
+    MonitorZones *mon = zones_get_monitor(hmon);
+    if (mon == nullptr) {
+        return false;
+    }
+    if (mon->zones[zone_idx].active_idx == stack_idx && !IsIconic(hwnd)) {
+        zones_set_selected_zone(hmon, zone_idx); // Leaves a maximized window maximized
+        return stack_focus(hwnd);
+    }
+    return activate_stack_index(mon, zone_idx, stack_idx);
+}
+
+// The last two tiled windows that had the focus
+static HWND g_focused_window  = nullptr;
+static HWND g_previous_window = nullptr;
+
+static void note_focused_window(HWND hwnd) {
+    if (hwnd != g_focused_window) {
+        g_previous_window = g_focused_window;
+        g_focused_window  = hwnd;
+    }
+}
+
+bool zones_focus_last(void) {
+    HWND fg   = GetForegroundWindow();
+    HWND root = fg != nullptr ? GetAncestor(fg, GA_ROOT) : nullptr;
+    if (!zones_find_window(root, nullptr, nullptr, nullptr)) {
+        return zones_activate_window(g_focused_window); // From a floating window back to the tiled one
+    }
+    note_focused_window(root); // Its focus event may not have arrived yet
+    if (!zones_activate_window(g_previous_window)) {
+        return false;
+    }
+    note_focused_window(g_previous_window);
+    return true;
+}
+
+bool zones_swap_direction(int dx, int dy) {
+    HMONITOR hmon   = nullptr;
+    size_t zone_idx = 0;
+    HWND fg         = GetForegroundWindow();
+    if (!zones_find_window(fg, &hmon, &zone_idx, nullptr) && !zones_get_selected_zone(&hmon, &zone_idx, nullptr)) {
+        return false;
+    }
+    MonitorZones *from = zones_get_monitor(hmon);
+    if (from == nullptr) {
+        return false;
+    }
+    MonitorZones *to = from;
+    size_t to_idx    = find_neighbor_zone(from, zone_idx, dx, dy, &to);
+    if (to == from && to_idx == zone_idx) {
+        return false;
+    }
+
+    prune_dead_windows(from, zone_idx, false);
+    prune_dead_windows(to, to_idx, false);
+    ZoneStack *a = &from->zones[zone_idx], *b = &to->zones[to_idx];
+    ZoneStack kept = *a;
+    Zone a_rect = a->rect, b_rect = b->rect;
+    *a      = *b;
+    *b      = kept;
+    a->rect = a_rect; // Only the windows trade places
+    b->rect = b_rect;
+
+    resnap_active(to, to_idx, true);
+    resnap_active(from, zone_idx, true);
+    zones_set_selected_zone(to->handle, to_idx);
+    return true;
+}
+
 bool zones_cycle_stack(HMONITOR hmon, size_t zone_idx, int delta) {
     MonitorZones *mon = zones_get_monitor(hmon);
     if (mon == nullptr || zone_idx >= mon->zone_count) {
@@ -2579,26 +2853,13 @@ bool zones_cycle_stack(HMONITOR hmon, size_t zone_idx, int delta) {
         return false;
     }
 
-    size_t old_active = z->active_idx;
-    size_t next_idx = old_active;
+    size_t next_idx = z->active_idx;
     for (size_t i = 1; i < z->count; i++) {
         next_idx = delta >= 0 ? (next_idx + 1) % z->count
                              : (next_idx == 0 ? z->count - 1 : next_idx - 1);
-        HWND next = z->windows[next_idx];
-        if (!window_on_active_desktop(next)) {
-            continue;
+        if (window_on_active_desktop(z->windows[next_idx])) {
+            return activate_stack_index(mon, zone_idx, next_idx);
         }
-        // Never hide the last visible window until its replacement is actually shown.
-        if (!zones_snap_window(next, mon->handle, z->rect) || !IsWindowVisible(next)) {
-            return false;
-        }
-        HWND current = z->windows[old_active];
-        z->active_idx = next_idx;
-        stack_show(next, SW_SHOWNOACTIVATE);
-        stack_focus(next);
-        stack_hide(current);
-        zones_set_selected_zone(mon->handle, zone_idx);
-        return true;
     }
     return false;
 }
@@ -2756,6 +3017,7 @@ void zones_arrange_existing_windows(HMONITOR target_hmon) {
     ArrangeCollectCtx ctx = { .target_hmon = target_hmon };
     EnumWindows(enum_arrange_windows_proc, (LPARAM)&ctx);
 
+    g_hide_held = true;
     for (size_t i = 0; i < ctx.count; i++) {
         HWND hwnd = ctx.windows[i];
         if (hwnd == nullptr || !IsWindow(hwnd)) {
@@ -2812,6 +3074,7 @@ void zones_arrange_existing_windows(HMONITOR target_hmon) {
             stack_hide(hwnd);
         }
     }
+    release_held_hides();
 
     if (orig_fg != nullptr && IsWindow(orig_fg) && IsWindowVisible(orig_fg)) {
         stack_focus(orig_fg);
@@ -2836,6 +3099,7 @@ static LayoutId zones_set_layout_ex(HMONITOR hmon, LayoutId next_layout, bool sa
         next_layout = LAYOUT_SPLIT_50_50;
     }
 
+    g_hide_held = true;
     size_t old_zone_count = mon->zone_count;
     apply_layout_geometry(mon, next_layout);
     size_t new_zone_count = mon->zone_count;
@@ -2927,6 +3191,7 @@ static LayoutId zones_set_layout_ex(HMONITOR hmon, LayoutId next_layout, bool sa
 
         resnap_active(mon, z_idx, !save_state);
     }
+    release_held_hides();
     mon->needs_relayout = false;
 
     // Also arrange any newly opened untracked windows on this monitor
@@ -3080,11 +3345,13 @@ bool zones_on_window_hidden(HWND hwnd) {
         return false; // Destroyed, or already shown again
     }
 
-    // WMStack only ever hides inactive stack members, so a hidden active window was hidden by its app
+    // WMStack only ever hides inactive stack members, so a hidden active window was hidden by its app.
+    // With stacked_windows = "behind" it hides nothing.
     size_t mon_idx = 0, zone_idx = 0;
     ZoneStack *z = find_stack(g_monitors, g_monitor_count, hwnd, &mon_idx, &zone_idx);
     if (z != nullptr) {
-        if (!g_desktop_ready || z->windows[z->active_idx] != hwnd) {
+        if (!g_desktop_ready || (z->windows[z->active_idx] != hwnd &&
+                                 (!config_get()->stack_behind || hidden_is_tracked(hwnd)))) {
             return false;
         }
         detach_window(hwnd, mon_idx, zone_idx);
@@ -3157,6 +3424,12 @@ bool zones_on_window_restored(HWND hwnd) {
 }
 
 void zones_on_window_destroyed(HWND hwnd) {
+    if (hwnd == g_previous_window) {
+        g_previous_window = nullptr;
+    }
+    if (hwnd == g_focused_window) {
+        g_focused_window = nullptr;
+    }
     unpark_window(hwnd);
     remove_window_from_all_zones_ex(hwnd, true);
     reconcile_desktop_windows(hwnd);
@@ -3187,6 +3460,7 @@ void zones_on_window_foreground(HWND hwnd) {
 
             for (size_t i = 0; i < z->count; i++) {
                 if (z->windows[i] == hwnd) {
+                    note_focused_window(hwnd);
                     if (z->active_idx != i) {
                         HWND prev = z->windows[z->active_idx];
                         z->active_idx = i; // First: a hidden active window means its app hid it
@@ -3237,7 +3511,8 @@ void restore_all_windows(void) {
             ShowWindow(h, SW_SHOWNOACTIVATE);
         }
     }
-    g_hidden_count = 0;
+    g_hidden_count     = 0;
+    g_hide_queue_count = 0;
     journal_save();
 }
 
@@ -3290,6 +3565,177 @@ static void record_saved_override(const MonitorZones *mon, LayoutId layout, bool
     }
 }
 
+static void remember_zone_sizes(MonitorZones *mon) {
+    mon->has_overrides[mon->layout] = true;
+    for (size_t i = 0; i < mon->zone_count; i++) {
+        mon->layout_overrides[mon->layout][i] = mon->zones[i].rect;
+    }
+    if (config_get()->remember_layouts) {
+        record_saved_override(mon, mon->layout, false);
+    }
+}
+
+bool zones_move_split(Zone *zones, size_t count, bool horizontal, double line, double delta, bool *changed) {
+    constexpr double EPS          = 1e-4;
+    constexpr double MIN_ZONE_DIM = 0.10;
+    if (line <= EPS || line >= 1.0 - EPS) {
+        return false; // The edge of the screen
+    }
+
+    bool has_before = false;
+    bool has_after  = false;
+    for (size_t i = 0; i < count; i++) {
+        double pos  = horizontal ? zones[i].x : zones[i].y;
+        double size = horizontal ? zones[i].w : zones[i].h;
+        double room = fmax(size - MIN_ZONE_DIM, 0.0);
+        if (fabs(pos + size - line) < EPS) {
+            has_before = true;
+            delta      = fmax(delta, -room);
+        } else if (fabs(pos - line) < EPS) {
+            has_after = true;
+            delta     = fmin(delta, room);
+        }
+    }
+    if (!has_before || !has_after || fabs(delta) < 1e-5) {
+        return false;
+    }
+
+    for (size_t i = 0; i < count; i++) {
+        double *pos  = horizontal ? &zones[i].x : &zones[i].y;
+        double *size = horizontal ? &zones[i].w : &zones[i].h;
+        if (fabs(*pos + *size - line) < EPS) {
+            *size += delta;
+            changed[i] = true;
+        } else if (fabs(*pos - line) < EPS) {
+            *pos  += delta;
+            *size -= delta;
+            changed[i] = true;
+        }
+    }
+    return true;
+}
+
+static bool move_monitor_split(MonitorZones *mon, bool horizontal, double line, double delta, bool *changed) {
+    Zone rects[MAX_ZONES_PER_LAYOUT] = {};
+    for (size_t i = 0; i < mon->zone_count; i++) {
+        rects[i] = mon->zones[i].rect;
+    }
+    if (!zones_move_split(rects, mon->zone_count, horizontal, line, delta, changed)) {
+        return false;
+    }
+    for (size_t i = 0; i < mon->zone_count; i++) {
+        mon->zones[i].rect = rects[i];
+    }
+    return true;
+}
+
+// The zone being resized with the mouse. Frame sizes are measured once, at the start: while windows
+// are being resized in quick succession, DWM and the window can briefly disagree.
+static struct {
+    HWND     hwnd;
+    HMONITOR hmon;
+    size_t   zone_idx;
+    bool     changed[MAX_ZONES_PER_LAYOUT];
+    RECT     insets[MAX_ZONES_PER_LAYOUT];
+} g_edge_drag = {};
+
+void zones_begin_edge_drag(HWND hwnd) {
+    g_edge_drag = (typeof(g_edge_drag)){};
+    if (!zones_find_window(hwnd, &g_edge_drag.hmon, &g_edge_drag.zone_idx, nullptr)) {
+        return;
+    }
+    g_edge_drag.hwnd  = hwnd;
+    MonitorZones *mon = zones_get_monitor(g_edge_drag.hmon);
+    for (size_t i = 0; mon != nullptr && i < mon->zone_count; i++) {
+        const ZoneStack *z = &mon->zones[i];
+        if (z->count > 0) {
+            g_edge_drag.insets[i] = measure_insets(z->windows[z->active_idx]);
+        }
+    }
+}
+
+static MonitorZones *edge_drag_monitor(HWND hwnd) {
+    HMONITOR hmon   = nullptr;
+    size_t zone_idx = 0;
+    if (hwnd == nullptr || hwnd != g_edge_drag.hwnd || !zones_find_window(hwnd, &hmon, &zone_idx, nullptr) ||
+        hmon != g_edge_drag.hmon || zone_idx != g_edge_drag.zone_idx) {
+        return nullptr;
+    }
+    return zones_get_monitor(hmon);
+}
+
+static void place_neighbor(MonitorZones *mon, size_t zone_idx, UINT extra_flags) {
+    const ZoneStack *z = &mon->zones[zone_idx];
+    HWND hwnd = z->count > 0 ? z->windows[z->active_idx] : nullptr;
+    if (hwnd == nullptr || !window_on_active_desktop(hwnd) || IsIconic(hwnd) ||
+        zones_window_overrides_zone(hwnd, mon, zone_idx)) {
+        return;
+    }
+    motion_cancel(hwnd);
+    RECT rc     = zones_compute_pixel_rect(mon->work_area, z->rect);
+    RECT insets = g_edge_drag.insets[zone_idx];
+    SetWindowPos(hwnd, nullptr, rc.left - insets.left, rc.top - insets.top,
+                 rc.right - rc.left + insets.left + insets.right, rc.bottom - rc.top + insets.top + insets.bottom,
+                 SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_NOACTIVATE | extra_flags);
+}
+
+bool zones_drag_edges(HWND hwnd, unsigned edges, RECT frame) {
+    MonitorZones *mon = edge_drag_monitor(hwnd);
+    if (mon == nullptr) {
+        return false;
+    }
+    bool changed[MAX_ZONES_PER_LAYOUT] = {};
+    bool any = false;
+    for (int e = 0; e < 4; e++) {
+        unsigned edge = 1u << e;
+        if ((edges & edge) == 0) {
+            continue;
+        }
+        Zone zone       = mon->zones[g_edge_drag.zone_idx].rect;
+        RECT area       = padded_area(mon->work_area, zone);
+        RECT now        = zones_compute_pixel_rect(mon->work_area, zone);
+        bool horizontal = edge == EDGE_LEFT || edge == EDGE_RIGHT;
+        double span     = horizontal ? area.right - area.left : area.bottom - area.top;
+        double line = 0.0;
+        LONG moved  = 0; // In pixels, so gaps and padding cancel out
+        switch (edge) {
+            case EDGE_LEFT:   line = zone.x;          moved = frame.left - now.left;     break;
+            case EDGE_RIGHT:  line = zone.x + zone.w; moved = frame.right - now.right;   break;
+            case EDGE_TOP:    line = zone.y;          moved = frame.top - now.top;       break;
+            default:          line = zone.y + zone.h; moved = frame.bottom - now.bottom; break;
+        }
+        if (moved != 0 && span > 0.0) {
+            any |= move_monitor_split(mon, horizontal, line, (double)moved / span, changed);
+        }
+    }
+    for (size_t i = 0; i < mon->zone_count; i++) {
+        g_edge_drag.changed[i] |= changed[i];
+        if (changed[i] && i != g_edge_drag.zone_idx) {
+            place_neighbor(mon, i, SWP_ASYNCWINDOWPOS); // A slow app must not hold up the drag
+        }
+    }
+    return any;
+}
+
+void zones_finish_edge_drag(HWND hwnd) {
+    MonitorZones *mon = edge_drag_monitor(hwnd);
+    if (mon != nullptr) {
+        bool any = false;
+        for (size_t i = 0; i < mon->zone_count; i++) {
+            any |= g_edge_drag.changed[i];
+            if (g_edge_drag.changed[i] && i != g_edge_drag.zone_idx) {
+                place_neighbor(mon, i, 0);
+                tuck_all_behind(&mon->zones[i]);
+            }
+        }
+        resnap_active(mon, g_edge_drag.zone_idx, true); // Also when an outer edge was pulled in
+        if (any) {
+            remember_zone_sizes(mon);
+        }
+    }
+    g_edge_drag = (typeof(g_edge_drag)){};
+}
+
 bool zones_resize_zone(HMONITOR hmon, int dx, int dy, bool grow) {
     if (!g_desktop_ready) {
         return false;
@@ -3315,8 +3761,6 @@ bool zones_resize_zone(HMONITOR hmon, int dx, int dy, bool grow) {
         }
     }
 
-    constexpr double EPS          = 1e-4;
-    constexpr double MIN_ZONE_DIM = 0.10;
     double step = config_get()->resize_step;
     if (step < 0.01 || step > 0.25) {
         step = 0.05;
@@ -3329,89 +3773,17 @@ bool zones_resize_zone(HMONITOR hmon, int dx, int dy, bool grow) {
     double line       = horizontal ? (dx > 0 ? sel.x + sel.w : sel.x)
                                    : (dy > 0 ? sel.y + sel.h : sel.y);
 
-    if (line <= EPS || line >= 1.0 - EPS) {
-        return false;
-    }
-
-    bool has_before = false;
-    bool has_after  = false;
-    for (size_t i = 0; i < mon->zone_count; i++) {
-        Zone r = mon->zones[i].rect;
-        if (horizontal) {
-            if (fabs((r.x + r.w) - line) < EPS) {
-                has_before = true;
-                if (delta < 0.0) {
-                    double min_delta = -(r.w - MIN_ZONE_DIM);
-                    if (min_delta > 0.0) min_delta = 0.0;
-                    if (delta < min_delta) delta = min_delta;
-                }
-            } else if (fabs(r.x - line) < EPS) {
-                has_after = true;
-                if (delta > 0.0) {
-                    double max_delta = r.w - MIN_ZONE_DIM;
-                    if (max_delta < 0.0) max_delta = 0.0;
-                    if (delta > max_delta) delta = max_delta;
-                }
-            }
-        } else {
-            if (fabs((r.y + r.h) - line) < EPS) {
-                has_before = true;
-                if (delta < 0.0) {
-                    double min_delta = -(r.h - MIN_ZONE_DIM);
-                    if (min_delta > 0.0) min_delta = 0.0;
-                    if (delta < min_delta) delta = min_delta;
-                }
-            } else if (fabs(r.y - line) < EPS) {
-                has_after = true;
-                if (delta > 0.0) {
-                    double max_delta = r.h - MIN_ZONE_DIM;
-                    if (max_delta < 0.0) max_delta = 0.0;
-                    if (delta > max_delta) delta = max_delta;
-                }
-            }
-        }
-    }
-
-    if (!has_before || !has_after || fabs(delta) < 1e-5) {
-        return false;
-    }
-
     bool changed[MAX_ZONES_PER_LAYOUT] = {};
-    for (size_t i = 0; i < mon->zone_count; i++) {
-        Zone *r = &mon->zones[i].rect;
-        if (horizontal) {
-            if (fabs((r->x + r->w) - line) < EPS) {
-                r->w += delta;
-                changed[i] = true;
-            } else if (fabs(r->x - line) < EPS) {
-                r->x += delta;
-                r->w -= delta;
-                changed[i] = true;
-            }
-        } else {
-            if (fabs((r->y + r->h) - line) < EPS) {
-                r->h += delta;
-                changed[i] = true;
-            } else if (fabs(r->y - line) < EPS) {
-                r->y += delta;
-                r->h -= delta;
-                changed[i] = true;
-            }
-        }
+    if (!move_monitor_split(mon, horizontal, line, delta, changed)) {
+        return false;
     }
-
-    mon->has_overrides[mon->layout] = true;
     for (size_t i = 0; i < mon->zone_count; i++) {
-        mon->layout_overrides[mon->layout][i] = mon->zones[i].rect;
         if (changed[i]) {
             prune_dead_windows(mon, i, false);
             resnap_active(mon, i, false);
         }
     }
-
-    if (config_get()->remember_layouts) {
-        record_saved_override(mon, mon->layout, false);
-    }
+    remember_zone_sizes(mon);
     return true;
 }
 

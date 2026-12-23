@@ -5,12 +5,15 @@
 #include "../src/overlay.h"
 #include "../src/zones.h"
 
+#include <dwmapi.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 static const wchar_t *CHILD_CLASS = L"WMStackEventTestChild";
 constexpr UINT WM_TEST_SHOW = WM_APP + 1; // wparam: SW_* command
+constexpr UINT WM_TEST_EVENT = WM_APP + 2; // wparam: WinEvent to raise
+constexpr UINT WM_TEST_EDGES = WM_APP + 3; // Move edges by left/top (wparam) and right/bottom (lparam)
 
 static HANDLE g_child = nullptr;
 
@@ -37,10 +40,15 @@ static void stop_child(void) {
     } \
 } while (0)
 
+static int g_hotkeys[2] = {}; // First presses and repeats
+
 static void pump(void) {
     MSG msg = {};
     while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
         TranslateMessage(&msg);
+        if (msg.message == WM_WMSTACK_HOTKEY) {
+            g_hotkeys[msg.lParam != 0]++;
+        }
         DispatchMessageW(&msg);
     }
     MsgWaitForMultipleObjectsEx(0, nullptr, 10, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
@@ -55,6 +63,20 @@ static void settle(DWORD ms) {
 static LRESULT CALLBACK child_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
     if (msg == WM_TEST_SHOW) {
         ShowWindow(hwnd, (int)wparam);
+        return 0;
+    }
+    if (msg == WM_TEST_EVENT) {
+        NotifyWinEvent((DWORD)wparam, hwnd, OBJID_WINDOW, CHILDID_SELF);
+        return 0;
+    }
+    if (msg == WM_TEST_EDGES) {
+        RECT rc = {};
+        GetWindowRect(hwnd, &rc);
+        rc.left   += (short)LOWORD(wparam);
+        rc.top    += (short)HIWORD(wparam);
+        rc.right  += (short)LOWORD(lparam);
+        rc.bottom += (short)HIWORD(lparam);
+        SetWindowPos(hwnd, nullptr, rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top, SWP_NOZORDER | SWP_NOACTIVATE);
         return 0;
     }
     return DefWindowProcW(hwnd, msg, wparam, lparam);
@@ -101,6 +123,15 @@ static bool border_visible(void) {
     return false;
 }
 
+// Windows gives the focus only to the process that had the last input, so send a key without meaning
+static bool try_focus(HWND hwnd) {
+    INPUT keys[2] = { { .type = INPUT_KEYBOARD, .ki = { .wVk = 0xFF } },
+                      { .type = INPUT_KEYBOARD, .ki = { .wVk = 0xFF, .dwFlags = KEYEVENTF_KEYUP } } };
+    SendInput(2, keys, sizeof(INPUT));
+    SetForegroundWindow(hwnd);
+    return GetForegroundWindow() == hwnd;
+}
+
 static void focus(HWND hwnd) {
     HWND  fg  = GetForegroundWindow();
     DWORD tid = (fg != nullptr) ? GetWindowThreadProcessId(fg, nullptr) : 0;
@@ -109,7 +140,204 @@ static void focus(HWND hwnd) {
     if (attached) {
         AttachThreadInput(GetCurrentThreadId(), tid, FALSE);
     }
-    WAIT_FOR(GetForegroundWindow() == hwnd);
+    WAIT_FOR(GetForegroundWindow() == hwnd || try_focus(hwnd));
+}
+
+static RECT frame_of(HWND hwnd) {
+    RECT rc = {};
+    CHECK(SUCCEEDED(DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, &rc, sizeof(rc))));
+    return rc;
+}
+
+static bool fits_zone(HWND hwnd, HMONITOR hmon, size_t zone) {
+    const MonitorZones *mon = zones_get_monitor(hmon);
+    RECT want = zones_compute_pixel_rect(mon->work_area, mon->zones[zone].rect), got = frame_of(hwnd);
+    return labs(want.left - got.left) <= 1 && labs(want.top - got.top) <= 1 &&
+           labs(want.right - got.right) <= 1 && labs(want.bottom - got.bottom) <= 1;
+}
+
+static bool in_zone(HWND hwnd, size_t zone) {
+    size_t at = 0;
+    return zones_find_window(hwnd, nullptr, &at, nullptr) && at == zone;
+}
+
+static bool above(HWND upper, HWND lower) {
+    for (HWND h = GetWindow(upper, GW_HWNDNEXT); h != nullptr; h = GetWindow(h, GW_HWNDNEXT)) {
+        if (h == lower) return true;
+    }
+    return false;
+}
+
+static void begin_drag(HWND hwnd) {
+    PostMessageW(hwnd, WM_TEST_EVENT, EVENT_SYSTEM_MOVESIZESTART, 0);
+    settle(100);
+}
+
+static void end_drag(HWND hwnd) {
+    PostMessageW(hwnd, WM_TEST_EVENT, EVENT_SYSTEM_MOVESIZEEND, 0);
+    settle(100);
+}
+
+static void move_edges(HWND hwnd, int left, int top, int right, int bottom) {
+    PostMessageW(hwnd, WM_TEST_EDGES, MAKELONG(left, top), MAKELONG(right, bottom));
+}
+
+// Expects `a` in zone 0 and `b` in zone 1 of a 50/50 split
+static void test_plain_drags(WMStackConfig *cfg, HMONITOR hmon, HWND a, HWND b) {
+    WAIT_FOR(fits_zone(a, hmon, 0) && fits_zone(b, hmon, 1));
+    begin_drag(a);
+    move_edges(a, 220, 90, 220, 90);
+    settle(60);
+    CHECK(!fits_zone(a, hmon, 0));
+    end_drag(a);
+    WAIT_FOR(in_zone(a, 0) && fits_zone(a, hmon, 0));
+    puts("PASS a tiled window dragged without the modifier snaps back");
+
+    cfg->drag_release = DRAG_RELEASE_FLOAT;
+    config_set_current(cfg);
+    begin_drag(a);
+    move_edges(a, 10, 5, 10, 5);
+    end_drag(a);
+    WAIT_FOR(in_zone(a, 0) && fits_zone(a, hmon, 0)); // Only nudged
+    begin_drag(a);
+    move_edges(a, 220, 90, 220, 90);
+    settle(60);
+    RECT dropped = frame_of(a);
+    end_drag(a);
+    settle(300);
+    RECT now = frame_of(a);
+    CHECK(!tiled(a) && zones_is_floating(a) && EqualRect(&dropped, &now));
+    zones_drop_window(hmon, 0, a);
+    CHECK(in_zone(a, 0) && !zones_is_floating(a));
+    WAIT_FOR(fits_zone(a, hmon, 0));
+    cfg->drag_release = DRAG_RELEASE_SNAP_BACK;
+    config_set_current(cfg);
+    puts("PASS or floats where it was dropped, until it is dropped on a zone");
+}
+
+static void test_edge_drag(HMONITOR hmon, HWND a, HWND b) {
+    const MonitorZones *mon = zones_get_monitor(hmon);
+    begin_drag(a);
+    for (int i = 0; i < 5; i++) {
+        move_edges(a, 0, 0, -30, 0);
+        settle(40);
+    }
+    WAIT_FOR(fits_zone(b, hmon, 1)); // Follows before the mouse is released
+    CHECK(mon->zones[0].rect.w < 0.499);
+    end_drag(a);
+    WAIT_FOR(fits_zone(a, hmon, 0) && fits_zone(b, hmon, 1));
+    CHECK(mon->has_overrides[LAYOUT_SPLIT_50_50]);
+    CHECK(mon->zones[0].rect.w + mon->zones[1].rect.w > 0.9999);
+
+    double before = mon->zones[0].rect.w;
+    begin_drag(a);
+    move_edges(a, 0, 0, 0, -80); // The edge of the screen is not a line between zones
+    end_drag(a);
+    WAIT_FOR(fits_zone(a, hmon, 0));
+    CHECK(mon->zones[0].rect.w == before);
+    zones_reset_layout(hmon);
+    WAIT_FOR(fits_zone(a, hmon, 0) && fits_zone(b, hmon, 1));
+    puts("PASS dragging an edge moves the split and its neighbor");
+}
+
+static void test_swap_and_last(HMONITOR hmon, HWND a, HWND b) {
+    focus(a);
+    settle(100);
+    focus(b);
+    settle(100);
+    CHECK(zones_focus_last());
+    WAIT_FOR(GetForegroundWindow() == a);
+    CHECK(zones_focus_last());
+    WAIT_FOR(GetForegroundWindow() == b);
+    puts("PASS the last window toggles between two");
+
+    focus(a);
+    settle(100);
+    CHECK(!zones_swap_direction(0, -1)); // Nothing above
+    CHECK(zones_swap_direction(1, 0));
+    CHECK(in_zone(a, 1) && in_zone(b, 0));
+    WAIT_FOR(fits_zone(a, hmon, 1) && fits_zone(b, hmon, 0));
+    size_t selected = 0;
+    CHECK(zones_get_selected_zone(nullptr, &selected, nullptr) && selected == 1); // Stays with the window
+    CHECK(zones_swap_direction(-1, 0));
+    WAIT_FOR(fits_zone(a, hmon, 0) && fits_zone(b, hmon, 1));
+    puts("PASS zones swap their windows and the selection follows");
+}
+
+static void test_stack_behind(WMStackConfig *cfg, HMONITOR hmon, HWND a, HWND b) {
+    zones_add_window(hmon, 0, b);
+    CHECK(!IsWindowVisible(a) && IsWindowVisible(b));
+    cfg->stack_behind = true;
+    config_set_current(cfg);
+    zones_apply_config(cfg, false); // Live reload brings the hidden window back
+    WAIT_FOR(IsWindowVisible(a) && above(b, a) && fits_zone(a, hmon, 0) && fits_zone(b, hmon, 0));
+    CHECK(in_zone(a, 0) && in_zone(b, 0));
+
+    focus(b);
+    CHECK(zones_cycle_stack(hmon, 0, 1));
+    WAIT_FOR(above(a, b) && IsWindowVisible(b) && fits_zone(b, hmon, 0) && GetForegroundWindow() == a);
+    settle(200);
+    CHECK(in_zone(a, 0) && in_zone(b, 0));
+    focus(b); // As from Alt+Tab or the taskbar
+    settle(200);
+    const ZoneStack *z = &zones_get_monitor(hmon)->zones[0];
+    CHECK(z->windows[z->active_idx] == b && IsWindowVisible(a) && above(b, a));
+    puts("PASS stacked windows can stay behind the active one");
+
+    PostMessageW(a, WM_TEST_SHOW, SW_HIDE, 0); // Its app hides it; WMStack did not
+    WAIT_FOR(!tiled(a));
+    PostMessageW(a, WM_TEST_SHOW, SW_SHOW, 0);
+    WAIT_FOR(tiled(a));
+
+    cfg->stack_behind = false;
+    config_set_current(cfg);
+    zones_apply_config(cfg, false);
+    CHECK(zones_find_window(b, nullptr, nullptr, nullptr));
+    CHECK(IsWindowVisible(a) != IsWindowVisible(b));
+    puts("PASS switching back hides them again");
+}
+
+static void press(WORD vk, bool down) {
+    INPUT in = { .type = INPUT_KEYBOARD, .ki = { .wVk = vk, .dwFlags = down ? 0 : KEYEVENTF_KEYUP } };
+    CHECK(SendInput(1, &in, sizeof(in)) == 1);
+}
+
+static void test_keyboard_thread(WMStackConfig *cfg) {
+    cfg->keybindings[ACTION_GROW_LEFT]  = (KeyChord){ 0, VK_F23, true };
+    cfg->keybindings[ACTION_LAST_WINDOW] = (KeyChord){ 0, VK_F22, true };
+    config_set_current(cfg);
+    hooks_apply_keybindings();
+
+    // No messages are pumped here: a busy main thread must not hold up the keyboard
+    ULONGLONG begin = GetTickCount64();
+    MSG msg = {};
+    press(VK_F22, true);
+    press(VK_F22, false);
+    while (!PeekMessageW(&msg, overlay_get_hwnd(), WM_WMSTACK_HOTKEY, WM_WMSTACK_HOTKEY, PM_REMOVE)) {
+        CHECK(GetTickCount64() - begin < 1000);
+        Sleep(1);
+    }
+    CHECK(msg.wParam == ACTION_LAST_WINDOW && msg.lParam == 0);
+    puts("PASS shortcuts are caught without help from the main thread");
+
+    memset(g_hotkeys, 0, sizeof(g_hotkeys));
+    for (int i = 0; i < 4; i++) press(VK_F22, true);
+    press(VK_F22, false);
+    settle(200);
+    CHECK(g_hotkeys[0] == 1 && g_hotkeys[1] == 0);
+    for (int i = 0; i < 4; i++) press(VK_F23, true);
+    settle(200);
+    CHECK(g_hotkeys[0] == 2 && g_hotkeys[1] == 1); // One repeat until it has been dealt with
+    hooks_repeat_done();
+    press(VK_F23, true);
+    settle(100);
+    CHECK(g_hotkeys[1] == 2);
+    press(VK_F23, false);
+    hooks_repeat_done();
+    memset(cfg->keybindings, 0, sizeof(cfg->keybindings));
+    config_set_current(cfg);
+    hooks_apply_keybindings();
+    puts("PASS only resizing repeats while the key is held, without piling up");
 }
 
 int main(int argc, char *argv[]) {
@@ -177,6 +405,14 @@ int main(int argc, char *argv[]) {
     zones_toggle_fullscreen(top);
     WAIT_FOR(border_visible());
     puts("PASS the border hides while its window is maximized or fullscreen");
+
+    zones_add_window(hmon, 1, under);
+    CHECK(IsWindowVisible(under));
+    test_plain_drags(&cfg, hmon, top, under);
+    test_edge_drag(hmon, top, under);
+    test_swap_and_last(hmon, top, under);
+    test_stack_behind(&cfg, hmon, top, under);
+    test_keyboard_thread(&cfg);
 
     hooks_shutdown();
     overlay_shutdown();

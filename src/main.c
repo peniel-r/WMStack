@@ -15,9 +15,11 @@
 
 #include "config.h"
 #include "desktops.h"
+#include "editor.h"
 #include "hooks.h"
 #include "ipc.h"
 #include "overlay.h"
+#include "panel.h"
 #include "tray.h"
 #include "zones.h"
 
@@ -135,6 +137,20 @@ static void notify_hotkey_failures(const wchar_t *failed) {
              L"These still work, except while an administrator window is focused.",
              failed);
     tray_notify(L"WMStack: some shortcuts are limited", msg, true);
+}
+
+// Settings that were ignored, so a typo does not go unnoticed. Returns false if there are none.
+static bool notify_config_problems(const WMStackConfig *cfg) {
+    if (cfg->diagnostic_count == 0) {
+        return false;
+    }
+    wchar_t msg[256] = {};
+    MultiByteToWideChar(CP_UTF8, 0, cfg->diagnostics, -1, msg, 255); // Cut off if it does not fit
+    wchar_t title[64] = {};
+    swprintf(title, 64, L"wmstack.toml: %zu setting%ls ignored", cfg->diagnostic_count,
+             cfg->diagnostic_count == 1 ? L"" : L"s");
+    tray_notify(title, msg, true);
+    return true;
 }
 
 static void config_watcher_stop(void) {
@@ -340,6 +356,7 @@ static void reload_config_live_ex(bool from_watcher) {
     }
 
     g_last_reload_failed = false;
+    panel_close(); // It may list layouts that no longer exist
     hooks_sync_virtual_desktop();
     if (was_enabled != next_cfg.virtual_desktops) {
         hooks_cancel_drag();
@@ -359,6 +376,9 @@ static void reload_config_live_ex(bool from_watcher) {
     overlay_invalidate_cache();
     overlay_reveal_selection_border();
 
+    if (notify_config_problems(&next_cfg)) {
+        return;
+    }
     if (failed[0] != L'\0') {
         notify_hotkey_failures(failed);
     } else if (!from_watcher) { // Saving the file is routine; the change itself is the feedback
@@ -374,10 +394,30 @@ static void reload_config_auto(void) {
     reload_config_live_ex(true);
 }
 
+static void on_layout_saved(HMONITOR hmon, const wchar_t *name) {
+    reload_config_live_ex(true);
+    char utf8[256] = {};
+    WideCharToMultiByte(CP_UTF8, 0, name, -1, utf8, sizeof(utf8) - 1, nullptr, nullptr);
+    if (hooks_sync_virtual_desktop() && zones_set_layout_by_name(hmon, utf8)) {
+        overlay_reveal_selection_border();
+        overlay_flash_layout(hmon);
+    }
+}
+
 static void handle_hotkey(WPARAM action_id) {
     if (!hooks_sync_virtual_desktop() && action_id != ACTION_QUIT) {
         return;
     }
+    if (editor_is_open() && action_id != ACTION_QUIT) {
+        if (action_id == ACTION_EDIT_LAYOUT) {
+            editor_close();
+        }
+        return; // The windows below are out of sight
+    }
+    if (panel_handle_action((HotkeyAction)action_id)) {
+        return;
+    }
+    panel_close();
     HWND active = GetForegroundWindow();
 
     switch ((HotkeyAction)action_id) {
@@ -536,6 +576,39 @@ static void handle_hotkey(WPARAM action_id) {
             overlay_update_selection_border();
             break;
 
+        case ACTION_SWAP_LEFT:
+            zones_swap_direction(-1, 0);
+            break;
+
+        case ACTION_SWAP_RIGHT:
+            zones_swap_direction(1, 0);
+            break;
+
+        case ACTION_SWAP_UP:
+            zones_swap_direction(0, -1);
+            break;
+
+        case ACTION_SWAP_DOWN:
+            zones_swap_direction(0, 1);
+            break;
+
+        case ACTION_LAST_WINDOW:
+            zones_focus_last();
+            break;
+
+        case ACTION_STACK_PICKER: {
+            HMONITOR hmon = nullptr;
+            size_t   idx  = 0;
+            if (zones_find_window(active, &hmon, &idx, nullptr) || zones_get_selected_zone(&hmon, &idx, nullptr)) {
+                panel_show_stack(hmon, idx);
+            }
+            return;
+        }
+
+        case ACTION_EDIT_LAYOUT:
+            editor_open(zones_get_target_monitor(active));
+            return;
+
         case ACTION_QUIT:
             PostQuitMessage(0);
             return;
@@ -562,6 +635,10 @@ static void print_help(const WMStackConfig *cfg) {
         "  Win + Alt + L       : Cycle preset & custom TOML layouts & re-snap\n"
         "  Win + Alt + F       : Toggle float for the focused window\n"
         "  Win + Alt + Enter   : Toggle fullscreen for the focused window\n"
+        "  Win + Alt + Ctrl+Arrows       : Swap windows with the neighboring zone\n"
+        "  Win + Alt + Backspace         : Back to the previously focused window\n"
+        "  Win + Alt + S       : Choose a window of the stack\n"
+        "  Win + Alt + E       : Edit the layout\n"
         "  Win + Alt + Shift+Arrows      : Grow selected zone edge\n"
         "  Win + Alt + Ctrl+Shift+Arrows : Shrink selected zone edge\n"
         "  Win + Alt + R       : Reset zone sizes to layout preset\n"
@@ -578,13 +655,21 @@ static void print_help(const WMStackConfig *cfg) {
     fflush(stdout);
 }
 
+// Output sent to a file or another program must stay there
+static bool is_redirected(DWORD std_handle) {
+    HANDLE handle = GetStdHandle(std_handle);
+    DWORD  type   = (handle != nullptr && handle != INVALID_HANDLE_VALUE) ? GetFileType(handle) : FILE_TYPE_UNKNOWN;
+    return type == FILE_TYPE_DISK || type == FILE_TYPE_PIPE;
+}
+
 int main(int argc, char *argv[]) {
     bool attached_console = false;
     if (GetConsoleWindow() == nullptr) {
+        bool keep_out = is_redirected(STD_OUTPUT_HANDLE), keep_err = is_redirected(STD_ERROR_HANDLE);
         if (AttachConsole(ATTACH_PARENT_PROCESS)) {
             FILE *dummy = nullptr;
-            freopen_s(&dummy, "CONOUT$", "w", stdout);
-            freopen_s(&dummy, "CONOUT$", "w", stderr);
+            if (!keep_out) freopen_s(&dummy, "CONOUT$", "w", stdout);
+            if (!keep_err) freopen_s(&dummy, "CONOUT$", "w", stderr);
             attached_console = true;
         }
     }
@@ -676,6 +761,7 @@ int main(int argc, char *argv[]) {
     if (!tray_init(hinst, WMSTACK_VERSION, tray_cbs)) {
         goto shutdown;
     }
+    editor_init(on_layout_saved);
     config_watcher_sync(&cfg);
 
     // Apply config & auto-arrange existing windows after internal windows are registered
@@ -706,6 +792,8 @@ int main(int argc, char *argv[]) {
         MultiByteToWideChar(CP_UTF8, 0, cfg_err, -1, werr, 256);
         werr[255] = L'\0';
         tray_notify(L"WMStack Config Warning (using defaults)", werr, true);
+    } else if (notify_config_problems(&cfg)) {
+        // Shown
     } else if (recovered > 0) {
         wchar_t msg[128] = {};
         swprintf(msg, 128, L"Showed %zu window%ls left hidden when WMStack last stopped unexpectedly.",
@@ -719,6 +807,9 @@ int main(int argc, char *argv[]) {
     while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
         if (msg.message == WM_HOTKEY || msg.message == WM_WMSTACK_HOTKEY) {
             handle_hotkey(msg.wParam);
+            if (msg.message == WM_WMSTACK_HOTKEY && msg.lParam != 0) {
+                hooks_repeat_done();
+            }
         } else if (msg.message == WM_WMSTACK_IPC) {
             ipc_dispatch_request((IpcRequest *)msg.wParam, reload_config_live);
         } else {
@@ -733,6 +824,8 @@ shutdown:
     ipc_shutdown();
     unregister_all_hotkeys();
     config_watcher_stop();
+    editor_close();
+    panel_close();
     hooks_shutdown();
     tray_shutdown();
     overlay_shutdown();

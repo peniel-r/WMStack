@@ -2,6 +2,7 @@
 #include "config.h"
 #include "desktops.h"
 #include "hooks.h"
+#include "ipc.h"
 #include "motion.h"
 #include "zones.h"
 
@@ -22,7 +23,14 @@ constexpr UINT_PTR    TIMER_BADGE_HOLD   = 103;
 constexpr UINT_PTR    TIMER_BADGE_FADE   = 104;
 constexpr UINT_PTR    TIMER_BORDER_HOLD  = 105;
 constexpr UINT_PTR    TIMER_BORDER_FADE  = 106;
-constexpr UINT        FG_SYNC_INTERVAL_MS = 80;
+constexpr UINT_PTR    TIMER_SYNC_SOON    = 107;
+constexpr UINT        SYNC_SOON_MS        = 40;
+constexpr UINT        FG_SYNC_INTERVAL_MS = 1000; // Events do the work; this only catches what they miss
+constexpr UINT        FG_SYNC_FALLBACK_MS = 150;  // While desktop switches cannot be watched
+constexpr UINT        FG_SYNC_SETTLE_MS   = 80;   // For a moment after a desktop switch
+constexpr int         SETTLE_TICKS        = 8;
+constexpr int         WATCH_RETRY_TICKS   = 14;
+constexpr UINT        WM_DESKTOP_SWITCHED = WM_APP + 0x44;
 constexpr UINT        REVEAL_HOLD_MS      = 950;
 constexpr UINT        REVEAL_FADE_TICK_MS = 16;
 constexpr double      REVEAL_FADE_MS      = 300.0;
@@ -128,8 +136,28 @@ static uint8_t    g_border_cached_a = 0;
 static HMONITOR   g_border_hmon     = nullptr;
 static BorderLook g_border_drawn    = {};
 static Glide      g_border_glide    = {};
+static bool       g_border_in_place = false; // No glide for the next update
+static bool       g_sync_pending    = false;
+static bool       g_desktops_watched = false;
+static int        g_settle_ticks     = 0;
+static int        g_watch_retry      = 0;
 static HWND     g_badge_hwnd    = nullptr;
 static bool     g_badge_visible = false;
+static bool     g_badge_hovered = false;
+
+// What the stack indicator shows, to repaint a permanent one only when needed and to know which
+// tab was clicked
+typedef struct {
+    HMONITOR hmon;
+    size_t   zone_idx;
+    size_t   count;
+    size_t   active_idx;
+    HWND     windows[MAX_STACK];
+    RECT     rc;
+    uint32_t titles; // Hash
+    int      tab_step; // Distance between tabs; 0 for the pill
+} BadgeLook;
+static BadgeLook g_badge_look = {};
 
 // Show at full opacity, hold, then fade out. Shared by the stack indicator and the autohide border.
 typedef struct {
@@ -706,6 +734,7 @@ static void restack_border(HWND insert_after) {
         stack_below(g_border_hwnds[i], insert_after);
     }
 }
+
 static HWND g_last_observed_fg = nullptr;
 static HWND g_last_focused     = nullptr; // Survives cache invalidation, so a reload is not a focus change
 
@@ -753,11 +782,10 @@ static bool is_overlay_internal_hwnd(HWND hwnd) {
 }
 
 // Returns the window the border goes directly below: the lowest visible one above the focused
-// managed window. Usually that is the bottom of the topmost band. When the focused window is not
+// window `fg`. Usually that is the bottom of the topmost band. When the focused window is not
 // on top (focus_follows_mouse does not raise it), floating and excluded windows covering it also
 // cover the border. With no managed window focused, use the bottom of the topmost band.
-static HWND find_border_insert_after(void) {
-    HWND fg          = get_foreground_root();
+static HWND find_insert_after(HWND fg) {
     bool fg_managed  = fg != nullptr && zones_find_window(fg, nullptr, nullptr, nullptr);
     HWND above_fg    = nullptr;
     HWND low_topmost = nullptr;
@@ -786,7 +814,61 @@ static HWND find_border_insert_after(void) {
     return (low_topmost != nullptr) ? low_topmost : HWND_TOPMOST;
 }
 
+static HWND find_border_insert_after(void) {
+    return find_insert_after(get_foreground_root());
+}
+
+// The stack indicator belongs to a zone, so it stays right above that zone's active window
+static HWND find_badge_insert_after(const ZoneStack *z) {
+    return find_insert_after(z->count > 0 ? z->windows[z->active_idx] : nullptr);
+}
+
+static void restack_badge(void) {
+    const MonitorZones *mon = zones_get_monitor(g_badge_look.hmon);
+    if (g_badge_visible && g_badge_hwnd != nullptr && mon != nullptr && g_badge_look.zone_idx < mon->zone_count) {
+        stack_below(g_badge_hwnd, find_badge_insert_after(&mon->zones[g_badge_look.zone_idx]));
+    }
+}
+
+// stack_indicator.autohide = false
+static void update_permanent_badge(void) {
+    const ConfigStackIndicator *cfg = &config_get()->stack_indicator;
+    if (cfg->enabled && !cfg->autohide) {
+        if (focused_window_overrides_zone()) {
+            overlay_hide_stack_badges();
+        } else {
+            overlay_show_stack_indicator_for_selected();
+        }
+    } else if (g_badge_visible && !g_badge_reveal.active && !g_badge_hovered) {
+        overlay_hide_stack_badges(); // It was permanent until the configuration changed
+    }
+}
+
+static void sync_border_with_foreground(void);
+
+static void set_sync_interval(void) {
+    UINT ms = g_settle_ticks > 0 ? FG_SYNC_SETTLE_MS : g_desktops_watched ? FG_SYNC_INTERVAL_MS : FG_SYNC_FALLBACK_MS;
+    SetTimer(g_overlay_hwnd, TIMER_FG_SYNC, ms, nullptr);
+}
+
+static void watch_desktops(void) {
+    g_desktops_watched = desktops_watch(g_overlay_hwnd, WM_DESKTOP_SWITCHED);
+    g_watch_retry      = 0;
+}
+
+static void on_sync_tick(void) {
+    if (g_settle_ticks > 0 && --g_settle_ticks == 0) {
+        set_sync_interval();
+    }
+    if (!g_desktops_watched && ++g_watch_retry >= WATCH_RETRY_TICKS) {
+        watch_desktops();
+        set_sync_interval();
+    }
+    sync_border_with_foreground();
+}
+
 static void sync_border_with_foreground(void) {
+    ipc_notify_change();
     if (!hooks_sync_virtual_desktop()) {
         return;
     }
@@ -802,10 +884,8 @@ static void sync_border_with_foreground(void) {
         if (g_border_visible) {
             restack_border(insert_after);
         }
-        if (g_badge_visible && g_badge_hwnd != nullptr) {
-            stack_below(g_badge_hwnd, insert_after);
-
-        }
+        update_permanent_badge();
+        restack_badge();
         return;
     }
 
@@ -815,6 +895,12 @@ static void sync_border_with_foreground(void) {
         zones_on_window_foreground(fg);
     }
     overlay_on_focus_changed(fg);
+}
+
+void overlay_request_sync(void) {
+    if (!g_sync_pending && g_overlay_hwnd != nullptr) {
+        g_sync_pending = SetTimer(g_overlay_hwnd, TIMER_SYNC_SOON, SYNC_SOON_MS, nullptr) != 0;
+    }
 }
 
 static LRESULT CALLBACK border_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
@@ -830,6 +916,7 @@ static LRESULT CALLBACK border_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPAR
             return 0;
 
         case WM_REFRESH_BORDER:
+            g_badge_look = (BadgeLook){}; // It uses the accent color too
             overlay_update_selection_border();
             return 0;
         default:
@@ -898,9 +985,20 @@ static LRESULT CALLBACK overlay_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPA
         case WM_ERASEBKGND:
             return 1;
 
+        case WM_DESKTOP_SWITCHED: // Explorer may still be moving windows and focus around
+            g_settle_ticks = SETTLE_TICKS;
+            set_sync_interval();
+            sync_border_with_foreground();
+            return 0;
 
         case WM_TIMER:
             if (wparam == TIMER_FG_SYNC) {
+                on_sync_tick();
+                return 0;
+            }
+            if (wparam == TIMER_SYNC_SOON) {
+                KillTimer(hwnd, TIMER_SYNC_SOON);
+                g_sync_pending = false;
                 sync_border_with_foreground();
                 return 0;
             }
@@ -926,19 +1024,8 @@ static LRESULT CALLBACK overlay_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPA
                 if (!g_badge_reveal.active) {
                     overlay_hide_stack_badges();
                 } else {
-                    BLENDFUNCTION blend = {
-                        .BlendOp             = AC_SRC_OVER,
-                        .BlendFlags          = 0,
-                        .SourceConstantAlpha = (BYTE)g_badge_reveal.alpha,
-                        .AlphaFormat         = AC_SRC_ALPHA,
-                    };
                     if (g_badge_visible && g_badge_hwnd != nullptr) {
-                        UpdateLayeredWindow(
-                            g_badge_hwnd, nullptr,
-                            nullptr, nullptr,
-                            nullptr, nullptr,
-                            0, &blend, ULW_ALPHA
-                        );
+                        set_layered_alpha(g_badge_hwnd, (BYTE)g_badge_reveal.alpha);
                     }
                 }
                 return 0;
@@ -949,6 +1036,71 @@ static LRESULT CALLBACK overlay_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPA
             break;
     }
 
+    return DefWindowProcW(hwnd, msg, wparam, lparam);
+}
+
+// Restarts the time until the stack indicator fades, or keeps it when it should stay
+static void hold_badge(void) {
+    if (g_badge_hwnd != nullptr) {
+        set_layered_alpha(g_badge_hwnd, 255);
+    }
+    if (config_get()->stack_indicator.autohide && !g_badge_hovered) {
+        reveal_start(&g_badge_reveal);
+    } else {
+        reveal_stop(&g_badge_reveal);
+    }
+}
+
+static HWND badge_tab_at(int x) {
+    if (g_badge_look.tab_step <= 0 || x < 0) {
+        return nullptr;
+    }
+    size_t i = (size_t)(x / g_badge_look.tab_step);
+    return i < g_badge_look.count ? g_badge_look.windows[i] : nullptr;
+}
+
+// Tabs take clicks; the pill lets them through to the window below
+static LRESULT CALLBACK badge_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
+    switch (msg) {
+        case WM_NCHITTEST:
+            return g_badge_look.tab_step > 0 ? HTCLIENT : HTTRANSPARENT;
+
+        case WM_MOUSEACTIVATE:
+            return MA_NOACTIVATE;
+
+        case WM_ERASEBKGND:
+            return 1;
+
+        case WM_MOUSEMOVE:
+            if (!g_badge_hovered) {
+                TRACKMOUSEEVENT track = { .cbSize = sizeof(track), .dwFlags = TME_LEAVE, .hwndTrack = hwnd };
+                g_badge_hovered = TrackMouseEvent(&track) != 0;
+                hold_badge(); // Do not fade away under the cursor
+            }
+            return 0;
+
+        case WM_MOUSELEAVE:
+            g_badge_hovered = false;
+            if (g_badge_visible) {
+                hold_badge();
+            }
+            return 0;
+
+        case WM_LBUTTONUP: {
+            HWND     target   = badge_tab_at((short)LOWORD(lparam));
+            HMONITOR hmon     = nullptr;
+            size_t   zone_idx = 0;
+            if (hooks_sync_virtual_desktop() && target != nullptr && zones_activate_window(target) &&
+                zones_find_window(target, &hmon, &zone_idx, nullptr)) {
+                overlay_reveal_selection_border();
+                overlay_show_stack_indicator(hmon, zone_idx);
+            }
+            return 0;
+        }
+
+        default:
+            break;
+    }
     return DefWindowProcW(hwnd, msg, wparam, lparam);
 }
 
@@ -1044,7 +1196,7 @@ bool overlay_init(HINSTANCE hinstance) {
     WNDCLASSEXW badge_wc = {
         .cbSize        = sizeof(WNDCLASSEXW),
         .style         = CS_HREDRAW | CS_VREDRAW,
-        .lpfnWndProc   = overlay_wnd_proc,
+        .lpfnWndProc   = badge_wnd_proc,
         .hInstance     = g_overlay_hinst,
         .hCursor       = LoadCursorW(nullptr, (LPCWSTR)IDC_ARROW),
         .lpszClassName = BADGE_CLASS_NAME,
@@ -1052,10 +1204,14 @@ bool overlay_init(HINSTANCE hinstance) {
     RegisterClassExW(&badge_wc);
 
     // Desktop reconciliation must keep running even when the optional border is unavailable.
-    return SetTimer(g_overlay_hwnd, TIMER_FG_SYNC, FG_SYNC_INTERVAL_MS, nullptr) != 0;
+    watch_desktops();
+    set_sync_interval();
+    return true;
 }
 
 void overlay_shutdown(void) {
+    desktops_unwatch();
+    g_desktops_watched = false;
     motion_shutdown(); // First: from here on, hiding is immediate
     overlay_hide();
     overlay_hide_selection_border();
@@ -1088,6 +1244,8 @@ void overlay_shutdown(void) {
     }
     if (g_overlay_hwnd != nullptr) {
         KillTimer(g_overlay_hwnd, TIMER_FG_SYNC);
+        KillTimer(g_overlay_hwnd, TIMER_SYNC_SOON);
+        g_sync_pending = false;
         zones_remove_internal_window(g_overlay_hwnd);
         DestroyWindow(g_overlay_hwnd);
         g_overlay_hwnd = nullptr;
@@ -1203,12 +1361,20 @@ void overlay_on_focus_changed(HWND focused) {
     overlay_reveal_selection_border();
 }
 
+void overlay_track_selection_border(void) {
+    g_border_in_place = true;
+    overlay_update_selection_border();
+    g_border_in_place = false;
+}
+
 void overlay_update_selection_border(void) {
+    ipc_notify_change();
     if (!hooks_sync_virtual_desktop()) {
         overlay_hide_selection_border();
         overlay_hide_stack_badges();
         return;
     }
+    update_permanent_badge();
     if (g_border_hwnds[BORDER_STRIPS - 1] == nullptr) {
         return;
     }
@@ -1257,7 +1423,7 @@ void overlay_update_selection_border(void) {
     }
 
     // Glide between zones of a monitor; appear in place otherwise
-    if (g_border_visible && g_border_hmon == hmon) {
+    if (g_border_visible && g_border_hmon == hmon && !g_border_in_place) {
         glide_to(&g_border_glide, rc);
     } else {
         g_border_glide = (Glide){ .from = rc, .to = rc, .value = rc };
@@ -1547,8 +1713,31 @@ static void fixup_text_alpha_buf(uint32_t *pixels, int stride_w, int height, REC
     }
 }
 
+COLORREF overlay_accent_color(void) {
+    return accent_rgb();
+}
+
+HICON overlay_window_icon(HWND hwnd) {
+    return get_window_small_icon(hwnd);
+}
+
+static uint32_t hash_titles(const ZoneStack *z) {
+    uint32_t hash = 2166136261u;
+    for (size_t i = 0; i < z->count; i++) {
+        wchar_t title[64] = {};
+        GetWindowTextW(z->windows[i], title, 64);
+        for (const wchar_t *p = title; *p != L'\0'; p++) {
+            hash = (hash ^ *p) * 16777619u;
+        }
+        hash = (hash ^ 0xFFFFu) * 16777619u;
+    }
+    return hash;
+}
+
 void overlay_hide_stack_badges(void) {
     reveal_stop(&g_badge_reveal);
+    g_badge_look    = (BadgeLook){};
+    g_badge_hovered = false;
     if (g_badge_visible && g_badge_hwnd != nullptr) {
         ShowWindow(g_badge_hwnd, SW_HIDE);
         g_badge_visible = false;
@@ -1595,8 +1784,26 @@ void overlay_show_stack_indicator(HMONITOR hmon, size_t zone_idx) {
         return;
     }
 
+    // A permanent indicator is refreshed often; repaint it only when it looks different
+    BadgeLook look = { .hmon = hmon, .zone_idx = zone_idx, .count = z->count, .active_idx = z->active_idx,
+                       .rc = zr, .titles = hash_titles(z), .tab_step = g_badge_look.tab_step };
+    memcpy(look.windows, z->windows, z->count * sizeof(HWND));
+    if (g_badge_visible && look.hmon == g_badge_look.hmon && look.zone_idx == g_badge_look.zone_idx &&
+        look.count == g_badge_look.count && look.active_idx == g_badge_look.active_idx &&
+        look.titles == g_badge_look.titles && EqualRect(&look.rc, &g_badge_look.rc) &&
+        memcmp(look.windows, g_badge_look.windows, sizeof(look.windows)) == 0) {
+        restack_badge();
+        hold_badge();
+        return;
+    }
+    look.tab_step = 0;
+
+    bool     tabs  = cfg->stack_indicator.style == STACK_STYLE_TABS;
+    LONG_PTR style = GetWindowLongPtrW(badge_hwnd, GWL_EXSTYLE);
+    SetWindowLongPtrW(badge_hwnd, GWL_EXSTYLE, tabs ? style & ~(LONG_PTR)WS_EX_TRANSPARENT : style | WS_EX_TRANSPARENT);
+
     // Move onto the target monitor first so GetDpiForWindow returns its real DPI
-    HWND insert_after = find_border_insert_after();
+    HWND insert_after = find_badge_insert_after(z);
     if (!SetWindowPos(badge_hwnd, insert_after, zr.left, zr.top, 1, 1, SWP_NOACTIVATE | SWP_NOREDRAW)) {
         insert_after = HWND_TOPMOST; // See stack_below()
         SetWindowPos(badge_hwnd, insert_after, zr.left, zr.top, 1, 1, SWP_NOACTIVATE | SWP_NOREDRAW);
@@ -1677,6 +1884,8 @@ void overlay_show_stack_indicator(HMONITOR hmon, size_t zone_idx) {
                 if (tab_w < MulDiv(24, (int)dpi, 96)) {
                     tab_w = MulDiv(24, (int)dpi, 96);
                 }
+
+                look.tab_step = tab_w + gap;
 
                 int icon_sz = MulDiv(16, (int)dpi, 96);
                 int pad_x   = MulDiv(6, (int)dpi, 96);
@@ -1870,7 +2079,8 @@ void overlay_show_stack_indicator(HMONITOR hmon, size_t zone_idx) {
             ShowWindow(badge_hwnd, SW_SHOWNOACTIVATE);
             g_badge_visible = true;
         }
-        reveal_start(&g_badge_reveal);
+        g_badge_look = look;
+        hold_badge();
     } else {
         overlay_hide_stack_badges();
     }
@@ -1897,6 +2107,7 @@ void overlay_invalidate_cache(void) {
     g_cached_hmon       = nullptr;
     g_cached_hover      = -99;
     g_last_observed_fg  = nullptr;
+    g_badge_look        = (BadgeLook){};
 }
 
 void overlay_hide(void) {

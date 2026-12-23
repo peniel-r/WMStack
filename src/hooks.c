@@ -5,15 +5,16 @@
 #include "overlay.h"
 #include "zones.h"
 
+#include <dwmapi.h>
 #include <string.h>
 
 constexpr UINT      DRAG_POLL_INTERVAL_MS    = 16;
 constexpr int       STALE_RELEASE_TICK_LIMIT = 15; // ~240ms fallback if MOVESIZEEND is lost
-constexpr ULONG_PTR WMSTACK_SYNTHETIC_TAG    = 0x574D5354u; // 'WMST'
 constexpr size_t    MAX_PENDING_SHOW         = 32;
 constexpr UINT      NEW_WINDOW_DELAY_MS      = 150;
 constexpr UINT      PENDING_POLL_MS          = 30;
 constexpr UINT      MINIMIZE_SETTLE_MS       = 150; // Tells one minimized window from Show Desktop
+constexpr int       FLOAT_DISTANCE_PX        = 48;  // At 96 DPI; a shorter drag was probably a slip
 
 typedef struct {
     BOOL          arranging;
@@ -30,7 +31,20 @@ static HWINEVENTHOOK g_hook_foreground = nullptr;
 static HWINEVENTHOOK g_hook_cloak      = nullptr;
 static HWINEVENTHOOK g_hook_show       = nullptr; // Show and hide
 static HWINEVENTHOOK g_hook_minimize   = nullptr;
-static HHOOK         g_hook_keyboard   = nullptr;
+static HWINEVENTHOOK g_hook_location   = nullptr; // Only the thread of the focused window
+static DWORD         g_location_thread = 0;
+
+// The keyboard hook has its own thread: every keystroke in Windows waits for it, and the main
+// thread may be busy placing windows of slow apps.
+static HANDLE        g_kbd_thread         = nullptr;
+static DWORD         g_kbd_thread_id      = 0;
+static HANDLE        g_kbd_ready          = nullptr;
+static bool          g_kbd_installed      = false;
+static HWND          g_kbd_target         = nullptr;
+static volatile LONG g_kbd_repeat_pending = 0;
+static SRWLOCK       g_kbd_lock           = SRWLOCK_INIT; // Guards the two below
+static KeyChord      g_kbd_bindings[ACTION_COUNT] = {};
+static bool          g_kbd_override_snap  = true;
 
 typedef struct {
     HWND      hwnd;
@@ -51,6 +65,13 @@ static HWND     g_drag_hwnd      = nullptr;
 static bool     g_is_dragging    = false;
 static bool     g_saw_mouse_down = false;
 static int      g_released_ticks = 0;
+
+typedef enum { DRAG_UNDECIDED, DRAG_MOVE, DRAG_SIZE } DragKind;
+static DragKind g_drag_kind  = DRAG_UNDECIDED;
+static RECT     g_drag_start = {};
+static unsigned g_drag_edges = 0;     // Edges the user has moved while resizing
+static bool     g_drag_tiled = false; // In a zone when the drag began
+static bool     g_drag_sizes_zone = false;
 
 void hooks_disable_windows_snap(void) {
     if (InterlockedCompareExchange(&g_saved_snap.active, 1, 0) != 0) {
@@ -86,8 +107,20 @@ void hooks_restore_windows_snap(void) {
     SendNotifyMessageW(HWND_BROADCAST, WM_SETTINGCHANGE, SPI_SETWINARRANGING, 0);
 }
 
+void hooks_apply_keybindings(void) {
+    AcquireSRWLockExclusive(&g_kbd_lock);
+    memcpy(g_kbd_bindings, config_get()->keybindings, sizeof(g_kbd_bindings));
+    g_kbd_override_snap = g_override_win_snap;
+    ReleaseSRWLockExclusive(&g_kbd_lock);
+}
+
+void hooks_repeat_done(void) {
+    InterlockedExchange(&g_kbd_repeat_pending, 0);
+}
+
 void hooks_set_override_windows_snap(bool enable) {
     g_override_win_snap = enable;
+    hooks_apply_keybindings();
     if (enable) {
         hooks_disable_windows_snap();
     } else {
@@ -175,21 +208,24 @@ static void suppress_start_menu_trigger(void) {
 }
 
 static HotkeyAction match_configured_keybinding(DWORD vk, UINT active_mods) {
-    const WMStackConfig *cfg = config_get();
-
+    HotkeyAction found = ACTION_NONE;
+    AcquireSRWLockShared(&g_kbd_lock);
     // Respect --keep-windows-snap for bare Win+Arrow chords
-    if (!g_override_win_snap && active_mods == MOD_WIN &&
-        (vk == VK_LEFT || vk == VK_RIGHT || vk == VK_UP || vk == VK_DOWN)) {
-        return ACTION_NONE;
-    }
-
-    for (int i = 1; i < (int)ACTION_COUNT; i++) {
-        KeyChord kc = cfg->keybindings[i];
-        if (kc.bound && kc.vk == (UINT)vk && kc.modifiers == active_mods) {
-            return (HotkeyAction)i;
+    if (g_kbd_override_snap || active_mods != MOD_WIN ||
+        (vk != VK_LEFT && vk != VK_RIGHT && vk != VK_UP && vk != VK_DOWN)) {
+        for (int i = 1; i < (int)ACTION_COUNT && found == ACTION_NONE; i++) {
+            const KeyChord *kc = &g_kbd_bindings[i];
+            if (kc->bound && kc->vk == (UINT)vk && kc->modifiers == active_mods) {
+                found = (HotkeyAction)i;
+            }
         }
     }
-    return ACTION_NONE;
+    ReleaseSRWLockShared(&g_kbd_lock);
+    return found;
+}
+
+static bool repeats_while_held(HotkeyAction action) {
+    return action >= ACTION_GROW_LEFT && action <= ACTION_SHRINK_DOWN;
 }
 
 static LRESULT CALLBACK low_level_kbd_proc(int code, WPARAM wparam, LPARAM lparam) {
@@ -240,10 +276,11 @@ static LRESULT CALLBACK low_level_kbd_proc(int code, WPARAM wparam, LPARAM lpara
                         suppress_start_menu_trigger();
                     }
 
-                    HWND dst = overlay_get_hwnd();
-                    if (dst != nullptr) {
-                        PostMessageW(dst, WM_WMSTACK_HOTKEY, (WPARAM)action, 0);
-                    }
+                    InterlockedExchange(&g_kbd_repeat_pending, 0);
+                    PostMessageW(g_kbd_target, WM_WMSTACK_HOTKEY, (WPARAM)action, 0);
+                } else if (repeats_while_held(action) && InterlockedExchange(&g_kbd_repeat_pending, 1) == 0) {
+                    // One at a time, so nothing keeps moving after the key is released
+                    PostMessageW(g_kbd_target, WM_WMSTACK_HOTKEY, (WPARAM)action, 1);
                 }
                 return 1; // Swallow key before Explorer / Windows Snap sees it
             }
@@ -251,6 +288,47 @@ static LRESULT CALLBACK low_level_kbd_proc(int code, WPARAM wparam, LPARAM lpara
     }
 
     return CallNextHookEx(nullptr, code, wparam, lparam);
+}
+
+static DWORD WINAPI keyboard_thread_proc([[maybe_unused]] LPVOID param) {
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+    HHOOK hook = SetWindowsHookExW(WH_KEYBOARD_LL, low_level_kbd_proc, GetModuleHandleW(nullptr), 0);
+    MSG msg = {};
+    PeekMessageW(&msg, nullptr, WM_USER, WM_USER, PM_NOREMOVE); // Creates the queue WM_QUIT is posted to
+    g_kbd_installed = hook != nullptr;
+    SetEvent(g_kbd_ready);
+    if (hook == nullptr) {
+        return 1;
+    }
+    while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+    }
+    UnhookWindowsHookEx(hook);
+    return 0;
+}
+
+static void stop_keyboard_thread(void) {
+    if (g_kbd_thread != nullptr) {
+        PostThreadMessageW(g_kbd_thread_id, WM_QUIT, 0, 0);
+        WaitForSingleObject(g_kbd_thread, 2000);
+        CloseHandle(g_kbd_thread);
+        g_kbd_thread = nullptr;
+    }
+    if (g_kbd_ready != nullptr) {
+        CloseHandle(g_kbd_ready);
+        g_kbd_ready = nullptr;
+    }
+    g_kbd_installed = false;
+}
+
+static bool start_keyboard_thread(void) {
+    hooks_apply_keybindings();
+    g_kbd_target = overlay_get_hwnd();
+    g_kbd_ready  = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (g_kbd_ready == nullptr) {
+        return false;
+    }
+    g_kbd_thread = CreateThread(nullptr, 0, keyboard_thread_proc, nullptr, 0, &g_kbd_thread_id);
+    return g_kbd_thread != nullptr && WaitForSingleObject(g_kbd_ready, 5000) == WAIT_OBJECT_0 && g_kbd_installed;
 }
 
 void hooks_cancel_drag(void) {
@@ -265,6 +343,7 @@ void hooks_cancel_drag(void) {
     g_is_dragging    = false;
     g_saw_mouse_down = false;
     g_released_ticks = 0;
+    g_drag_kind      = DRAG_UNDECIDED;
 }
 
 static void stop_pending_show_tracking(void) {
@@ -393,12 +472,48 @@ static void enqueue_pending_show(HWND hwnd) {
     }
 }
 
+static bool can_be_dropped(HWND hwnd) {
+    return zones_is_manageable_window(hwnd) || zones_is_floating(hwnd);
+}
+
+// Resizing keeps the opposite edge in place; anything else is a move, also when the size changes
+// because the window arrives on a monitor with other scaling.
+static void follow_drag(void) {
+    RECT now = {};
+    if (g_drag_hwnd == nullptr || !GetWindowRect(g_drag_hwnd, &now)) {
+        return;
+    }
+    if (g_drag_kind == DRAG_UNDECIDED && !EqualRect(&now, &g_drag_start)) {
+        bool resized = now.right - now.left != g_drag_start.right - g_drag_start.left ||
+                       now.bottom - now.top != g_drag_start.bottom - g_drag_start.top;
+        bool anchored = (now.left == g_drag_start.left || now.right == g_drag_start.right) &&
+                        (now.top == g_drag_start.top || now.bottom == g_drag_start.bottom);
+        g_drag_kind = (resized && anchored) ? DRAG_SIZE : DRAG_MOVE;
+        if (g_drag_kind == DRAG_SIZE && g_drag_sizes_zone) {
+            zones_begin_edge_drag(g_drag_hwnd);
+        }
+    }
+    if (g_drag_kind != DRAG_SIZE || !g_drag_sizes_zone) {
+        return;
+    }
+
+    if (now.left != g_drag_start.left)     g_drag_edges |= EDGE_LEFT;
+    if (now.top != g_drag_start.top)       g_drag_edges |= EDGE_TOP;
+    if (now.right != g_drag_start.right)   g_drag_edges |= EDGE_RIGHT;
+    if (now.bottom != g_drag_start.bottom) g_drag_edges |= EDGE_BOTTOM;
+    RECT frame = {};
+    if (SUCCEEDED(DwmGetWindowAttribute(g_drag_hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, &frame, sizeof(frame))) &&
+        zones_drag_edges(g_drag_hwnd, g_drag_edges, frame)) {
+        overlay_track_selection_border();
+    }
+}
+
 static void update_drag_overlay(void) {
     if (!hooks_sync_virtual_desktop()) {
         return;
     }
     if (!g_is_dragging || g_drag_hwnd == nullptr || !IsWindow(g_drag_hwnd) ||
-        !zones_is_manageable_window(g_drag_hwnd)) {
+        !can_be_dropped(g_drag_hwnd)) {
         hooks_cancel_drag();
         return;
     }
@@ -414,7 +529,9 @@ static void update_drag_overlay(void) {
         }
     }
 
-    if (!is_drag_modifier_held()) {
+    follow_drag();
+
+    if (!is_drag_modifier_held() || g_drag_kind == DRAG_SIZE) {
         if (overlay_is_visible()) {
             overlay_hide();
         }
@@ -443,7 +560,7 @@ static VOID CALLBACK drag_timer_proc(
 }
 
 static void handle_movesize_start(HWND hwnd) {
-    if (!hooks_sync_virtual_desktop() || !zones_is_manageable_window(hwnd)) {
+    if (!hooks_sync_virtual_desktop() || !can_be_dropped(hwnd)) {
         return;
     }
 
@@ -458,8 +575,39 @@ static void handle_movesize_start(HWND hwnd) {
     g_saw_mouse_down = is_any_mouse_button_down();
     g_released_ticks = 0;
 
+    HMONITOR hmon     = nullptr;
+    size_t   zone_idx = 0;
+    g_drag_edges      = 0;
+    g_drag_tiled      = zones_find_window(hwnd, &hmon, &zone_idx, nullptr);
+    g_drag_sizes_zone = g_drag_tiled && !zones_window_overrides_zone(hwnd, zones_get_monitor(hmon), zone_idx);
+    GetWindowRect(hwnd, &g_drag_start);
+
     g_drag_timer_id = SetTimer(nullptr, 0, DRAG_POLL_INTERVAL_MS, drag_timer_proc);
     update_drag_overlay();
+}
+
+// A tiled window was dropped without the modifier key
+static void handle_plain_drop(HWND hwnd, RECT start) {
+    HMONITOR hmon     = nullptr;
+    size_t   zone_idx = 0;
+    DragRelease mode  = config_get()->drag_release;
+    if (mode == DRAG_RELEASE_IGNORE || !zones_find_window(hwnd, &hmon, &zone_idx, nullptr)) {
+        return;
+    }
+    MonitorZones *mon = zones_get_monitor(hmon);
+    RECT now = {};
+    if (mon == nullptr || zones_window_overrides_zone(hwnd, mon, zone_idx) || !GetWindowRect(hwnd, &now)) {
+        return;
+    }
+    LONG dx    = now.left - start.left, dy = now.top - start.top;
+    LONG limit = MulDiv(FLOAT_DISTANCE_PX, (int)GetDpiForWindow(hwnd), 96);
+    if (mode == DRAG_RELEASE_FLOAT && dx * dx + dy * dy >= limit * limit) {
+        zones_float_in_place(hwnd);
+        overlay_update_selection_border();
+    } else {
+        zones_snap_window(hwnd, hmon, mon->zones[zone_idx].rect);
+        overlay_reveal_selection_border();
+    }
 }
 
 static void handle_movesize_end(HWND hwnd) {
@@ -473,20 +621,73 @@ static void handle_movesize_end(HWND hwnd) {
     POINT pt = {};
     bool have_cursor = GetCursorPos(&pt) != 0;
 
+    if (was_dragging) {
+        follow_drag(); // A quick drag can end before the first poll
+    }
+    DragKind kind   = was_dragging ? g_drag_kind : DRAG_MOVE;
+    bool     tiled  = was_dragging && g_drag_tiled;
+    bool     sized  = kind == DRAG_SIZE && g_drag_sizes_zone;
+    RECT     start  = g_drag_start;
     hooks_cancel_drag();
 
-    if (!modifier_active || !have_cursor || !zones_is_manageable_window(target)) {
+    if (sized) {
+        zones_finish_edge_drag(target);
+        overlay_reveal_selection_border();
+        return;
+    }
+    if (kind != DRAG_MOVE) {
+        return; // Resized a floating window, or only clicked the title bar
+    }
+    if (!modifier_active) {
+        if (tiled) {
+            handle_plain_drop(target, start);
+        }
+        return;
+    }
+    if (!have_cursor || !can_be_dropped(target)) {
         return;
     }
 
     HMONITOR hmon   = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
     size_t zone_idx = 0;
     if (zones_hit_test(hmon, pt, &zone_idx)) {
-        bool stacked = zones_add_window(hmon, zone_idx, target);
+        bool stacked = zones_drop_window(hmon, zone_idx, target);
         overlay_reveal_selection_border();
         if (stacked) {
             overlay_show_stack_indicator(hmon, zone_idx);
         }
+    }
+}
+
+// Maximizing, fullscreen and moving do not change the focus, so watch the focused window itself
+static VOID CALLBACK location_event_proc(
+    [[maybe_unused]] HWINEVENTHOOK hook,
+    [[maybe_unused]] DWORD event,
+    HWND hwnd,
+    LONG id_object,
+    [[maybe_unused]] LONG id_child,
+    [[maybe_unused]] DWORD event_thread,
+    [[maybe_unused]] DWORD event_time_ms
+) {
+    if (id_object == OBJID_WINDOW && hwnd != nullptr && hwnd == GetForegroundWindow()) {
+        overlay_request_sync();
+    }
+}
+
+static void watch_focused_window(HWND hwnd) {
+    DWORD pid = 0;
+    DWORD tid = hwnd != nullptr ? GetWindowThreadProcessId(hwnd, &pid) : 0;
+    if (tid == g_location_thread) {
+        return;
+    }
+    if (g_hook_location != nullptr) {
+        UnhookWinEvent(g_hook_location);
+        g_hook_location = nullptr;
+    }
+    g_location_thread = tid;
+    if (tid != 0) {
+        g_hook_location = SetWinEventHook(EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE, nullptr,
+                                          location_event_proc, pid, tid, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
     }
 }
 
@@ -546,6 +747,9 @@ static VOID CALLBACK win_event_proc(
             if (ready) {
                 enqueue_pending_show(hwnd);
             }
+            if (GetAncestor(hwnd, GA_ROOT) == hwnd) {
+                overlay_request_sync(); // It may cover the border
+            }
             break;
 
         case EVENT_OBJECT_CLOAKED:
@@ -578,6 +782,8 @@ static VOID CALLBACK win_event_proc(
             break;
 
         case EVENT_SYSTEM_FOREGROUND: {
+            watch_focused_window(hwnd);
+            overlay_request_sync(); // Once the new stacking order has settled
             if (!ready) {
                 break;
             }
@@ -632,12 +838,8 @@ bool hooks_init(bool override_windows_snap, UINT drag_modifier_vk) {
         nullptr, win_event_proc, 0, 0, flags
     );
 
-    g_hook_keyboard = SetWindowsHookExW(
-        WH_KEYBOARD_LL,
-        low_level_kbd_proc,
-        GetModuleHandleW(nullptr),
-        0
-    );
+    bool keyboard_ready = start_keyboard_thread();
+    watch_focused_window(GetForegroundWindow());
 
     if (g_hook_destroy == nullptr ||
         g_hook_movesize == nullptr ||
@@ -645,7 +847,7 @@ bool hooks_init(bool override_windows_snap, UINT drag_modifier_vk) {
         g_hook_cloak == nullptr ||
         g_hook_show == nullptr ||
         g_hook_minimize == nullptr ||
-        g_hook_keyboard == nullptr) {
+        !keyboard_ready) {
         hooks_shutdown();
         return false;
     }
@@ -664,10 +866,8 @@ void hooks_shutdown(void) {
     hooks_restore_windows_snap();
     hooks_restore_focus_follows_mouse();
 
-    if (g_hook_keyboard != nullptr) {
-        UnhookWindowsHookEx(g_hook_keyboard);
-        g_hook_keyboard = nullptr;
-    }
+    stop_keyboard_thread();
+    watch_focused_window(nullptr);
     if (g_hook_show != nullptr) {
         UnhookWinEvent(g_hook_show);
         g_hook_show = nullptr;

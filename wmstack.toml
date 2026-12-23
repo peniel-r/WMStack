@@ -48,6 +48,18 @@ resize_step = 0.05
 #   "shift", "ctrl", or "alt"
 drag_modifier = "shift"
 
+# What happens to a tiled window that is dragged without that key:
+#   "snap_back" returns it to its zone, "float" leaves it where it was dropped and stops tiling it
+#   (short drags still snap back), "ignore" leaves it there but keeps it in its stack
+# Dragging an edge of a tiled window always resizes its zone.
+drag_without_modifier = "snap_back"
+
+# The windows of a stack that are not active:
+#   "hidden" takes them out of Alt+Tab and off the taskbar
+#   "behind" keeps them there, behind the active window. They can be seen through a transparent
+#            window, or around one that refuses to fill its zone
+stacked_windows = "hidden"
+
 # Focus the window under the mouse, without raising it, and select its zone.
 # Applies to every window, including floating and excluded ones.
 focus_follows_mouse = false
@@ -84,7 +96,8 @@ alpha = 255
 [stack_indicator]
 # Show a subtle indicator when cycling a stack or stacking a new window
 enabled  = true
-style    = "pill"        # "pill" | "tabs"
+autohide = true          # false keeps it visible on the selected zone
+style    = "pill"        # "pill" | "tabs" (click a tab to switch to its window)
 position = "left"        # "left" | "right" | "top-left" | "top-right" | "bottom-left" | "bottom-right"
 
 [keybindings]
@@ -123,6 +136,13 @@ shrink_right      = "Win+Alt+Ctrl+Shift+Right"
 shrink_up         = "Win+Alt+Ctrl+Shift+Up"
 shrink_down       = "Win+Alt+Ctrl+Shift+Down"
 reset_layout      = "Win+Alt+R"
+swap_left         = "Win+Alt+Ctrl+Left"
+swap_right        = "Win+Alt+Ctrl+Right"
+swap_up           = "Win+Alt+Ctrl+Up"
+swap_down         = "Win+Alt+Ctrl+Down"
+last_window       = "Win+Alt+Backspace"
+stack_picker      = "Win+Alt+S"
+edit_layout       = "Win+Alt+E"
 quit              = "Win+Alt+Q"
 
 [exclusions]
@@ -157,6 +177,7 @@ active_alpha    = 158
 active_border   = "accent"
 
 # Custom layouts (up to 11 entries, up to 8 zones each).
+# Win+Alt+E opens an editor that adds an entry to the end of this file.
 # Coordinates x, y, w, h are normalized 0.0..1.0; padding_px is optional (0..400).
 # Uncomment to add to the Win+Alt+L layout cycle:
 #
