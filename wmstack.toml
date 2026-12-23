@@ -5,7 +5,7 @@
 #   3. %APPDATA%\wmstack\wmstack.toml  (auto-created on first run)
 #   4. %USERPROFILE%\.config\wmstack\wmstack.toml
 #
-# Apply changes live via System Tray -> Reload Config.
+# Saving this file applies it. With watch_config = false, use Reload Config in the tray menu.
 
 [general]
 # Default layout applied to monitors on startup:

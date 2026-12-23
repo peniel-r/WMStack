@@ -13,7 +13,7 @@ static bool          g_config_ready   = false;
 
 static const char *DEFAULT_TOML_TEMPLATE =
     "# WMStack Configuration\n"
-    "# Reload live from the system tray menu -> Reload Config.\n"
+    "# Saving this file applies it. With watch_config = false, use Reload Config in the tray menu.\n"
     "\n"
     "[general]\n"
     "# Default layout for monitors on startup:\n"

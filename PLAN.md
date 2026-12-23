@@ -1,8 +1,6 @@
 # WMStack Roadmap
 
-This file lists planned features for WMStack, each with the reason for it, a design sketch based on the current code, and how to know it's done. The order is a suggestion: earlier items are small, carry little risk, or unlock later ones.
-
-Effort: **S** about a day, **M** a few days, **L** a week or more.
+Everything on this list is implemented. Sections 1–9 keep the original reason and design sketch of each feature, so they describe WMStack as it was before; where the result differs, a note says so. The [README](README.md) describes how WMStack works now.
 
 | # | Feature | Effort | Depends on |
 | --- | --- | --- | --- |
@@ -15,6 +13,10 @@ Effort: **S** about a day, **M** a few days, **L** a week or more.
 | 7 | [Resize zones from the keyboard (implemented)](#7-resize-zones-from-the-keyboard) | — | — |
 | 8 | [Command line and IPC (implemented)](#8-command-line-and-ipc) | — | — |
 | 9 | [Virtual desktop awareness (implemented)](#9-virtual-desktop-awareness) | — | — |
+| 10 | [Motion (implemented)](#10-motion) | — | — |
+| 11 | [Mouse and stacks (implemented)](#11-mouse-and-stacks) | — | — |
+| 12 | [Pickers, tray and layout editor (implemented)](#12-pickers-tray-and-layout-editor) | — | — |
+| 13 | [Responsiveness and diagnostics (implemented)](#13-responsiveness-and-diagnostics) | — | — |
 
 ---
 
@@ -97,6 +99,8 @@ Effort: **S** about a day, **M** a few days, **L** a week or more.
 
 ## 6. Stack indicator
 
+**Differs from the sketch:** the styles are `"pill"` (default, on the left) and `"tabs"`. The indicator appears when a stack changes and then hides, unless `autohide = false` keeps it on the selected zone. Tabs can be clicked.
+
 **Why:** Hidden windows are out of sight, out of mind: nothing tells you a zone holds five windows.
 
 **Design**
@@ -147,7 +151,7 @@ Effort: **S** about a day, **M** a few days, **L** a week or more.
   ```
 - When `wmstack.exe msg ...` finds a running instance (the single-instance mutex already exists), it connects as a client, prints the reply and exits.
 - The pipe thread posts each command to the main thread (as with `WM_WMSTACK_HOTKEY`). All zone changes stay on the main thread.
-- Later: `subscribe` mode that sends events (layout changed, focus moved) for status bars.
+- `subscribe` mode for status bars. **Implemented:** it sends the full `query` line on every change instead of separate events.
 
 **Done when:** every keyboard action can also be triggered through `wmstack msg`, `query` returns valid JSON, and the pipe rejects other users.
 
@@ -163,11 +167,54 @@ Set `virtual_desktops = false` for the shared-state behavior. Reloading a change
 
 ---
 
-## Testing still owed from the latest fixes
+## 10. Motion
 
-These were built and compiled but not tested in the running app:
+**Implemented:** windows, the selection border and the zone highlight move with spring animations paced by the Windows compositor. A window gets its final size at once and then only moves. `[general] animations` turns this off, and so does the Windows "Animation effects" setting.
+
+---
+
+## 11. Mouse and stacks
+
+**Implemented:**
+- Dragging an edge of a tiled window moves the split, using the same per-monitor overrides as #7.
+- `[general] drag_without_modifier` decides what a plain drag does: `"snap_back"` (default), `"float"` or `"ignore"`.
+- `[general] stacked_windows = "behind"` keeps inactive stack windows in Alt+Tab and on the taskbar. The default stays `"hidden"`, because windows behind the active one can show through transparent windows or around apps that refuse to fill their zone.
+- New actions: `swap_left/right/up/down` and `last_window`. Grow and shrink repeat while the keys are held.
+
+---
+
+## 12. Pickers, tray and layout editor
+
+**Implemented:**
+- `stack_picker` lists the windows of the current stack.
+- Clicking the tray icon opens a layout picker with thumbnails. The tray menu follows the dark theme.
+- `edit_layout` opens an on-screen editor. It only ever appends a `[[layouts]]` entry to `wmstack.toml`, so comments and formatting in the rest of the file are kept.
+
+---
+
+## 13. Responsiveness and diagnostics
+
+**Implemented:**
+- The keyboard hook runs on its own thread.
+- Window events and a registry notification for desktop switches replace the 80 ms poll. A check once per second remains as a fallback.
+- The hidden-window journal is written in batches, but always before a window is hidden.
+- A notification names unknown settings and unusable values in `wmstack.toml`.
+- The IPC server accepts several clients and drops those that send nothing for 2 seconds.
+
+---
+
+## Testing still owed
+
+These have not been tested by hand in the running app:
 
 - [ ] **Recovering hidden windows:** put two windows in one zone, end `wmstack.exe` in Task Manager, start it again. The hidden window should reappear with a "Showed 1 window…" notification, and `%APPDATA%\wmstack\hidden-windows.bin` should be gone.
 - [ ] **Start menu shortcut:** run `build.ps1 -Install`. A **WMStack** entry should appear in the Start menu, and `-NoShortcut` should skip it.
 - [ ] **Hotkey failure notification:** bind a shortcut that another app has already registered and check that the notification names it.
 - [ ] **Work-area refresh:** move or resize the taskbar, then drag a window with <kbd>Shift</kbd>. The zone overlay should match the new work area.
+- [ ] **Motion:** move windows quickly and change direction midway. Nothing should jump or be left in the wrong place.
+- [ ] **Edge and plain drags:** drag edges and title bars of everyday apps, including ones with a minimum size.
+- [ ] **`stacked_windows = "behind"`:** switch to a stacked window with Alt+Tab and from the taskbar.
+- [ ] **Pickers, tabs, tray and editor:** use them with the mouse and with the keyboard.
+- [ ] **Several monitors:** drag, swap and edit layouts with monitors that use different scaling, and unplug one.
+- [ ] **Administrator windows:** they should stay untiled, and the backup hotkeys should work while one has focus.
+- [ ] **Windows 10.**

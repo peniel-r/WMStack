@@ -133,6 +133,7 @@ If Windows cannot report the current desktop, WMStack pauses managed window acti
 - Click a zone to split it left and right, or <kbd>Shift</kbd>+click to split it top and bottom.
 - Drag a line to move it. Lines snap to halves, thirds and quarters.
 - Right-click a zone to remove it. Its neighbors take over the space.
+- A layout has at most 8 zones, each at least 10% of the screen wide and tall.
 - <kbd>Enter</kbd> adds the result to `wmstack.toml` as a new layout and switches to it. <kbd>Esc</kbd> cancels.
 
 ### Tray menu
@@ -377,6 +378,18 @@ zig build -Doptimize=ReleaseFast           # add -Dconsole=true for a console su
 zig build run -- --config .\wmstack.toml
 ```
 
+### Tests
+
+```powershell
+zig build test-compile    # compile every test without running it
+zig build test-desktops   # config parsing, virtual desktops, moving between monitors
+zig build test-features   # zone resizing and IPC
+zig build test-events     # minimizing, hiding, maximizing and dragging another program's windows
+zig build test-border     # selection border
+```
+
+Most tests open real windows and need the keyboard focus. Quit WMStack first, run them one at a time and leave the mouse and keyboard alone meanwhile. Checks that need a second monitor are skipped if there is only one.
+
 ### Project layout
 
 ```text
@@ -416,6 +429,18 @@ If WMStack was ended without a chance to clean up (for example from Task Manager
 </details>
 
 <details>
+<summary><b>Stacked windows are missing from Alt+Tab and the taskbar.</b></summary>
+
+By default WMStack hides the windows of a stack that are not active. Set `[general] stacked_windows = "behind"` to keep them open behind the active one, or press <kbd>Win</kbd>+<kbd>Alt</kbd>+<kbd>S</kbd> to pick one from a list.
+</details>
+
+<details>
+<summary><b>A window jumps back when I drag it.</b></summary>
+
+Tiled windows return to their zone unless you hold <kbd>Shift</kbd> (`drag_modifier`) to drop them into another one. Set `[general] drag_without_modifier = "float"` to leave them where you drop them, or press <kbd>Win</kbd>+<kbd>Alt</kbd>+<kbd>F</kbd> to float a single window.
+</details>
+
+<details>
 <summary><b>I want to keep the native Windows Snap.</b></summary>
 
 Set `override_windows_snap = false`, start WMStack with `--keep-windows-snap`, or turn off **Override Windows Snap** in the tray menu. Bare <kbd>Win</kbd>+arrow shortcuts then go to Windows instead of WMStack.
@@ -445,7 +470,8 @@ Issues and pull requests are welcome. Before opening a PR:
 
 1. Build with `-Optimize Debug` and with `-Sanitize $true` to enable UBSan checks.
 2. Make sure there are no new compiler warnings (`-Wall -Wextra -pedantic`).
-3. If you add a config option, update [`wmstack.toml`](wmstack.toml) and the defaults in `src/config.c`.
+3. Run the [tests](#tests).
+4. If you add a config option, update [`wmstack.toml`](wmstack.toml), this README, and both the defaults and `DEFAULT_TOML_TEMPLATE` in `src/config.c`.
 
 ## License
 
