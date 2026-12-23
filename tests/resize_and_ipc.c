@@ -286,6 +286,8 @@ static void test_ipc_pipe_roundtrip(void) {
     CHECK(ipc_init(GetCurrentThreadId()));
 
     run_ipc_roundtrip(3, "query", nullptr, 0);
+    run_ipc_roundtrip(3, "yasb", nullptr, 0);
+    run_ipc_roundtrip(4, "yasb", "primary", 0);
     HMONITOR target_hmon = zones_get_target_monitor(GetForegroundWindow());
     MonitorZones *tmon   = zones_get_monitor(target_hmon);
     CHECK(tmon != nullptr);
@@ -293,6 +295,12 @@ static void test_ipc_pipe_roundtrip(void) {
 
     run_ipc_roundtrip(4, "layout", "grid_2x2", 0);
     CHECK(tmon->layout == LAYOUT_GRID_2X2);
+
+    run_ipc_roundtrip(4, "select_zone", "3", 0);
+    size_t sel_z = 0;
+    CHECK(zones_get_selected_zone(nullptr, &sel_z, nullptr) && sel_z == 2);
+    run_ipc_roundtrip(4, "select_zone", "9", 1);
+    zones_set_selected_zone(target_hmon, 0);
 
     run_ipc_roundtrip(4, "grow", "right", 0);
     CHECK(approx_eq(tmon->zones[0].rect.w, 0.55));

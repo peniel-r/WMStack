@@ -37,11 +37,17 @@ try {
     $pkg = Join-Path $stage $name
     New-Item -ItemType Directory $pkg | Out-Null
     Copy-Item (Join-Path $stage 'bin/wmstack.exe') $pkg
+    if (Test-Path (Join-Path $stage 'bin/wmstackc.exe')) {
+        Copy-Item (Join-Path $stage 'bin/wmstackc.exe') $pkg
+    }
     Set-Content (Join-Path $pkg 'VERSION') $version
     foreach ($f in 'README.md', 'LICENSE') { Copy-Item $f $pkg }
-    # Example config (installed by zig build) and third-party licenses
+    # Example config (installed by zig build), third-party licenses, and optional integrations
     Copy-Item (Join-Path $stage 'wmstack.example.toml') $pkg
     Copy-Item (Join-Path $stage 'licenses') $pkg -Recurse
+    if (Test-Path (Join-Path $project 'integrations')) {
+        Copy-Item (Join-Path $project 'integrations') $pkg -Recurse
+    }
     $zip = Join-Path $OutputDir "$name.zip"
     Remove-Item $zip -ErrorAction Ignore
     Compress-Archive -Path $pkg -DestinationPath $zip

@@ -1,0 +1,43 @@
+/* Palette Preset: Dark macOS Glass (Default) */
+:root {
+  /* ── Surface & Frosted Glass Tokens (Dark macOS Glass) ── */
+  --bar-bg: rgba(18, 18, 20, 0.74);
+  --bar-border: rgba(255, 255, 255, 0.11);
+
+  --capsule-bg: rgba(255, 255, 255, 0.07);
+  --capsule-border: rgba(255, 255, 255, 0.10);
+  --hover-bg: rgba(255, 255, 255, 0.14);
+  --active-bg: rgba(255, 255, 255, 0.20);
+
+  --popup-bg: rgba(26, 26, 29, 0.92);
+  --popup-header-bg: rgba(255, 255, 255, 0.04);
+  --popup-card-bg: rgba(255, 255, 255, 0.06);
+  --popup-card-hover: rgba(255, 255, 255, 0.11);
+  --popup-border: rgba(255, 255, 255, 0.14);
+  --hairline: rgba(255, 255, 255, 0.10);
+  --input-bg: rgba(0, 0, 0, 0.32);
+
+  /* ── Strictly Monochrome Foreground Hierarchy ── */
+  --fg-primary: #ffffff;
+  --fg-secondary: rgba(255, 255, 255, 0.86);
+  --fg-muted: rgba(255, 255, 255, 0.54);
+  --fg-subtle: rgba(255, 255, 255, 0.38);
+  --fg-faint: rgba(255, 255, 255, 0.22);
+
+  /* Monochrome high-contrast active state (white pill, dark ink text) */
+  --accent: #ffffff;
+  --accent-soft: rgba(255, 255, 255, 0.85);
+  --accent-dim: rgba(255, 255, 255, 0.20);
+  --on-accent: #111113;
+
+  /* ── Typography ── */
+  --font-ui: "SF Pro Text", "Inter", "Segoe UI Variable Text", "Segoe UI";
+  --font-icon: "JetBrainsMono Nerd Font Propo", "JetBrainsMono Nerd Font";
+  --font-mono: "JetBrainsMono Nerd Font", "JetBrainsMono Nerd Font Propo", "Cascadia Mono", "Consolas";
+
+  /* ── Geometry ── */
+  --radius-item: 5px;
+  --radius-capsule: 6px;
+  --radius-card: 8px;
+  --radius-popup: 11px;
+}

@@ -32,7 +32,12 @@ void ipc_dispatch_request(IpcRequest *req, void (*on_reload)(void));
 // Something visible to subscribers may have changed. Cheap when there are none.
 void ipc_notify_change(void);
 
-// Client entry point for `wmstack.exe msg <command> [arg]`.
+// Shared helpers used by both the server and the lightweight console IPC client (wmstackc.exe).
+void ipc_get_pipe_name(wchar_t *out, size_t cap);
+size_t ipc_json_append_escaped(char *dst, size_t cap, size_t pos, const char *s);
+void ipc_build_yasb_offline_reply(char *reply, size_t cap);
+
+// Client entry point for `wmstack.exe msg <command> [arg]` and `wmstackc.exe <command> [arg]`.
 int ipc_client_main(int argc, char *argv[]);
 
 #endif // WMSTACK_IPC_H

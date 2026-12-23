@@ -1,0 +1,997 @@
+/*
+ * WMStack macOS Monochrome — YASB v2.1+ Theme (Dark Glass Preset)
+ *
+ * Designed specifically for WMStack + YASB:
+ *   - Edge-to-edge 28px docked top menu bar (reserves work area for WMStack zones)
+ *   - Strictly monochrome palette: crisp white, silver, slate, and obsidian glass
+ *   - Real-time WMStack layout, geometric zone strip, stack depth, and float/full badges
+ *   - Frosted macOS Sonoma / Sequoia popovers, sheets, Spotlight, and Control Center
+ *
+ * Switch between Dark Glass and Light Frost with:
+ *   pwsh -File ./install.ps1 -Theme Dark
+ *   pwsh -File ./install.ps1 -Theme Light
+ */
+
+:root {
+  /* ── Surface & Frosted Glass Tokens (Dark macOS Glass) ── */
+  --bar-bg: rgba(18, 18, 20, 0.74);
+  --bar-border: rgba(255, 255, 255, 0.11);
+
+  --capsule-bg: rgba(255, 255, 255, 0.07);
+  --capsule-border: rgba(255, 255, 255, 0.10);
+  --hover-bg: rgba(255, 255, 255, 0.14);
+  --active-bg: rgba(255, 255, 255, 0.20);
+
+  --popup-bg: rgba(26, 26, 29, 0.92);
+  --popup-header-bg: rgba(255, 255, 255, 0.04);
+  --popup-card-bg: rgba(255, 255, 255, 0.06);
+  --popup-card-hover: rgba(255, 255, 255, 0.11);
+  --popup-border: rgba(255, 255, 255, 0.14);
+  --hairline: rgba(255, 255, 255, 0.10);
+  --input-bg: rgba(0, 0, 0, 0.32);
+
+  /* ── Strictly Monochrome Foreground Hierarchy ── */
+  --fg-primary: #ffffff;
+  --fg-secondary: rgba(255, 255, 255, 0.86);
+  --fg-muted: rgba(255, 255, 255, 0.54);
+  --fg-subtle: rgba(255, 255, 255, 0.38);
+  --fg-faint: rgba(255, 255, 255, 0.22);
+
+  /* Monochrome high-contrast active state (white pill, dark ink text) */
+  --accent: #ffffff;
+  --accent-soft: rgba(255, 255, 255, 0.85);
+  --accent-dim: rgba(255, 255, 255, 0.20);
+  --on-accent: #111113;
+
+  /* ── Typography ── */
+  --font-ui: "SF Pro Text", "Inter", "Segoe UI Variable Text", "Segoe UI";
+  --font-icon: "JetBrainsMono Nerd Font Propo", "JetBrainsMono Nerd Font";
+  --font-mono: "JetBrainsMono Nerd Font", "JetBrainsMono Nerd Font Propo", "Cascadia Mono", "Consolas";
+
+  /* ── Geometry ── */
+  --radius-item: 5px;
+  --radius-capsule: 6px;
+  --radius-card: 8px;
+  --radius-popup: 11px;
+}
+
+/* ───────────────────────────── Base Bar Chrome ───────────────────────────── */
+
+* {
+  font-family: var(--font-ui), var(--font-icon);
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--fg-secondary);
+}
+
+.yasb-bar {
+  background-color: var(--bar-bg);
+  border-bottom: 1px solid var(--bar-border);
+  border-radius: 0;
+  padding: 0 6px;
+}
+
+.container-left,
+.container-center,
+.container-right {
+  margin: 0;
+  padding: 0;
+}
+
+.widget {
+  padding: 0;
+  margin: 0;
+}
+
+.widget .widget-container {
+  background-color: transparent;
+  border-radius: var(--radius-item);
+  padding: 0 7px;
+  margin: 3px 1px;
+  min-height: 21px;
+  max-height: 21px;
+}
+
+.widget .label {
+  color: var(--fg-secondary);
+  font-size: 12px;
+  font-weight: 500;
+  padding: 0;
+}
+
+.icon {
+  font-family: var(--font-icon);
+  font-size: 14px;
+  color: var(--fg-secondary);
+  padding: 0 2px;
+}
+
+/* ───────────────────────────── Left: Apple Menu & App Title ───────────────────────────── */
+
+.home-widget .widget-container {
+  padding: 0 9px;
+  margin: 3px 2px 3px 2px;
+}
+
+.home-widget .widget-container:hover {
+  background-color: var(--hover-bg);
+}
+
+.home-widget .icon,
+.home-widget .label {
+  font-family: var(--font-icon);
+  font-size: 15px;
+  color: var(--fg-primary);
+  padding: 0 1px;
+}
+
+/* Bold active application name, matching macOS menu bar leading item */
+.active-window-widget.macos-app-name .widget-container {
+  padding: 0 8px;
+  margin: 3px 2px 3px 0;
+}
+
+.active-window-widget.macos-app-name .widget-container:hover {
+  background-color: var(--hover-bg);
+}
+
+.active-window-widget.macos-app-name .label {
+  font-family: var(--font-ui);
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--fg-primary);
+}
+
+/* Subtle secondary window title after WMStack & Spaces */
+.active-window-widget.macos-window-title .widget-container {
+  padding: 0 8px;
+  margin: 3px 2px;
+}
+
+.active-window-widget.macos-window-title .label {
+  font-family: var(--font-ui);
+  font-size: 12px;
+  font-weight: 400;
+  color: var(--fg-muted);
+}
+
+/* ───────────────────────────── WMStack Monochrome Capsule ───────────────────────────── */
+
+.wmstack-capsule .container {
+  background-color: var(--capsule-bg);
+  border: 1px solid var(--capsule-border);
+  border-radius: var(--radius-capsule);
+  padding: 0 2px;
+  margin: 3px 4px;
+}
+
+.custom-widget.wmstack-layout .widget-container,
+.custom-widget.wmstack-zones .widget-container {
+  padding: 0 7px;
+  margin: 1px 1px;
+  min-height: 19px;
+  max-height: 19px;
+  border-radius: 4px;
+}
+
+.custom-widget.wmstack-layout .widget-container:hover,
+.custom-widget.wmstack-zones .widget-container:hover {
+  background-color: var(--hover-bg);
+}
+
+.custom-widget.wmstack-layout .label {
+  font-family: var(--font-ui), var(--font-icon);
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--fg-primary);
+  padding: 0 1px;
+}
+
+/* Hairline divider painted directly on the QFrame inside the WMStack capsule */
+.custom-widget.wmstack-zones .widget-container {
+  border-left: 1px solid var(--hairline);
+  border-top-left-radius: 0;
+  border-bottom-left-radius: 0;
+  margin-left: 2px;
+  padding-left: 8px;
+}
+
+.custom-widget.wmstack-zones .label {
+  font-family: var(--font-mono), var(--font-icon);
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--fg-primary);
+  padding: 0 1px;
+}
+
+/* ───────────────────────────── Windows Virtual Desktops (Spaces) ───────────────────────────── */
+
+.windows-desktops .widget-container {
+  padding: 0 2px;
+  margin: 3px 2px;
+}
+
+.windows-desktops .ws-btn {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--fg-muted);
+  background-color: transparent;
+  border: none;
+  outline: none;
+  border-radius: 4px;
+  min-width: 18px;
+  min-height: 18px;
+  max-height: 18px;
+  padding: 0 5px;
+  margin: 0 1px;
+}
+
+.windows-desktops .ws-btn:hover {
+  background-color: var(--hover-bg);
+  color: var(--fg-primary);
+}
+
+.windows-desktops .ws-btn.active {
+  background-color: var(--active-bg);
+  color: var(--fg-primary);
+  font-weight: 700;
+}
+
+/* ───────────────────────────── Right: Monochrome Status Items ───────────────────────────── */
+
+.media-lite-widget .widget-container,
+.dnd-widget .widget-container,
+.bluetooth-widget .widget-container,
+.wifi-widget .widget-container,
+.volume-widget .widget-container,
+.battery-widget .widget-container,
+.quick-launch-widget .widget-container,
+.control-center-widget .widget-container,
+.notification-widget .widget-container {
+  padding: 0 6px;
+  margin: 3px 1px;
+}
+
+.media-lite-widget .widget-container:hover,
+.dnd-widget .widget-container:hover,
+.bluetooth-widget .widget-container:hover,
+.wifi-widget .widget-container:hover,
+.volume-widget .widget-container:hover,
+.battery-widget .widget-container:hover,
+.quick-launch-widget .widget-container:hover,
+.control-center-widget .widget-container:hover,
+.notification-widget .widget-container:hover,
+.clock-widget .widget-container:hover {
+  background-color: var(--hover-bg);
+}
+
+.dnd-widget .icon,
+.bluetooth-widget .icon,
+.wifi-widget .icon,
+.volume-widget .icon,
+.battery-widget .icon,
+.quick-launch-widget .icon,
+.control-center-widget .icon,
+.notification-widget .icon {
+  font-family: var(--font-icon);
+  font-size: 14px;
+  color: var(--fg-primary);
+  padding: 0 2px;
+}
+
+/* Slightly smaller optical weight for Spotlight magnifying glass & Focus moon */
+.quick-launch-widget .icon,
+.dnd-widget .icon {
+  font-size: 13px;
+}
+
+.volume-widget .label,
+.battery-widget .label,
+.notification-widget .label {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--fg-secondary);
+  padding-left: 3px;
+}
+
+/* Strictly monochrome battery thresholds (no green/yellow/red traffic lights) */
+.battery-widget .icon.status-critical,
+.battery-widget .label.status-critical,
+.battery-widget .icon.status-low,
+.battery-widget .label.status-low,
+.battery-widget .icon.status-medium,
+.battery-widget .icon.status-high,
+.battery-widget .icon.status-full {
+  color: var(--fg-primary);
+}
+
+/* Monochrome Media title (no colored thumbnail) */
+.media-lite-widget .title,
+.media-lite-widget .label {
+  font-family: var(--font-ui);
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--fg-secondary);
+  padding: 0 2px;
+}
+
+/* Collapsible Bartender-style System Tray Overflow */
+.systray {
+  background: transparent;
+  border: none;
+  padding: 0;
+  margin: 0;
+}
+
+.systray .widget-container {
+  padding: 0 2px;
+  margin: 3px 1px;
+}
+
+.systray .widget-container:hover {
+  background-color: transparent;
+}
+
+.systray .unpinned-visibility-btn {
+  font-family: var(--font-icon);
+  font-size: 12px;
+  color: var(--fg-muted);
+  background: transparent;
+  border: none;
+  outline: none;
+  border-radius: var(--radius-item);
+  min-width: 20px;
+  min-height: 20px;
+  max-height: 20px;
+  padding: 0 4px;
+}
+
+.systray .unpinned-visibility-btn:hover {
+  background-color: var(--hover-bg);
+  color: var(--fg-primary);
+}
+
+.systray .button {
+  background: transparent;
+  border: none;
+  border-radius: 4px;
+  min-height: 20px;
+  max-height: 20px;
+  padding: 0 4px;
+  margin: 0 1px;
+}
+
+.systray .button:hover {
+  background-color: var(--hover-bg);
+}
+
+/* Far-right macOS Menu Bar Clock */
+.clock-widget.macos-clock .widget-container {
+  padding: 0 8px;
+  margin: 3px 2px 3px 2px;
+}
+
+.clock-widget.macos-clock .label {
+  font-family: var(--font-ui);
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--fg-primary);
+}
+
+/* ───────────────────────────── Frosted macOS Popovers & Menus ───────────────────────────── */
+
+.tooltip {
+  background-color: var(--popup-bg);
+  border: 1px solid var(--popup-border);
+  border-radius: var(--radius-card);
+  color: var(--fg-secondary);
+  padding: 7px 11px;
+  font-family: var(--font-ui);
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.home-menu,
+.clock-popup,
+.media-lite-menu,
+.control-center-menu,
+.bluetooth-menu,
+.wifi-menu,
+.audio-menu,
+.systray-popup,
+.notification-menu,
+.windows-desktops-popup,
+.quick-launch-popup .container {
+  background-color: var(--popup-bg);
+  border-radius: var(--radius-popup);
+  color: var(--fg-primary);
+}
+
+/* Apple / WMStack Dropdown Menu */
+.home-menu {
+  padding: 5px;
+  min-width: 230px;
+}
+
+.home-menu .menu-item {
+  color: var(--fg-primary);
+  font-family: var(--font-ui);
+  font-size: 13px;
+  font-weight: 500;
+  padding: 6px 24px 6px 12px;
+  margin: 1px 0;
+  border-radius: 6px;
+}
+
+.home-menu .menu-item:hover {
+  background-color: var(--accent);
+  color: var(--on-accent);
+}
+
+.home-menu .separator {
+  max-height: 1px;
+  background-color: var(--hairline);
+  margin: 5px 10px;
+}
+
+/* Right-click Context Menus */
+.context-menu {
+  background-color: var(--popup-bg);
+  border: 1px solid var(--popup-border);
+  border-radius: var(--radius-popup);
+  padding: 5px;
+  font-family: var(--font-ui);
+}
+
+.context-menu::item {
+  color: var(--fg-primary);
+  font-size: 13px;
+  padding: 6px 14px;
+  margin: 1px 0;
+  border-radius: 6px;
+  background-color: transparent;
+  min-width: 140px;
+}
+
+.context-menu::item:selected {
+  background-color: var(--accent);
+  color: var(--on-accent);
+}
+
+.context-menu::separator {
+  height: 1px;
+  background-color: var(--hairline);
+  margin: 5px 8px;
+}
+
+.context-menu::item:disabled {
+  color: var(--fg-faint);
+}
+
+/* ── Control Center (macOS Monochrome Sheet) ── */
+.control-center-menu {
+  min-width: 360px;
+}
+
+.control-center-menu .section {
+  background: transparent;
+  border: none;
+  margin: 0;
+}
+
+.control-center-menu .section.system-controls {
+  padding: 14px 18px 4px 18px;
+}
+
+.control-center-menu .section.quick-actions {
+  padding: 10px 14px 4px 14px;
+}
+
+.control-center-menu .section.sliders {
+  padding: 10px 18px;
+}
+
+.control-center-menu .section.power {
+  padding: 6px 14px 16px 14px;
+}
+
+.control-center-menu .section.system-controls .button {
+  font-family: "Segoe Fluent Icons";
+  font-size: 13px;
+  background-color: var(--popup-card-bg);
+  color: var(--fg-secondary);
+  border: 1px solid var(--hairline);
+  border-radius: 15px;
+  min-width: 30px;
+  max-width: 30px;
+  min-height: 30px;
+  max-height: 30px;
+}
+
+.control-center-menu .section.system-controls .button:hover {
+  background-color: var(--popup-card-hover);
+  color: var(--fg-primary);
+}
+
+.control-center-menu .section.quick-actions .button {
+  margin: 0 4px 8px 4px;
+  background: transparent;
+  border: none;
+}
+
+.control-center-menu .section.quick-actions .button .icon {
+  font-family: "Segoe Fluent Icons";
+  font-size: 15px;
+  background-color: var(--popup-card-bg);
+  border: 1px solid var(--hairline);
+  border-radius: var(--radius-card);
+  color: var(--fg-secondary);
+  min-height: 44px;
+}
+
+.control-center-menu .section.quick-actions .button .icon:hover {
+  background-color: var(--popup-card-hover);
+  color: var(--fg-primary);
+}
+
+.control-center-menu .section.quick-actions .button.active .icon {
+  background-color: var(--accent);
+  border: 1px solid var(--accent);
+  color: var(--on-accent);
+}
+
+.control-center-menu .section.quick-actions .button .title {
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--fg-muted);
+  margin: 5px 0 0 0;
+  padding: 0;
+}
+
+.control-center-menu .section.sliders .slider {
+  background: transparent;
+  border: none;
+  min-height: 36px;
+  margin: 2px 0;
+}
+
+.control-center-menu .section.sliders .slider .icon {
+  font-family: "Segoe Fluent Icons";
+  font-size: 15px;
+  color: var(--fg-secondary);
+  min-width: 32px;
+}
+
+.control-center-menu .section.sliders .slider .value {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--fg-muted);
+  min-width: 38px;
+}
+
+.control-center-menu .section.power .plan-name,
+.control-center-menu .section.power .mode-name {
+  background-color: var(--popup-card-bg);
+  border: 1px solid var(--hairline);
+  border-radius: var(--radius-card);
+  padding: 9px 12px;
+  margin: 0 4px;
+}
+
+.control-center-menu .section.power .plan-name:hover,
+.control-center-menu .section.power .mode-name:hover {
+  background-color: var(--popup-card-hover);
+}
+
+.control-center-menu .section.power .plan-name .title,
+.control-center-menu .section.power .mode-name .title {
+  font-size: 11px;
+  color: var(--fg-muted);
+}
+
+.control-center-menu .section.power .plan-name .subtext,
+.control-center-menu .section.power .mode-name .subtext {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--fg-primary);
+}
+
+/* ── Spotlight Search (Quick Launch) ── */
+.quick-launch-popup .search {
+  padding: 14px 18px;
+  background-color: transparent;
+  border-bottom: 1px solid var(--hairline);
+}
+
+.quick-launch-popup .search .loader-line {
+  color: var(--accent);
+}
+
+.quick-launch-popup .search .search-icon,
+.quick-launch-popup .search .search-submit-icon {
+  font-family: "Segoe Fluent Icons";
+  font-size: 17px;
+  color: var(--fg-muted);
+  min-width: 20px;
+}
+
+.quick-launch-popup .search .search-input {
+  background: transparent;
+  border: none;
+  color: var(--fg-primary);
+  font-family: var(--font-ui);
+  font-size: 17px;
+  font-weight: 400;
+  padding: 4px 0;
+}
+
+.quick-launch-popup .search .prefix {
+  background: var(--active-bg);
+  border-radius: 5px;
+  color: var(--fg-primary);
+  padding: 0 8px;
+  margin-right: 6px;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.quick-launch-popup .results {
+  background: transparent;
+  padding: 8px;
+}
+
+.quick-launch-popup .results-list-view {
+  font-family: var(--font-ui);
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--fg-primary);
+}
+
+.quick-launch-popup .results-list-view .description {
+  color: var(--fg-muted);
+  font-size: 11px;
+}
+
+.quick-launch-popup .results-list-view::item {
+  padding: 6px 12px;
+  border-radius: 7px;
+}
+
+.quick-launch-popup .results-list-view::item:hover,
+.quick-launch-popup .results-list-view::item:selected {
+  background-color: var(--popup-card-hover);
+}
+
+/* ── Wi-Fi & Bluetooth Sheets ── */
+.bluetooth-menu,
+.wifi-menu {
+  min-width: 340px;
+}
+
+.bluetooth-menu .header,
+.wifi-menu .header {
+  background-color: var(--popup-header-bg);
+  border-bottom: 1px solid var(--hairline);
+  padding: 13px 16px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--fg-primary);
+}
+
+.bluetooth-menu .footer,
+.wifi-menu .footer {
+  background-color: var(--popup-header-bg);
+  border-top: 1px solid var(--hairline);
+  padding: 11px 16px;
+  font-size: 12px;
+  color: var(--fg-muted);
+}
+
+.bluetooth-menu .header .power-button {
+  background-color: var(--popup-card-bg);
+  border: 1px solid var(--hairline);
+  border-radius: var(--radius-item);
+  color: var(--fg-secondary);
+  font-size: 11px;
+  font-weight: 600;
+  padding: 4px 14px;
+}
+
+.bluetooth-menu .header .power-button:checked {
+  background-color: var(--accent);
+  color: var(--on-accent);
+  border-color: var(--accent);
+}
+
+.bluetooth-menu .progress-bar,
+.wifi-menu .progress-bar {
+  min-height: 2px;
+  max-height: 2px;
+  color: var(--accent);
+}
+
+.bluetooth-menu .bluetooth-list,
+.wifi-menu .wifi-list {
+  background: transparent;
+  padding: 8px 10px;
+}
+
+.bluetooth-menu .bluetooth-item,
+.wifi-menu .wifi-item {
+  min-height: 40px;
+  padding: 7px 12px;
+  margin: 2px 0;
+  border-radius: var(--radius-card);
+  background: transparent;
+}
+
+.bluetooth-menu .bluetooth-item:hover,
+.wifi-menu .wifi-item:hover {
+  background-color: var(--popup-card-hover);
+}
+
+.bluetooth-menu .bluetooth-item.active,
+.wifi-menu .wifi-item[active="true"] {
+  background-color: var(--popup-card-bg);
+}
+
+.bluetooth-menu .bluetooth-item .icon,
+.wifi-menu .wifi-item .icon {
+  font-family: "Segoe Fluent Icons";
+  font-size: 16px;
+  color: var(--fg-secondary);
+  min-width: 26px;
+  margin-right: 10px;
+}
+
+.bluetooth-menu .bluetooth-item .name,
+.wifi-menu .wifi-item .name {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--fg-primary);
+}
+
+.bluetooth-menu .bluetooth-item .status,
+.wifi-menu .wifi-item .status,
+.wifi-menu .wifi-item .strength {
+  font-size: 11px;
+  color: var(--fg-muted);
+}
+
+.bluetooth-menu .bluetooth-item .connect,
+.wifi-menu .wifi-item .connect,
+.bluetooth-menu .footer .settings-button,
+.wifi-menu .footer .settings-button {
+  background-color: var(--popup-card-bg);
+  border: 1px solid var(--hairline);
+  border-radius: var(--radius-item);
+  color: var(--fg-primary);
+  font-size: 12px;
+  font-weight: 500;
+  padding: 5px 12px;
+}
+
+.bluetooth-menu .bluetooth-item .connect:hover,
+.wifi-menu .wifi-item .connect:hover,
+.bluetooth-menu .footer .settings-button:hover,
+.wifi-menu .footer .settings-button:hover {
+  background-color: var(--popup-card-hover);
+}
+
+.wifi-menu .wifi-item .password {
+  background-color: var(--input-bg);
+  border: 1px solid var(--popup-border);
+  border-radius: var(--radius-item);
+  color: var(--fg-primary);
+  padding: 5px 8px;
+}
+
+/* ── Sound / Audio Sheet ── */
+.audio-menu {
+  min-width: 320px;
+  padding: 8px;
+}
+
+.audio-menu .audio-container .device {
+  background: transparent;
+  border: none;
+  color: var(--fg-secondary);
+  text-align: left;
+  font-size: 12px;
+  padding: 8px 12px;
+  margin: 2px 0;
+  border-radius: var(--radius-card);
+}
+
+.audio-menu .audio-container .device:hover {
+  background-color: var(--popup-card-hover);
+  color: var(--fg-primary);
+}
+
+.audio-menu .audio-container .device.selected {
+  background-color: var(--active-bg);
+  color: var(--fg-primary);
+  font-weight: 600;
+}
+
+.audio-menu .system-volume-container {
+  border-top: 1px solid var(--hairline);
+  padding: 12px 6px 4px 6px;
+}
+
+.audio-menu .apps-container {
+  background-color: var(--popup-card-bg);
+  border-radius: var(--radius-card);
+  padding: 8px;
+  margin-top: 10px;
+}
+
+/* ── Now Playing Media Sheet ── */
+.media-lite-menu {
+  min-width: 290px;
+  max-width: 290px;
+}
+
+.media-lite-menu .header {
+  padding: 18px 18px 0 18px;
+}
+
+.media-lite-menu .controls {
+  padding: 16px 18px 20px 18px;
+}
+
+.media-lite-menu .title {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--fg-primary);
+}
+
+.media-lite-menu .artist {
+  font-size: 12px;
+  color: var(--fg-muted);
+  margin-top: 3px;
+  margin-bottom: 12px;
+}
+
+.media-lite-menu .btn {
+  font-family: "Segoe Fluent Icons";
+  font-size: 14px;
+  color: var(--fg-secondary);
+  background: transparent;
+  border: none;
+  border-radius: 19px;
+  min-width: 38px;
+  max-width: 38px;
+  min-height: 38px;
+  max-height: 38px;
+  margin: 3px;
+}
+
+.media-lite-menu .btn:hover {
+  background-color: var(--popup-card-hover);
+  color: var(--fg-primary);
+}
+
+.media-lite-menu .btn.play {
+  background-color: var(--accent);
+  color: var(--on-accent);
+  font-size: 17px;
+}
+
+.media-lite-menu .progress-slider::groove {
+  background: var(--hairline);
+  height: 3px;
+  border-radius: 2px;
+}
+
+.media-lite-menu .progress-slider::sub-page {
+  background: var(--accent);
+  border-radius: 2px;
+}
+
+/* ── Calendar Sheet ── */
+.clock-popup.calendar {
+  min-width: 420px;
+  padding: 16px 20px 20px 20px;
+}
+
+.clock-popup.calendar .calendar-table,
+.clock-popup.calendar .calendar-table::item {
+  background-color: transparent;
+  color: var(--fg-secondary);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  border: none;
+  outline: none;
+}
+
+.clock-popup.calendar .calendar-table::item:selected {
+  background-color: var(--accent);
+  color: var(--on-accent);
+  border-radius: 11px;
+  font-weight: 700;
+}
+
+.clock-popup.calendar .day-label,
+.clock-popup.calendar .month-label,
+.clock-popup.calendar .year-label {
+  font-family: var(--font-ui);
+  font-size: 13px;
+  color: var(--fg-muted);
+}
+
+.clock-popup.calendar .date-label {
+  font-family: var(--font-ui);
+  font-size: 68px;
+  font-weight: 700;
+  color: var(--fg-primary);
+  margin-top: -12px;
+}
+
+/* ── Systray Overflow & Virtual Desktop Rename Dialog ── */
+.systray-popup {
+  padding: 10px;
+}
+
+.systray-popup .button {
+  border: none;
+  border-radius: var(--radius-card);
+  padding: 9px;
+  margin: 2px;
+}
+
+.systray-popup .button:hover {
+  background-color: var(--popup-card-hover);
+}
+
+.windows-desktops-popup.rename {
+  min-width: 320px;
+}
+
+.windows-desktops-popup.rename .windows-desktops-popup-container {
+  padding: 16px;
+}
+
+.windows-desktops-popup .rename-input {
+  background-color: var(--input-bg);
+  border: 1px solid var(--popup-border);
+  border-radius: var(--radius-item);
+  color: var(--fg-primary);
+  padding: 6px 8px;
+}
+
+/* ── Notification Center Sheet ── */
+.notification-menu {
+  min-width: 360px;
+  max-width: 380px;
+  padding: 8px;
+}
+
+.notification-menu .header,
+.notification-menu .section-header {
+  background: transparent;
+  color: var(--fg-primary);
+  font-size: 13px;
+  font-weight: 600;
+  padding: 8px 10px;
+}
+
+.notification-menu .clear-all,
+.notification-menu .clear-app {
+  background-color: var(--popup-card-bg);
+  border: 1px solid var(--hairline);
+  border-radius: var(--radius-item);
+  color: var(--fg-secondary);
+  font-size: 11px;
+  font-weight: 500;
+  padding: 4px 10px;
+}
+
+.notification-menu .clear-all:hover,
+.notification-menu .clear-app:hover {
+  background-color: var(--popup-card-hover);
+  color: var(--fg-primary);
+}
+

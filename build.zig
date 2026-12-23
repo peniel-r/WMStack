@@ -48,6 +48,7 @@ pub fn build(b: *std.Build) !void {
             "src/hooks.c",
             "src/tray.c",
             "src/ipc.c",
+            "src/ipc_client.c",
             "src/panel.c",
             "src/editor.c",
         },
@@ -63,6 +64,26 @@ pub fn build(b: *std.Build) !void {
         exe.root_module.linkSystemLibrary(name, .{});
     }
     b.installArtifact(exe);
+
+    // Lightweight console-subsystem IPC client (`wmstackc.exe`) for status bars and scripts:
+    // avoids Windows' GUI-subsystem IDC_APPSTARTING cursor spinner when polled with CREATE_NO_WINDOW.
+    const ctl = b.addExecutable(.{
+        .name = "wmstackc",
+        .root_module = b.createModule(.{
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+            .sanitize_c = if (sanitize) .full else .off,
+        }),
+    });
+    ctl.root_module.addIncludePath(b.path("src"));
+    ctl.root_module.addCSourceFile(.{
+        .file = b.path("src/ipc_client.c"),
+        .flags = &.{ "-std=c23", "-O2", "-Wall", "-Wextra", "-pedantic", "-DWMSTACKC_STANDALONE=1" },
+    });
+    ctl.subsystem = .console;
+    ctl.root_module.linkSystemLibrary("user32", .{});
+    b.installArtifact(ctl);
     b.getInstallStep().dependOn(&b.addInstallFile(b.path("wmstack.toml"), "wmstack.example.toml").step);
     b.getInstallStep().dependOn(&b.addInstallFile(toml_dep.path("LICENSE"), "licenses/tomlc17.txt").step);
 
@@ -141,6 +162,7 @@ pub fn build(b: *std.Build) !void {
                 "src/hooks.c",
                 "src/tray.c",
                 "src/ipc.c",
+                "src/ipc_client.c",
                 "src/panel.c",
                 "src/editor.c",
             },

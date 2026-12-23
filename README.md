@@ -153,18 +153,30 @@ Click the tray icon to pick a layout from thumbnails, or double-click it for the
 wmstack.exe [options]
 
   msg <cmd> [arg]       Send a command to the running instance over its named pipe
-                        (layout <name>, snap <1..8>, cycle <prev|next|layout>,
+                        (layout <name>, layout_picker, edit_layout, snap <1..8>,
+                         select_zone <1..8>, stack_picker, cycle <prev|next|layout>,
                          move/select/swap/grow/shrink <left|right|up|down>, last,
-                         reset, float, fullscreen, reload, quit, query, subscribe)
+                         reset, float, fullscreen, reload, quit, query, yasb, subscribe)
   --config <path>       Load a specific wmstack.toml
   --keep-windows-snap   Do not disable native Windows Snap / Win+Arrows
   --version, -v         Print the version and exit
   --help,    -h         Print help (including the config path in use) and exit
 ```
 
-`query` prints the monitors, layouts, zones and active windows as one line of JSON. `subscribe` prints that line right away and again whenever something changes, until you stop it, which suits status bars. Up to 8 programs can subscribe at a time.
+`query` prints the monitors, layouts, zones and active windows as one line of JSON. `yasb [active|primary|secondary|1..16]` prints a flat status-bar JSON payload (layout glyph, short layout name, monochrome zone strip, stack position, float/fullscreen mode and tooltips) and degrades gracefully when WMStack is offline. `subscribe` prints the `query` line right away and again whenever something changes, until you stop it. Up to 8 programs can subscribe at a time.
+
+A companion console-subsystem client, `wmstackc.exe <cmd> [arg]`, is built and installed next to `wmstack.exe` for status bars and scripts so background polling with `CREATE_NO_WINDOW` never triggers Windows' GUI app-starting cursor spinner.
 
 Only one copy of WMStack runs at a time.
+
+### YASB status bar skin (macOS monochrome)
+
+[`integrations/yasb-macos`](integrations/yasb-macos/README.md) contains a macOS Sonoma/Sequoia-inspired monochrome status bar skin for [YASB Reborn](https://github.com/amnweb/yasb) (v2.1+) with Dark Glass, Light Frost and Notch-Black presets, live WMStack layout and zone/stack indicators, native picker triggers, and Virtual Desktop (Spaces) integration:
+
+```powershell
+pwsh -File ./integrations/yasb-macos/install.ps1               # Dark Glass (backs up ~/.config/yasb)
+pwsh -File ./integrations/yasb-macos/install.ps1 -Theme Light  # Light Frost
+```
 
 ## Configuration
 

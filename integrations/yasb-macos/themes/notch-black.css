@@ -1,0 +1,42 @@
+/* Palette Preset: Notch Black (Opaque Pure Black MacBook Pro Menu Bar) */
+:root {
+  /* ── Surface & Frosted Glass Tokens (Opaque Pure Black Bar) ── */
+  --bar-bg: rgba(0, 0, 0, 0.98);
+  --bar-border: rgba(255, 255, 255, 0.08);
+
+  --capsule-bg: rgba(255, 255, 255, 0.08);
+  --capsule-border: rgba(255, 255, 255, 0.12);
+  --hover-bg: rgba(255, 255, 255, 0.15);
+  --active-bg: rgba(255, 255, 255, 0.22);
+
+  --popup-bg: rgba(20, 20, 22, 0.95);
+  --popup-header-bg: rgba(255, 255, 255, 0.04);
+  --popup-card-bg: rgba(255, 255, 255, 0.06);
+  --popup-card-hover: rgba(255, 255, 255, 0.12);
+  --popup-border: rgba(255, 255, 255, 0.14);
+  --hairline: rgba(255, 255, 255, 0.10);
+  --input-bg: rgba(0, 0, 0, 0.45);
+
+  /* ── Strictly Monochrome Foreground Hierarchy ── */
+  --fg-primary: #ffffff;
+  --fg-secondary: rgba(255, 255, 255, 0.88);
+  --fg-muted: rgba(255, 255, 255, 0.54);
+  --fg-subtle: rgba(255, 255, 255, 0.38);
+  --fg-faint: rgba(255, 255, 255, 0.22);
+
+  --accent: #ffffff;
+  --accent-soft: rgba(255, 255, 255, 0.88);
+  --accent-dim: rgba(255, 255, 255, 0.22);
+  --on-accent: #0c0c0e;
+
+  /* ── Typography ── */
+  --font-ui: "SF Pro Text", "Inter", "Segoe UI Variable Text", "Segoe UI";
+  --font-icon: "JetBrainsMono Nerd Font Propo", "JetBrainsMono Nerd Font";
+  --font-mono: "JetBrainsMono Nerd Font", "JetBrainsMono Nerd Font Propo", "Cascadia Mono", "Consolas";
+
+  /* ── Geometry ── */
+  --radius-item: 5px;
+  --radius-capsule: 6px;
+  --radius-card: 8px;
+  --radius-popup: 11px;
+}

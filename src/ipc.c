@@ -1,6 +1,8 @@
 #include "ipc.h"
+#include "editor.h"
 #include "hooks.h"
 #include "overlay.h"
+#include "panel.h"
 #include "zones.h"
 
 #include <aclapi.h>
@@ -26,9 +28,7 @@ constexpr DWORD  MAX_PIPE_INSTANCES = 32;
 constexpr size_t MAX_SUBSCRIBERS    = 8;
 
 static void get_pipe_name(wchar_t *out, size_t cap) {
-    DWORD session_id = 0;
-    ProcessIdToSessionId(GetCurrentProcessId(), &session_id);
-    swprintf(out, cap, L"\\\\.\\pipe\\wmstack-%lu", session_id);
+    ipc_get_pipe_name(out, cap);
 }
 
 static IpcRequest *request_create(void) {
@@ -68,43 +68,7 @@ static size_t json_appendf(char *dst, size_t cap, size_t pos, const char *fmt, .
 }
 
 static size_t json_append_escaped(char *dst, size_t cap, size_t pos, const char *s) {
-    if (pos + 2 >= cap) {
-        return pos;
-    }
-    dst[pos++] = '"';
-    for (const unsigned char *p = (const unsigned char *)s; p != nullptr && *p != '\0'; p++) {
-        unsigned char c = *p;
-        if (c == '"' || c == '\\') {
-            if (pos + 2 >= cap) break;
-            dst[pos++] = '\\';
-            dst[pos++] = (char)c;
-        } else if (c == '\n') {
-            if (pos + 2 >= cap) break;
-            dst[pos++] = '\\';
-            dst[pos++] = 'n';
-        } else if (c == '\r') {
-            if (pos + 2 >= cap) break;
-            dst[pos++] = '\\';
-            dst[pos++] = 'r';
-        } else if (c == '\t') {
-            if (pos + 2 >= cap) break;
-            dst[pos++] = '\\';
-            dst[pos++] = 't';
-        } else if (c < 0x20) {
-            if (pos + 6 >= cap) break;
-            pos += (size_t)snprintf(dst + pos, cap - pos, "\\u%04x", (unsigned)c);
-        } else {
-            if (pos + 1 >= cap) break;
-            dst[pos++] = (char)c;
-        }
-    }
-    if (pos + 1 < cap) {
-        dst[pos++] = '"';
-    }
-    if (pos < cap) {
-        dst[pos] = '\0';
-    }
-    return pos;
+    return ipc_json_append_escaped(dst, cap, pos, s);
 }
 
 static size_t json_append_wide(char *dst, size_t cap, size_t pos, const wchar_t *ws) {
@@ -172,14 +136,27 @@ static bool parse_direction(const char *arg, int *out_dx, int *out_dy) {
 
 static void build_query_reply(char *reply, size_t cap) {
     size_t pos = 0;
-    pos = json_appendf(reply, cap, pos, "{\"monitors\":[");
+    HWND   fg  = GetForegroundWindow();
+    bool   fg_float = (fg != nullptr && IsWindow(fg) && zones_is_floating(fg));
 
     HMONITOR selected_mon  = nullptr;
     size_t   selected_zone = 0;
     bool     has_selected  = zones_get_selected_zone(&selected_mon, &selected_zone, nullptr);
+    HMONITOR primary_mon   = MonitorFromPoint((POINT){ 0, 0 }, MONITOR_DEFAULTTOPRIMARY);
 
-    size_t slot_count   = zones_get_monitor_slot_count();
-    bool   first_mon    = true;
+    bool fg_full = false;
+    if (!fg_float && fg != nullptr && IsWindow(fg) && has_selected) {
+        const MonitorZones *smon = zones_get_monitor(selected_mon);
+        if (smon != nullptr && selected_zone < smon->zone_count) {
+            fg_full = zones_window_overrides_zone(fg, smon, selected_zone);
+        }
+    }
+
+    pos = json_appendf(reply, cap, pos, "{\"floating\":%s,\"fullscreen\":%s,\"monitors\":[",
+                       fg_float ? "true" : "false", fg_full ? "true" : "false");
+
+    size_t slot_count = zones_get_monitor_slot_count();
+    bool   first_mon  = true;
     for (size_t m = 0; m < slot_count && pos + 64 < cap; m++) {
         MonitorZones *mon = zones_get_monitor_at(m);
         if (mon == nullptr || !mon->connected) {
@@ -190,17 +167,26 @@ static void build_query_reply(char *reply, size_t cap) {
         }
         first_mon = false;
 
+        bool resized = ((int)mon->layout >= 0 && (size_t)mon->layout < MAX_LAYOUTS &&
+                        mon->has_overrides[mon->layout]);
+
         pos = json_appendf(reply, cap, pos, "{\"device\":");
         pos = json_append_wide(reply, cap, pos, mon->device_name);
-        pos = json_appendf(reply, cap, pos, ",\"layout\":");
+        pos = json_appendf(reply, cap, pos, ",\"primary\":%s,\"layout_id\":%d,\"resized\":%s,\"layout\":",
+                           mon->handle == primary_mon ? "true" : "false",
+                           (int)mon->layout,
+                           resized ? "true" : "false");
         pos = json_append_wide(reply, cap, pos, zones_layout_name(mon->layout));
         pos = json_appendf(reply, cap, pos, ",\"zones\":[");
 
         for (size_t z = 0; z < mon->zone_count && pos + 64 < cap; z++) {
             const ZoneStack *zs = &mon->zones[z];
             wchar_t title[256]  = {};
-            if (zs->count > 0 && zs->active_idx < zs->count) {
-                HWND hw = zs->windows[zs->active_idx];
+            size_t  active_1b   = 0;
+            if (zs->count > 0) {
+                size_t idx = (zs->active_idx < zs->count) ? zs->active_idx : 0;
+                active_1b  = idx + 1;
+                HWND hw    = zs->windows[idx];
                 if (hw != nullptr && IsWindow(hw)) {
                     GetWindowTextW(hw, title, 256);
                 }
@@ -208,7 +194,8 @@ static void build_query_reply(char *reply, size_t cap) {
             if (z > 0) {
                 pos = json_appendf(reply, cap, pos, ",");
             }
-            pos = json_appendf(reply, cap, pos, "{\"count\":%zu,\"active\":", zs->count);
+            pos = json_appendf(reply, cap, pos, "{\"count\":%zu,\"active_index\":%zu,\"active\":",
+                               zs->count, active_1b);
             pos = json_append_wide(reply, cap, pos, title);
             pos = json_appendf(reply, cap, pos, ",\"selected\":%s}",
                                has_selected && mon->handle == selected_mon && z == selected_zone ? "true" : "false");
@@ -217,6 +204,326 @@ static void build_query_reply(char *reply, size_t cap) {
     }
 
     json_appendf(reply, cap, pos, "]}\n");
+}
+
+static size_t utf8_truncate_clean(const char *src, char *dst, size_t dst_cap, size_t max_chars) {
+    if (dst_cap == 0) {
+        return 0;
+    }
+    size_t pos   = 0;
+    size_t chars = 0;
+    const unsigned char *p = (const unsigned char *)src;
+    while (p != nullptr && *p != '\0' && chars < max_chars) {
+        size_t clen = 1;
+        if ((*p & 0x80u) == 0)         clen = 1;
+        else if ((*p & 0xE0u) == 0xC0u) clen = 2;
+        else if ((*p & 0xF0u) == 0xE0u) clen = 3;
+        else if ((*p & 0xF8u) == 0xF0u) clen = 4;
+
+        if (pos + clen >= dst_cap) {
+            break;
+        }
+        for (size_t k = 0; k < clen && *p != '\0'; k++) {
+            dst[pos++] = (char)*p++;
+        }
+        chars++;
+    }
+    dst[pos] = '\0';
+    return pos;
+}
+
+static const char *yasb_layout_icon(LayoutId layout) {
+    switch (layout) {
+        case LAYOUT_SPLIT_50_50:      return "\xee\xaf\xab";     // U+EBEB
+        case LAYOUT_COLUMNS_3:        return "\xee\xaf\xb7";     // U+EBF7
+        case LAYOUT_MAIN_60_40_STACK: return "\xee\xaf\xae";     // U+EBEE
+        case LAYOUT_GRID_2X2:         return "\xf3\xb0\x9d\x98"; // U+F0758
+        case LAYOUT_UNIWINDOW:        return "\xee\xaf\xaf";     // U+EBEF
+        default:                      return "\xf3\xb0\x99\xaa"; // U+F066A
+    }
+}
+
+static void yasb_layout_short_name(LayoutId layout, const char *full_utf8, bool resized,
+                                   char *out, size_t cap) {
+    const char *base = nullptr;
+    switch (layout) {
+        case LAYOUT_SPLIT_50_50:      base = "50/50";      break;
+        case LAYOUT_COLUMNS_3:        base = "3-Col";      break;
+        case LAYOUT_MAIN_60_40_STACK: base = "60/40";      break;
+        case LAYOUT_GRID_2X2:         base = "2\xc3\x97" "2"; break;
+        case LAYOUT_UNIWINDOW:        base = "Uni";        break;
+        default:                      break;
+    }
+    char short_buf[64] = {};
+    if (base != nullptr) {
+        snprintf(short_buf, sizeof(short_buf), "%s", base);
+    } else {
+        utf8_truncate_clean(full_utf8, short_buf, sizeof(short_buf), 10);
+    }
+    snprintf(out, cap, "%s%s", short_buf, resized ? "\xc2\xb7" : "");
+}
+
+static void build_yasb_offline_reply(char *reply, size_t cap) {
+    ipc_build_yasb_offline_reply(reply, cap);
+}
+
+static MonitorZones *resolve_yasb_monitor(const char *arg, HWND active,
+                                          size_t *out_mon_1b, size_t *out_mon_total) {
+    HMONITOR primary_hmon = MonitorFromPoint((POINT){ 0, 0 }, MONITOR_DEFAULTTOPRIMARY);
+    HMONITOR active_hmon  = zones_get_target_monitor(active);
+
+    MonitorZones *connected[MAX_MONITORS] = {};
+    size_t        conn_count              = 0;
+    size_t        slot_count              = zones_get_monitor_slot_count();
+    for (size_t i = 0; i < slot_count && conn_count < MAX_MONITORS; i++) {
+        MonitorZones *m = zones_get_monitor_at(i);
+        if (m != nullptr && m->connected) {
+            connected[conn_count++] = m;
+        }
+    }
+    if (out_mon_total != nullptr) {
+        *out_mon_total = conn_count;
+    }
+    if (conn_count == 0) {
+        if (out_mon_1b != nullptr) *out_mon_1b = 0;
+        return nullptr;
+    }
+
+    MonitorZones *chosen = nullptr;
+    if (arg != nullptr && _stricmp(arg, "primary") == 0) {
+        chosen = zones_get_monitor(primary_hmon);
+    } else if (arg != nullptr && _stricmp(arg, "secondary") == 0) {
+        for (size_t i = 0; i < conn_count; i++) {
+            if (connected[i]->handle != primary_hmon) {
+                chosen = connected[i];
+                break;
+            }
+        }
+        if (chosen == nullptr) {
+            chosen = zones_get_monitor(primary_hmon);
+        }
+    } else if (arg != nullptr && arg[0] >= '1' && arg[0] <= '9') {
+        int idx = atoi(arg);
+        if (idx >= 1 && (size_t)idx <= conn_count) {
+            chosen = connected[idx - 1];
+        }
+    }
+
+    if (chosen == nullptr || !chosen->connected) {
+        chosen = zones_get_monitor(active_hmon);
+    }
+    if (chosen == nullptr || !chosen->connected) {
+        chosen = connected[0];
+    }
+
+    size_t mon_1b = 1;
+    for (size_t i = 0; i < conn_count; i++) {
+        if (connected[i] == chosen) {
+            mon_1b = i + 1;
+            break;
+        }
+    }
+    if (out_mon_1b != nullptr) {
+        *out_mon_1b = mon_1b;
+    }
+    return chosen;
+}
+
+static void build_yasb_reply(const char *arg, char *reply, size_t cap) {
+    HWND   active    = GetForegroundWindow();
+    size_t mon_1b    = 0;
+    size_t mon_total = 0;
+    MonitorZones *mon = resolve_yasb_monitor(arg, active, &mon_1b, &mon_total);
+    if (mon == nullptr) {
+        build_yasb_offline_reply(reply, cap);
+        return;
+    }
+
+    HMONITOR selected_mon  = nullptr;
+    size_t   selected_zone = 0;
+    bool     has_selected  = zones_get_selected_zone(&selected_mon, &selected_zone, nullptr);
+    bool     mon_selected  = has_selected && mon->handle == selected_mon && selected_zone < mon->zone_count;
+
+    size_t focus_zone = 0;
+    if (mon_selected) {
+        focus_zone = selected_zone;
+    } else {
+        for (size_t z = 0; z < mon->zone_count; z++) {
+            if (mon->zones[z].count > 0) {
+                focus_zone = z;
+                break;
+            }
+        }
+    }
+
+    bool is_float = false;
+    bool is_full  = false;
+    if (active != nullptr && IsWindow(active)) {
+        HMONITOR fg_mon = MonitorFromWindow(active, MONITOR_DEFAULTTONEAREST);
+        if (fg_mon == mon->handle && zones_is_floating(active)) {
+            is_float = true;
+        } else if (mon_selected && zones_window_overrides_zone(active, mon, focus_zone)) {
+            is_full = true;
+        }
+    }
+
+    bool resized = ((int)mon->layout >= 0 && (size_t)mon->layout < MAX_LAYOUTS &&
+                    mon->has_overrides[mon->layout]);
+
+    char layout_utf8[128] = {};
+    const wchar_t *wlayout = zones_layout_name(mon->layout);
+    if (wlayout != nullptr) {
+        WideCharToMultiByte(CP_UTF8, 0, wlayout, -1, layout_utf8, sizeof(layout_utf8), nullptr, nullptr);
+        layout_utf8[sizeof(layout_utf8) - 1] = '\0';
+    }
+
+    char layout_short[64] = {};
+    yasb_layout_short_name(mon->layout, layout_utf8, resized, layout_short, sizeof(layout_short));
+    const char *layout_icon = yasb_layout_icon(mon->layout);
+
+    char   zones_dots[128]    = {};
+    size_t dots_pos           = 0;
+    char   zones_compact[192] = {};
+    size_t comp_pos           = 0;
+    size_t total_windows      = 0;
+
+    for (size_t z = 0; z < mon->zone_count; z++) {
+        const ZoneStack *zs = &mon->zones[z];
+        total_windows += zs->count;
+        bool z_sel = mon_selected && z == selected_zone;
+
+        const char *dot = "\xe2\x97\x8b"; // ○ empty
+        if (z_sel && zs->count > 1)      dot = "\xe2\x97\x89"; // ◉ selected + stack
+        else if (z_sel)                  dot = "\xe2\x97\x8f"; // ● selected
+        else if (zs->count > 1)          dot = "\xe2\x97\x8e"; // ◎ stack
+        else if (zs->count == 1)         dot = "\xe2\x80\xa2"; // • occupied
+
+        dots_pos = json_appendf(zones_dots, sizeof(zones_dots), dots_pos, "%s%s", z > 0 ? " " : "", dot);
+        if (zs->count > 1) {
+            size_t a1 = (zs->active_idx < zs->count ? zs->active_idx : 0) + 1;
+            comp_pos = json_appendf(zones_compact, sizeof(zones_compact), comp_pos,
+                                    "%sZ%zu:%zu/%zu", z > 0 ? " " : "", z + 1, a1, zs->count);
+        } else {
+            comp_pos = json_appendf(zones_compact, sizeof(zones_compact), comp_pos,
+                                    "%sZ%zu:%zu", z > 0 ? " " : "", z + 1, zs->count);
+        }
+    }
+
+    const ZoneStack *fzs = (focus_zone < mon->zone_count) ? &mon->zones[focus_zone] : nullptr;
+    size_t stack_cnt = (fzs != nullptr) ? fzs->count : 0;
+    size_t stack_act = (stack_cnt > 0) ? ((fzs->active_idx < stack_cnt ? fzs->active_idx : 0) + 1) : 0;
+
+    const char *mode_icon = "\xee\xaf\xb2"; // U+EBF2
+    char stack_label[32]  = {};
+    char badge[32]        = {};
+
+    if (is_float) {
+        mode_icon = "\xef\x8b\x92"; // U+F2D2
+        snprintf(stack_label, sizeof(stack_label), "Float");
+        snprintf(badge, sizeof(badge), "Float");
+    } else if (is_full) {
+        mode_icon = "\xf3\xb0\x8a\x93"; // U+F0293
+        snprintf(stack_label, sizeof(stack_label), "Full");
+        snprintf(badge, sizeof(badge), "Full");
+    } else if (stack_cnt > 1) {
+        mode_icon = "\xf3\xb0\x8c\xa8"; // U+F0328
+        snprintf(stack_label, sizeof(stack_label), "%zu/%zu", stack_act, stack_cnt);
+        snprintf(badge, sizeof(badge), "%zu/%zu", stack_act, stack_cnt);
+    } else {
+        snprintf(stack_label, sizeof(stack_label), "%zu/%zu", stack_act, stack_cnt);
+        if (mon_selected) {
+            snprintf(badge, sizeof(badge), "Z%zu", selected_zone + 1);
+        } else {
+            snprintf(badge, sizeof(badge), "M%zu", mon_1b);
+        }
+    }
+
+    char tip_layout[512] = {};
+    snprintf(tip_layout, sizeof(tip_layout),
+             "WMStack \xc2\xb7 %s%s\n"
+             "Monitor %zu/%zu \xc2\xb7 %zu zone%s \xc2\xb7 %zu tiled window%s\n"
+             "Left: Layout Picker \xc2\xb7 Right: Next Layout \xc2\xb7 Middle: Reset Splits",
+             layout_utf8,
+             resized ? " (custom split)" : "",
+             mon_1b, mon_total,
+             mon->zone_count, mon->zone_count == 1 ? "" : "s",
+             total_windows, total_windows == 1 ? "" : "s");
+
+    char   tip_zones[1536] = {};
+    size_t tz_pos          = 0;
+    tz_pos = json_appendf(tip_zones, sizeof(tip_zones), tz_pos, "WMStack Zones \xc2\xb7 %s", layout_utf8);
+    if (is_float) {
+        tz_pos = json_appendf(tip_zones, sizeof(tip_zones), tz_pos, " (Focused window floating)");
+    } else if (is_full) {
+        tz_pos = json_appendf(tip_zones, sizeof(tip_zones), tz_pos, " (Focused window fullscreen)");
+    }
+
+    for (size_t z = 0; z < mon->zone_count; z++) {
+        const ZoneStack *zs = &mon->zones[z];
+        bool z_sel          = mon_selected && z == selected_zone;
+        const char *prefix  = z_sel ? "\n\xe2\x96\xb8 " : "\n  ";
+        if (zs->count == 0) {
+            tz_pos = json_appendf(tip_zones, sizeof(tip_zones), tz_pos, "%sZone %zu: Empty", prefix, z + 1);
+        } else {
+            size_t idx = (zs->active_idx < zs->count) ? zs->active_idx : 0;
+            wchar_t wtitle[128] = {};
+            HWND hw = zs->windows[idx];
+            if (hw != nullptr && IsWindow(hw)) {
+                GetWindowTextW(hw, wtitle, 128);
+            }
+            char utitle[256] = {};
+            if (wtitle[0] != L'\0') {
+                WideCharToMultiByte(CP_UTF8, 0, wtitle, -1, utitle, sizeof(utitle), nullptr, nullptr);
+                utitle[sizeof(utitle) - 1] = '\0';
+            } else {
+                snprintf(utitle, sizeof(utitle), "(untitled)");
+            }
+            char short_title[96] = {};
+            utf8_truncate_clean(utitle, short_title, sizeof(short_title), 44);
+            tz_pos = json_appendf(tip_zones, sizeof(tip_zones), tz_pos,
+                                  "%sZone %zu [%zu/%zu]: %s%s",
+                                  prefix, z + 1, idx + 1, zs->count,
+                                  short_title, (strlen(utitle) > strlen(short_title)) ? "\xe2\x80\xa6" : "");
+        }
+    }
+    json_appendf(tip_zones, sizeof(tip_zones), tz_pos,
+                 "\nLeft: Cycle Stack \xc2\xb7 Right: Stack Picker \xc2\xb7 Middle: Toggle Float");
+
+    size_t pos = 0;
+    pos = json_appendf(reply, cap, pos,
+                       "{\"online\":true,\"monitor\":%zu,\"monitor_count\":%zu,\"device\":",
+                       mon_1b, mon_total);
+    pos = json_append_wide(reply, cap, pos, mon->device_name);
+    pos = json_appendf(reply, cap, pos, ",\"layout\":");
+    pos = json_append_escaped(reply, cap, pos, layout_utf8);
+    pos = json_appendf(reply, cap, pos, ",\"layout_short\":");
+    pos = json_append_escaped(reply, cap, pos, layout_short);
+    pos = json_appendf(reply, cap, pos, ",\"layout_icon\":");
+    pos = json_append_escaped(reply, cap, pos, layout_icon);
+    pos = json_appendf(reply, cap, pos, ",\"zones_dots\":");
+    pos = json_append_escaped(reply, cap, pos, zones_dots);
+    pos = json_appendf(reply, cap, pos, ",\"zones_compact\":");
+    pos = json_append_escaped(reply, cap, pos, zones_compact);
+    pos = json_appendf(reply, cap, pos,
+                       ",\"selected_zone\":%zu,\"zone_count\":%zu,"
+                       "\"stack_active\":%zu,\"stack_count\":%zu,\"total_windows\":%zu,"
+                       "\"mode_icon\":",
+                       mon_selected ? (selected_zone + 1) : 0, mon->zone_count,
+                       stack_act, stack_cnt, total_windows);
+    pos = json_append_escaped(reply, cap, pos, mode_icon);
+    pos = json_appendf(reply, cap, pos, ",\"stack_label\":");
+    pos = json_append_escaped(reply, cap, pos, stack_label);
+    pos = json_appendf(reply, cap, pos, ",\"badge\":");
+    pos = json_append_escaped(reply, cap, pos, badge);
+    pos = json_appendf(reply, cap, pos,
+                       ",\"floating\":%s,\"fullscreen\":%s,\"resized\":%s,\"tooltip_layout\":",
+                       is_float ? "true" : "false",
+                       is_full ? "true" : "false",
+                       resized ? "true" : "false");
+    pos = json_append_escaped(reply, cap, pos, tip_layout);
+    pos = json_appendf(reply, cap, pos, ",\"tooltip_zones\":");
+    pos = json_append_escaped(reply, cap, pos, tip_zones);
+    json_appendf(reply, cap, pos, "}\n");
 }
 
 static void dispatch_request(IpcRequest *req, void (*on_reload)(void)) {
@@ -231,6 +538,12 @@ static void dispatch_request(IpcRequest *req, void (*on_reload)(void)) {
     if (_stricmp(cmd, "query") == 0) {
         hooks_sync_virtual_desktop();
         build_query_reply(req->reply, sizeof(req->reply));
+        return;
+    }
+
+    if (_stricmp(cmd, "yasb") == 0) {
+        hooks_sync_virtual_desktop();
+        build_yasb_reply(arg, req->reply, sizeof(req->reply));
         return;
     }
 
@@ -374,6 +687,59 @@ static void dispatch_request(IpcRequest *req, void (*on_reload)(void)) {
     else if (_strnicmp(cmd, "snap_zone_", 10) == 0 && cmd[10] >= '1' && cmd[10] <= '8' && cmd[11] == '\0') {
         zones_add_window(hmon, (size_t)(cmd[10] - '1'), active);
         overlay_update_selection_border();
+    } else if (_stricmp(cmd, "select_zone") == 0) {
+        int z = atoi(arg);
+        MonitorZones *mon = zones_get_monitor(hmon);
+        if (mon != nullptr && z >= 1 && (size_t)z <= mon->zone_count) {
+            size_t zidx = (size_t)(z - 1);
+            zones_set_selected_zone(hmon, zidx);
+            const ZoneStack *zs = &mon->zones[zidx];
+            if (zs->count > 0) {
+                size_t aidx = (zs->active_idx < zs->count) ? zs->active_idx : 0;
+                zones_activate_window(zs->windows[aidx]);
+            }
+            overlay_show_explicit_selection();
+        } else {
+            ok  = false;
+            err = "zone out of range for current layout";
+        }
+    } else if (_stricmp(cmd, "layout_picker") == 0 || _stricmp(cmd, "pick_layout") == 0) {
+        if (panel_is_open() || panel_closed_just_now()) {
+            panel_close();
+        } else {
+            POINT cursor = {};
+            GetCursorPos(&cursor);
+            HMONITOR cmon = MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST);
+            panel_show_layouts(cmon != nullptr ? cmon : hmon, cursor);
+        }
+        snprintf(req->reply, sizeof(req->reply), "{\"ok\":true}\n");
+        return;
+    } else if (_stricmp(cmd, "stack_picker") == 0 || _stricmp(cmd, "pick_stack") == 0) {
+        if (panel_is_open() || panel_closed_just_now()) {
+            panel_close();
+        } else {
+            HMONITOR smon = nullptr;
+            size_t   sidx = 0;
+            if ((zones_find_window(active, &smon, &sidx, nullptr) ||
+                 zones_get_selected_zone(&smon, &sidx, nullptr)) &&
+                panel_show_stack(smon, sidx)) {
+                // Opened native stack picker
+            } else {
+                overlay_reveal_selection_border();
+                overlay_show_stack_indicator_for_selected();
+            }
+        }
+        snprintf(req->reply, sizeof(req->reply), "{\"ok\":true}\n");
+        return;
+    } else if (_stricmp(cmd, "edit_layout") == 0) {
+        if (editor_is_open()) {
+            editor_close();
+        } else {
+            panel_close();
+            editor_open(hmon);
+        }
+        snprintf(req->reply, sizeof(req->reply), "{\"ok\":true}\n");
+        return;
     } else {
         ok  = false;
         err = "unknown command";
@@ -706,89 +1072,4 @@ void ipc_shutdown(void) {
         g_ipc_thread = nullptr;
     }
     close_handles();
-}
-int ipc_client_main(int argc, char *argv[]) {
-    if (argc < 3) {
-        fputs("Usage: wmstack msg <layout|snap|cycle|move|select|swap|last|grow|shrink|reset|float|fullscreen|reload|quit|query|subscribe> [arg]\n", stderr);
-        return 1;
-    }
-
-    const char *cmd = argv[2];
-    const char *arg = (argc >= 4) ? argv[3] : "";
-
-    char payload[1024] = {};
-    size_t pos         = 0;
-    pos += (size_t)snprintf(payload + pos, sizeof(payload) - pos, "{\"cmd\":");
-    pos = json_append_escaped(payload, sizeof(payload), pos, cmd);
-    if (arg[0] != '\0') {
-        pos += (size_t)snprintf(payload + pos, sizeof(payload) - pos, ",\"arg\":");
-        pos = json_append_escaped(payload, sizeof(payload), pos, arg);
-    }
-    snprintf(payload + pos, sizeof(payload) - pos, "}\n");
-
-    wchar_t pipe_name[64] = {};
-    get_pipe_name(pipe_name, 64);
-
-    HANDLE pipe = CreateFileW(pipe_name, GENERIC_READ | GENERIC_WRITE, 0, nullptr,
-                              OPEN_EXISTING, 0, nullptr);
-    if (pipe == INVALID_HANDLE_VALUE && GetLastError() == ERROR_PIPE_BUSY) {
-        if (WaitNamedPipeW(pipe_name, 2000)) {
-            pipe = CreateFileW(pipe_name, GENERIC_READ | GENERIC_WRITE, 0, nullptr,
-                               OPEN_EXISTING, 0, nullptr);
-        }
-    }
-    if (pipe == INVALID_HANDLE_VALUE) {
-        puts("{\"ok\":false,\"error\":\"WMStack is not running\"}");
-        fflush(stdout);
-        return 1;
-    }
-
-    DWORD written = 0;
-    BOOL  wok     = WriteFile(pipe, payload, (DWORD)strlen(payload), &written, nullptr);
-    if (!wok) {
-        CloseHandle(pipe);
-        puts("{\"ok\":false,\"error\":\"failed to send command\"}");
-        fflush(stdout);
-        return 1;
-    }
-
-    char   reply[8192] = {};
-    size_t total       = 0;
-    if (_stricmp(cmd, "subscribe") == 0) { // One line per change, until WMStack or the reader quits
-        DWORD read = 0;
-        bool  any  = false;
-        while (ReadFile(pipe, reply, sizeof(reply), &read, nullptr) && read > 0) {
-            any = true;
-            if (fwrite(reply, 1, read, stdout) != read || fflush(stdout) != 0) {
-                break;
-            }
-        }
-        CloseHandle(pipe);
-        return any ? 0 : 1;
-    }
-    while (total + 1 < sizeof(reply)) {
-        DWORD read = 0;
-        if (!ReadFile(pipe, reply + total, (DWORD)(sizeof(reply) - 1 - total), &read, nullptr) || read == 0) {
-            break;
-        }
-        total += read;
-        if (memchr(reply, '\n', total) != nullptr) {
-            break;
-        }
-    }
-    reply[total] = '\0';
-    CloseHandle(pipe);
-
-    if (total == 0) {
-        puts("{\"ok\":false,\"error\":\"empty reply\"}");
-        fflush(stdout);
-        return 1;
-    }
-
-    fputs(reply, stdout);
-    if (reply[total - 1] != '\n') {
-        putchar('\n');
-    }
-    fflush(stdout);
-    return (strstr(reply, "\"ok\":false") != nullptr) ? 1 : 0;
 }

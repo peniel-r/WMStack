@@ -1,0 +1,634 @@
+# yaml-language-server: $schema=https://raw.githubusercontent.com/amnweb/yasb/main/schema.json
+#
+# WMStack macOS Monochrome — YASB v2.1+ Configuration
+#
+# Edge-to-edge 28px docked top menu bar styled after macOS Sonoma / Sequoia
+# with strictly monochrome icons & indicators and native WMStack awareness.
+#
+# WMStack IPC controls in the bar:
+#   - Apple Menu (far left) : Layout presets, Layout Picker, Stack Picker, Layout Editor, Float, Reset, Reload
+#   - Layout Indicator      : Left = Layout Picker, Right = Cycle Layout, Middle = Reset Splits
+#   - Zone & Stack Strip    : Left = Cycle Stack, Right = Stack Picker, Middle = Toggle Float
+#   - Spaces (Desktops)     : Left = Switch Virtual Desktop (isolated WMStack state), Right = Manage Desktops
+#   - Control Center        : Includes WMStack Quick Action tiles (Layouts, Edit Zones, Float Win)
+
+watch_stylesheet: true
+watch_config: true
+debug: false
+update_check: true
+
+tooltip:
+  offset: 6
+  blur_effect:
+    enabled: true
+    dark_mode: true
+    round_corners: true
+    round_corners_type: "normal"
+    border_color: "#38383C"
+
+bars:
+  primary-bar:
+    enabled: true
+    screens: ["primary"]
+    class_name: "yasb-bar"
+    alignment:
+      position: "top"
+      align: "center"
+    animation:
+      enabled: true
+      duration: 150
+      type: "fade"
+    blur_effect:
+      enabled: true
+      dark_mode: true
+      round_corners: false
+      round_corners_type: "normal"
+      border_color: "None"
+    window_flags:
+      always_on_top: false
+      windows_app_bar: true
+      hide_on_fullscreen: true
+    dimensions:
+      width: "100%"
+      height: 28
+    padding:
+      top: 0
+      left: 0
+      bottom: 0
+      right: 0
+    layouts:
+      left:
+        alignment: "left"
+        stretch: true
+      center:
+        alignment: "center"
+        stretch: false
+      right:
+        alignment: "right"
+        stretch: true
+    widgets:
+      left: ["apple_menu", "active_app", "wmstack_primary", "spaces", "active_title"]
+      center: []
+      right:
+        - "media"
+        - "tray_overflow"
+        - "focus_dnd"
+        - "bluetooth"
+        - "wifi"
+        - "volume"
+        - "battery"
+        - "spotlight"
+        - "control_center"
+        - "notifications"
+        - "clock"
+
+  secondary-bar:
+    enabled: true
+    screens: ["*"]
+    class_name: "yasb-bar"
+    alignment:
+      position: "top"
+      align: "center"
+    animation:
+      enabled: true
+      duration: 150
+      type: "fade"
+    blur_effect:
+      enabled: true
+      dark_mode: true
+      round_corners: false
+      round_corners_type: "normal"
+      border_color: "None"
+    window_flags:
+      always_on_top: false
+      windows_app_bar: true
+      hide_on_fullscreen: true
+    dimensions:
+      width: "100%"
+      height: 28
+    padding:
+      top: 0
+      left: 0
+      bottom: 0
+      right: 0
+    layouts:
+      left:
+        alignment: "left"
+        stretch: true
+      center:
+        alignment: "center"
+        stretch: false
+      right:
+        alignment: "right"
+        stretch: true
+    widgets:
+      left: ["apple_menu", "active_app", "wmstack_secondary", "spaces", "active_title"]
+      center: []
+      right: ["control_center", "clock"]
+
+widgets:
+  # ───────────────────────────── Left: Apple + WMStack Menu ─────────────────────────────
+  apple_menu:
+    type: "yasb.home.HomeWidget"
+    options:
+      label: "<span>\uf179</span>"
+      power_menu: true
+      system_menu: true
+      blur: true
+      round_corners: true
+      round_corners_type: "normal"
+      border_color: "#38383C"
+      alignment: "left"
+      direction: "down"
+      offset_top: 4
+      offset_left: 6
+      menu_labels:
+        about: "About This PC"
+        system: "System Settings…"
+        task_manager: "Activity Monitor"
+        sleep: "Sleep"
+        restart: "Restart…"
+        shutdown: "Shut Down…"
+        hibernate: "Hibernate"
+        lock: "Lock Screen"
+        logout: "Log Out…"
+      menu_list:
+        - { title: "WMStack · Layout Picker…", command: "wmstackc.exe layout_picker", show_window: false }
+        - { title: "WMStack · Stack Picker…", command: "wmstackc.exe stack_picker", show_window: false }
+        - { title: "WMStack · Edit Layout…", command: "wmstackc.exe edit_layout", show_window: false }
+        - { separator: true }
+        - { title: "Layout · 50/50 Split", command: "wmstackc.exe layout split_50_50", show_window: false }
+        - { title: "Layout · 3-Column", command: "wmstackc.exe layout columns_3", show_window: false }
+        - { title: "Layout · 60/40 Main + Stack", command: "wmstackc.exe layout main_60_40", show_window: false }
+        - { title: "Layout · 2×2 Grid", command: "wmstackc.exe layout grid_2x2", show_window: false }
+        - { title: "Layout · Uniwindow", command: "wmstackc.exe layout uniwindow", show_window: false }
+        - { separator: true }
+        - { title: "Toggle Float Window", command: "wmstackc.exe float", show_window: false }
+        - { title: "Toggle Fullscreen", command: "wmstackc.exe fullscreen", show_window: false }
+        - { title: "Reset Zone Splits", command: "wmstackc.exe reset", show_window: false }
+        - { title: "Reload WMStack Config", command: "wmstackc.exe reload", show_window: false }
+        - { title: "Start WMStack", command: "wmstack.exe", show_window: false }
+      callbacks:
+        on_left: "toggle_menu"
+        on_middle: "exec wmstackc.exe edit_layout"
+        on_right: "exec wmstackc.exe layout_picker"
+
+  active_app:
+    type: "yasb.active_window.ActiveWindowWidget"
+    options:
+      class_name: "macos-app-name"
+      label: "{win[process][name]}"
+      label_alt: "{win[app_name]}"
+      label_no_window: "Desktop"
+      label_icon: false
+      max_length: 22
+      max_length_ellipsis: "…"
+      monitor_exclusive: true
+      rewrite:
+        - pattern: "^explorer\\.exe$"
+          replacement: "Explorer"
+        - pattern: "^Code\\.exe$"
+          replacement: "Code"
+        - pattern: "^WindowsTerminal\\.exe$"
+          replacement: "Terminal"
+        - pattern: "^pwsh\\.exe$"
+          replacement: "PowerShell"
+        - pattern: "^powershell\\.exe$"
+          replacement: "PowerShell"
+        - pattern: "^(.+?)\\.exe$"
+          replacement: "\\1"
+          case: "title"
+      callbacks:
+        on_left: "toggle_label"
+        on_middle: "exec wmstackc.exe float"
+        on_right: "exec wmstackc.exe stack_picker"
+
+  # ───────────────────────────── WMStack Monochrome Capsule ─────────────────────────────
+  wmstack_primary:
+    type: "yasb.grouper.GrouperWidget"
+    options:
+      class_name: "wmstack-capsule"
+      widgets: ["wmstack_layout_primary", "wmstack_zones_primary"]
+      collapse_options:
+        enabled: false
+
+  wmstack_secondary:
+    type: "yasb.grouper.GrouperWidget"
+    options:
+      class_name: "wmstack-capsule"
+      widgets: ["wmstack_layout_secondary", "wmstack_zones_secondary"]
+      collapse_options:
+        enabled: false
+
+  wmstack_layout_primary:
+    type: "yasb.custom.CustomWidget"
+    options:
+      class_name: "wmstack-layout"
+      label: "{data[layout_icon]}  {data[layout_short]}"
+      label_alt: "{data[layout_icon]}  {data[layout]}"
+      label_placeholder: "\uebeb  WM"
+      tooltip: true
+      tooltip_label: "{data[tooltip_layout]}"
+      exec_options:
+        run_cmd: "wmstackc.exe yasb primary"
+        run_interval: 400
+        return_format: "json"
+        hide_empty: false
+        use_shell: false
+        encoding: "utf-8"
+      callbacks:
+        on_left: "exec wmstackc.exe layout_picker"
+        on_middle: "exec wmstackc.exe reset"
+        on_right: "exec wmstackc.exe cycle layout"
+
+  wmstack_zones_primary:
+    type: "yasb.custom.CustomWidget"
+    options:
+      class_name: "wmstack-zones"
+      label: "{data[zones_dots]}  {data[mode_icon]} {data[badge]}"
+      label_alt: "{data[mode_icon]}  {data[zones_compact]}"
+      label_placeholder: "\u25cf \u25cb"
+      tooltip: true
+      tooltip_label: "{data[tooltip_zones]}"
+      exec_options:
+        run_cmd: "wmstackc.exe yasb primary"
+        run_interval: 400
+        return_format: "json"
+        hide_empty: false
+        use_shell: false
+        encoding: "utf-8"
+      callbacks:
+        on_left: "exec wmstackc.exe cycle next"
+        on_middle: "exec wmstackc.exe float"
+        on_right: "exec wmstackc.exe stack_picker"
+
+  wmstack_layout_secondary:
+    type: "yasb.custom.CustomWidget"
+    options:
+      class_name: "wmstack-layout"
+      label: "{data[layout_icon]}  {data[layout_short]}"
+      label_alt: "{data[layout_icon]}  {data[layout]}"
+      label_placeholder: "\uebeb  WM"
+      tooltip: true
+      tooltip_label: "{data[tooltip_layout]}"
+      exec_options:
+        run_cmd: "wmstackc.exe yasb secondary"
+        run_interval: 450
+        return_format: "json"
+        hide_empty: false
+        use_shell: false
+        encoding: "utf-8"
+      callbacks:
+        on_left: "exec wmstackc.exe layout_picker"
+        on_middle: "exec wmstackc.exe reset"
+        on_right: "exec wmstackc.exe cycle layout"
+
+  wmstack_zones_secondary:
+    type: "yasb.custom.CustomWidget"
+    options:
+      class_name: "wmstack-zones"
+      label: "{data[zones_dots]}  {data[mode_icon]} {data[badge]}"
+      label_alt: "{data[mode_icon]}  {data[zones_compact]}"
+      label_placeholder: "\u25cf \u25cb"
+      tooltip: true
+      tooltip_label: "{data[tooltip_zones]}"
+      exec_options:
+        run_cmd: "wmstackc.exe yasb secondary"
+        run_interval: 450
+        return_format: "json"
+        hide_empty: false
+        use_shell: false
+        encoding: "utf-8"
+      callbacks:
+        on_left: "exec wmstackc.exe cycle next"
+        on_middle: "exec wmstackc.exe float"
+        on_right: "exec wmstackc.exe stack_picker"
+
+  # ───────────────────────────── Virtual Desktops (Spaces) & Window Title ─────────────────────────────
+  spaces:
+    type: "yasb.windows_desktops.WorkspaceWidget"
+    options:
+      label_workspace_btn: "{index}"
+      label_workspace_active_btn: "{index}"
+      callbacks:
+        on_left: "activate_workspace"
+        on_middle: "do_nothing"
+        on_right: "toggle_context_menu"
+
+  active_title:
+    type: "yasb.active_window.ActiveWindowWidget"
+    options:
+      class_name: "macos-window-title"
+      label: "{win[title]}"
+      label_alt: ""
+      label_no_window: ""
+      label_icon: false
+      max_length: 48
+      max_length_ellipsis: "…"
+      monitor_exclusive: true
+      callbacks:
+        on_left: "toggle_label"
+        on_middle: "exec wmstackc.exe fullscreen"
+        on_right: "do_nothing"
+
+  # ───────────────────────────── Right: Monochrome macOS Status Items ─────────────────────────────
+  media:
+    type: "yasb.media_lite.MediaWidget"
+    options:
+      show_thumbnail: false
+      show_title: true
+      show_artist: false
+      scrolling_label: false
+      max_label_size: 24
+      tooltip: true
+      callbacks:
+        on_left: "toggle_media_menu"
+        on_middle: "do_nothing"
+        on_right: "do_nothing"
+      media_menu:
+        blur: true
+        artwork_background: false
+        round_corners: true
+        round_corners_type: "normal"
+        border_color: "#38383C"
+        alignment: "right"
+        direction: "down"
+        offset_top: 4
+        offset_left: 0
+        image_size: 148
+        thumbnail_corner_radius: 8
+
+  tray_overflow:
+    type: "yasb.systray.SystrayWidget"
+    options:
+      class_name: "systray"
+      label_collapsed: "\uf104"
+      label_expanded: "\uf105"
+      label_position: "left"
+      icon_size: 15
+      pin_click_modifier: "alt"
+      show_unpinned: false
+      show_unpinned_button: true
+      show_in_popup: true
+      icons_per_row: 5
+      popup:
+        blur: true
+        round_corners: true
+        round_corners_type: "normal"
+        border_color: "#38383C"
+        alignment: "center"
+        direction: "down"
+        offset_top: 4
+        offset_left: 0
+      show_battery: false
+      show_volume: false
+      show_network: false
+      use_hook: true
+
+  focus_dnd:
+    type: "yasb.dnd.DndWidget"
+    options:
+      label: "<span>{icon}</span>"
+      label_alt: "<span>{icon}</span>"
+      tooltip: true
+      icons:
+        disabled: "\U000F0594"
+        priority: "\uf186"
+        alarms: "\uf186"
+      callbacks:
+        on_left: "toggle_status"
+        on_middle: "do_nothing"
+        on_right: "cycle_status"
+
+  bluetooth:
+    type: "yasb.bluetooth.BluetoothWidget"
+    options:
+      label: "<span>{icon}</span>"
+      label_alt: "<span>{icon}</span>"
+      tooltip: true
+      icons:
+        bluetooth_on: "\U000F00AF"
+        bluetooth_off: "\U000F00B2"
+        bluetooth_connected: "\U000F00B1"
+      callbacks:
+        on_left: "toggle_menu"
+        on_middle: "do_nothing"
+        on_right: "do_nothing"
+      menu_config:
+        blur: true
+        round_corners: true
+        round_corners_type: "normal"
+        border_color: "#38383C"
+        alignment: "right"
+        direction: "down"
+        offset_top: 4
+        offset_left: 0
+
+  wifi:
+    type: "yasb.wifi.WifiWidget"
+    options:
+      label: "<span>{wifi_icon}</span>"
+      label_alt: "<span>{wifi_icon}</span>"
+      update_interval: 5000
+      ethernet_label: "<span>{wifi_icon}</span>"
+      ethernet_label_alt: "<span>{wifi_icon}</span>"
+      ethernet_icon: "\U000F0200"
+      get_exact_wifi_strength: false
+      wifi_icons:
+        - "\U000F092E"
+        - "\U000F091F"
+        - "\U000F0922"
+        - "\U000F0925"
+        - "\U000F0928"
+      callbacks:
+        on_left: "toggle_menu"
+        on_middle: "exec cmd.exe /c start ms-settings:network"
+        on_right: "do_nothing"
+      menu_config:
+        blur: true
+        round_corners: true
+        round_corners_type: "normal"
+        border_color: "#38383C"
+        alignment: "right"
+        direction: "down"
+        offset_top: 4
+        offset_left: 0
+
+  volume:
+    type: "yasb.volume.VolumeWidget"
+    options:
+      label: "<span>{icon}</span>"
+      label_alt: "<span>{icon}</span>{level}"
+      tooltip: true
+      icons:
+        - "\U000F075F"
+        - "\U000F057F"
+        - "\U000F0580"
+        - "\U000F0580"
+        - "\U000F057E"
+      audio_menu:
+        blur: true
+        round_corners: true
+        round_corners_type: "normal"
+        border_color: "#38383C"
+        alignment: "right"
+        direction: "down"
+        offset_top: 4
+        offset_left: 0
+        show_apps: true
+        show_app_labels: false
+        show_app_icons: true
+        show_apps_expanded: false
+        app_icons:
+          toggle_down: "\uf078"
+          toggle_up: "\uf077"
+      callbacks:
+        on_left: "toggle_volume_menu"
+        on_middle: "toggle_label"
+        on_right: "toggle_mute"
+
+  battery:
+    type: "yasb.battery.BatteryWidget"
+    options:
+      label: "<span>{icon}</span>{percent}%"
+      label_alt: "<span>{icon}</span>"
+      hide_unsupported: true
+      update_interval: 5000
+      charging_options:
+        icon_format: "{charging_icon}{icon}"
+        blink_charging_icon: false
+        blink_interval: 1000
+      status_icons:
+        icon_charging: "\uf0e7"
+        icon_critical: "\uf244"
+        icon_low: "\uf243"
+        icon_medium: "\uf242"
+        icon_high: "\uf241"
+        icon_full: "\uf240"
+      callbacks:
+        on_left: "toggle_label"
+        on_middle: "do_nothing"
+        on_right: "do_nothing"
+
+  spotlight:
+    type: "yasb.quick_launch.QuickLaunchWidget"
+    options:
+      label: "<span>\uf002</span>"
+      search_placeholder: "Spotlight Search"
+      show_icons: true
+      icon_size: 28
+      compact_mode: true
+      providers:
+        apps:
+          enabled: true
+          max_recent: 8
+          prefix: "*"
+          priority: 0
+          show_description: true
+          show_recent: true
+        calculator:
+          enabled: true
+          prefix: "="
+          priority: 1
+        unit_converter:
+          enabled: true
+          prefix: "~"
+          priority: 2
+        window_switcher:
+          enabled: true
+          prefix: "win"
+          priority: 3
+        settings:
+          enabled: true
+          prefix: "@"
+          priority: 4
+        system_commands:
+          enabled: true
+          prefix: ">"
+          priority: 5
+      popup:
+        width: 680
+        height: 440
+        blur: true
+        round_corners: true
+        round_corners_type: "normal"
+        border_color: "#38383C"
+        dark_mode: true
+      callbacks:
+        on_left: "toggle_quick_launch"
+        on_middle: "do_nothing"
+        on_right: "do_nothing"
+
+  control_center:
+    type: "yasb.control_center.ControlCenterWidget"
+    options:
+      label: "<span>\U000F1542</span>"
+      tooltip: true
+      sections_order: ["system_controls", "quick_actions", "sliders", "media", "power"]
+      popup:
+        blur: true
+        alignment: "right"
+        direction: "down"
+        border_color: "#38383C"
+        round_corners: true
+        round_corners_type: "normal"
+        offset_top: 4
+        offset_left: 0
+      sections:
+        quick_actions:
+          show: true
+          columns: 3
+          actions:
+            - { id: "toggle_dnd", label: "Focus", icon: "\uf285" }
+            - { id: "toggle_theme", label: "Appearance", icon: "\ue708" }
+            - { id: "screenshot", label: "Screenshot", icon: "\ue91b" }
+            - { id: "wmstack_layouts", label: "Layouts", icon: "\ue737", command: "wmstackc.exe layout_picker" }
+            - { id: "wmstack_editor", label: "Edit Zones", icon: "\ue70f", command: "wmstackc.exe edit_layout" }
+            - { id: "wmstack_float", label: "Float Win", icon: "\ue8a7", command: "wmstackc.exe float" }
+        sliders:
+          show: true
+        media:
+          show: true
+        power:
+          show: true
+      callbacks:
+        on_left: "toggle_menu"
+
+  notifications:
+    type: "yasb.notifications.NotificationsWidget"
+    options:
+      label: "<span>{icon}</span>"
+      label_alt: "<span>{icon}</span>{count}"
+      hide_empty: true
+      tooltip: true
+      icons:
+        new: "\U000F009C"
+        default: "\U000F009A"
+      callbacks:
+        on_left: "toggle_menu"
+        on_middle: "clear_notifications"
+        on_right: "toggle_notification"
+
+  clock:
+    type: "yasb.clock.ClockWidget"
+    options:
+      class_name: "macos-clock"
+      label: "{%a %b %d  %I:%M %p}"
+      label_alt: "{%a %d %b  %H:%M}"
+      tooltip: true
+      update_interval: 1000
+      calendar:
+        blur: true
+        round_corners: true
+        round_corners_type: "normal"
+        border_color: "#38383C"
+        alignment: "right"
+        direction: "down"
+        offset_top: 4
+        offset_left: 0
+        show_holidays: false
+        show_week_numbers: false
+      callbacks:
+        on_left: "toggle_calendar"
+        on_middle: "do_nothing"
+        on_right: "toggle_label"
