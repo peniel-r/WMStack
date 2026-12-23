@@ -330,7 +330,7 @@ static LRESULT CALLBACK tray_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM
 
         case WM_REFRESH_MONITORS:
             if (hooks_sync_virtual_desktop()) {
-                zones_refresh_monitors();
+                zones_on_display_changed();
                 overlay_hide();
                 overlay_invalidate_cache();
                 overlay_update_selection_border();

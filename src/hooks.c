@@ -12,6 +12,7 @@ constexpr ULONG_PTR WMSTACK_SYNTHETIC_TAG    = 0x574D5354u; // 'WMST'
 constexpr size_t    MAX_PENDING_SHOW         = 32;
 constexpr UINT      NEW_WINDOW_DELAY_MS      = 150;
 constexpr UINT      PENDING_POLL_MS          = 30;
+constexpr UINT      MINIMIZE_SETTLE_MS       = 150; // Tells one minimized window from Show Desktop
 
 typedef struct {
     BOOL          arranging;
@@ -26,7 +27,8 @@ static HWINEVENTHOOK g_hook_destroy    = nullptr;
 static HWINEVENTHOOK g_hook_movesize   = nullptr;
 static HWINEVENTHOOK g_hook_foreground = nullptr;
 static HWINEVENTHOOK g_hook_cloak      = nullptr;
-static HWINEVENTHOOK g_hook_show       = nullptr;
+static HWINEVENTHOOK g_hook_show       = nullptr; // Show and hide
+static HWINEVENTHOOK g_hook_minimize   = nullptr;
 static HHOOK         g_hook_keyboard   = nullptr;
 
 typedef struct {
@@ -37,6 +39,7 @@ typedef struct {
 static PendingShowWindow g_pending_show[MAX_PENDING_SHOW] = {};
 static size_t            g_pending_show_count             = 0;
 static UINT_PTR          g_pending_timer_id               = 0;
+static UINT_PTR          g_minimize_timer_id              = 0;
 
 static bool g_override_win_snap = true;
 static UINT g_drag_modifier_vk  = VK_SHIFT;
@@ -340,6 +343,25 @@ static VOID CALLBACK pending_show_timer_proc(
     }
 }
 
+static void stop_minimize_timer(void) {
+    if (g_minimize_timer_id != 0) {
+        KillTimer(nullptr, g_minimize_timer_id);
+        g_minimize_timer_id = 0;
+    }
+}
+
+static VOID CALLBACK minimize_timer_proc(
+    [[maybe_unused]] HWND hwnd,
+    [[maybe_unused]] UINT msg,
+    [[maybe_unused]] UINT_PTR timer_id,
+    [[maybe_unused]] DWORD tick_ms
+) {
+    stop_minimize_timer();
+    if (hooks_sync_virtual_desktop() && zones_process_minimized()) {
+        overlay_update_selection_border();
+    }
+}
+
 static void enqueue_pending_show(HWND hwnd) {
     if (hwnd == nullptr || zones_find_window(hwnd, nullptr, nullptr, nullptr)) {
         return;
@@ -479,8 +501,34 @@ static VOID CALLBACK win_event_proc(
         return;
     }
 
+    // Most hide events are tooltips and menus; skip them before the desktop query
+    if ((event == EVENT_OBJECT_HIDE || event == EVENT_SYSTEM_MINIMIZESTART) && !zones_tracks_window(hwnd)) {
+        return;
+    }
+
     bool ready = hooks_sync_virtual_desktop();
     switch (event) {
+        case EVENT_OBJECT_HIDE:
+            if (ready && zones_on_window_hidden(hwnd)) {
+                overlay_update_selection_border();
+            }
+            break;
+
+        case EVENT_SYSTEM_MINIMIZESTART:
+            stop_minimize_timer();
+            g_minimize_timer_id = SetTimer(nullptr, 0, MINIMIZE_SETTLE_MS, minimize_timer_proc);
+            break;
+
+        case EVENT_SYSTEM_MINIMIZEEND:
+            if (ready) {
+                bool stacked = zones_on_window_restored(hwnd);
+                overlay_update_selection_border();
+                if (stacked) {
+                    overlay_show_stack_indicator_for_selected();
+                }
+            }
+            break;
+
         case EVENT_OBJECT_DESTROY:
             if (g_is_dragging && hwnd == g_drag_hwnd) {
                 hooks_cancel_drag();
@@ -573,7 +621,12 @@ bool hooks_init(bool override_windows_snap, UINT drag_modifier_vk) {
     );
 
     g_hook_show = SetWinEventHook(
-        EVENT_OBJECT_SHOW, EVENT_OBJECT_SHOW,
+        EVENT_OBJECT_SHOW, EVENT_OBJECT_HIDE,
+        nullptr, win_event_proc, 0, 0, flags
+    );
+
+    g_hook_minimize = SetWinEventHook(
+        EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND,
         nullptr, win_event_proc, 0, 0, flags
     );
 
@@ -589,6 +642,7 @@ bool hooks_init(bool override_windows_snap, UINT drag_modifier_vk) {
         g_hook_foreground == nullptr ||
         g_hook_cloak == nullptr ||
         g_hook_show == nullptr ||
+        g_hook_minimize == nullptr ||
         g_hook_keyboard == nullptr) {
         hooks_shutdown();
         return false;
@@ -604,6 +658,7 @@ bool hooks_init(bool override_windows_snap, UINT drag_modifier_vk) {
 void hooks_shutdown(void) {
     hooks_cancel_drag();
     stop_pending_show_tracking();
+    stop_minimize_timer();
     hooks_restore_windows_snap();
     hooks_restore_focus_follows_mouse();
 
@@ -614,6 +669,10 @@ void hooks_shutdown(void) {
     if (g_hook_show != nullptr) {
         UnhookWinEvent(g_hook_show);
         g_hook_show = nullptr;
+    }
+    if (g_hook_minimize != nullptr) {
+        UnhookWinEvent(g_hook_minimize);
+        g_hook_minimize = nullptr;
     }
     if (g_hook_destroy != nullptr) {
         UnhookWinEvent(g_hook_destroy);

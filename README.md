@@ -33,15 +33,16 @@ It is a single native executable with no runtime dependencies. It runs from the 
 - **Window stacks**: each zone holds up to 32 windows. Cycle through them with <kbd>Win</kbd>+<kbd>PgUp</kbd> / <kbd>PgDn</kbd>.
 - **Drag-to-zone overlay**: hold a modifier while dragging a window to see the zones on that monitor and drop the window into one.
 - **Keyboard driven**: move windows between zones and across monitors, select zones, snap to a zone by number and switch layouts. Every binding can be changed.
-- **Multi-monitor and per-monitor DPI aware**: each monitor has its own layout. Windows on a monitor you unplug are shown again.
+- **Multi-monitor and per-monitor DPI aware**: each monitor has its own layout. Windows on a monitor you unplug are shown again, and return to their stacks when you plug it back in.
 - **Virtual desktop isolation**: each Windows virtual desktop keeps its own monitor layouts, stacks and zone selection while WMStack runs. Switch desktops without pulling other desktops' windows into view.
 - **Selection border**: a click-through border around the selected zone, in your Windows accent color or any color you choose.
 - **Gaps and padding**: gaps between zones and padding at the screen edges, in pixels or as a percentage.
 - **Auto-arrange**: on startup, layout change or config reload, existing windows are placed into zones.
 - **Exclusions**: dialogs and popups are ignored automatically. You can also exclude windows by process name, window class or title.
 - **Takes over Windows Snap** (optional): turns off Aero Snap and the Windows 11 Snap bar while WMStack runs and turns them back on when it exits.
+- **Follows your windows**: minimizing a window or closing it to the tray reveals the next one in its stack; bringing it back returns it to its zone.
 - **Safe exit**: hidden windows and Snap settings are restored on quit, crash, logoff or from the tray menu.
-- **Live reload**: edit `wmstack.toml` and choose **Reload Config** from the tray menu. A notification reports any errors.
+- **Live reload**: saving `wmstack.toml` applies it right away. A notification reports any errors.
 - **Start with Windows**: a tray menu option. No installer or service needed.
 
 ## Requirements
@@ -150,7 +151,7 @@ WMStack looks for `wmstack.toml` in these places, in order:
 3. `%APPDATA%\wmstack\wmstack.toml` (created with defaults on first run)
 4. `%USERPROFILE%\.config\wmstack\wmstack.toml`
 
-After editing it, choose **Reload Config** from the tray menu. The fully commented reference is [`wmstack.toml`](wmstack.toml). The sections below cover each part.
+Saving the file applies it automatically. With `[general] watch_config = false`, choose **Reload Config** from the tray menu instead. The fully commented reference is [`wmstack.toml`](wmstack.toml). The sections below cover each part.
 
 <details>
 <summary><b><code>[general]</code></b></summary>
@@ -339,13 +340,19 @@ Set `override_windows_snap = false`, start WMStack with `--keep-windows-snap`, o
 <details>
 <summary><b>My shortcuts don't work in some apps.</b></summary>
 
-Windows does not send keyboard hook events from elevated (administrator) windows to programs that are not elevated. The backup hotkeys cover most cases. For full coverage, run WMStack as administrator.
+Windows does not send keyboard hook events from elevated (administrator) windows to programs that are not elevated. The backup hotkeys cover most cases. WMStack cannot move those windows either, so it leaves them untiled. For full coverage, run WMStack as administrator.
 </details>
 
 <details>
 <summary><b>An app won't tile or behaves strangely.</b></summary>
 
 Add it to `[exclusions]` by process name, window class or title, then reload the config. To find a window's class name, use a tool like Spy++ or WinSpy.
+</details>
+
+<details>
+<summary><b><code>git-graph</code> says "unknown object format 'sha256'".</b></summary>
+
+This repository uses SHA-256 object IDs, which git-graph cannot read. Run `pwsh -File ./scripts/git-graph.ps1` instead; it accepts the same options and shows the real commit IDs.
 </details>
 
 ## Contributing

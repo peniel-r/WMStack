@@ -35,6 +35,8 @@ typedef struct {
     bool     has_last_zone;
     GUID     last_desktop_id;
     bool     has_last_desktop;
+    bool     detached;          // Left its zone by being minimized or hidden; returns there when shown
+    bool     minimized_in_zone; // Minimized together with others (Show Desktop); still in its stack
 } WindowState;
 
 static WindowState g_win_states[MAX_WINDOW_STATES] = {};
@@ -93,6 +95,15 @@ static void remove_window_state(HWND hwnd) {
 static bool is_window_floating(HWND hwnd) {
     WindowState *st = find_window_state(hwnd);
     return (st != nullptr && st->is_floating);
+}
+
+// Remember where a window was before it was tiled, so floating it can put it back
+static WindowState *remember_original_rect(HWND hwnd) {
+    WindowState *st = get_or_create_window_state(hwnd);
+    if (st != nullptr && !st->has_original_rect) {
+        st->has_original_rect = GetWindowRect(hwnd, &st->original_rect) != 0;
+    }
+    return st;
 }
 
 static void init_builtin_layouts(LONG uniwindow_pad) {
@@ -228,6 +239,7 @@ static bool g_virtual_desktops = true;
 static ULONGLONG g_last_desktop_reconcile = 0;
 
 static bool hidden_on_active_desktop(HWND hwnd);
+static bool remove_window_from_all_zones_ex(HWND hwnd, bool focus_replacement);
 
 static bool window_on_active_desktop(HWND hwnd) {
     if (!g_virtual_desktops) {
@@ -681,7 +693,8 @@ static void journal_save(void) {
     size_t write = 0;
     for (size_t i = 0; i < g_hidden_count; i++) {
         if (IsWindow((HWND)(uintptr_t)g_hidden[i].hwnd)) {
-            g_hidden[write++] = g_hidden[i];
+            g_hidden_desktops[write] = g_hidden_desktops[i]; // Parallel array
+            g_hidden[write++]        = g_hidden[i];
         }
     }
     g_hidden_count = write;
@@ -903,6 +916,10 @@ static BOOL CALLBACK enum_monitors_proc(
     // Update existing monitor slot if already tracked
     for (size_t i = 0; i < g_monitor_count; i++) {
         if (g_monitors[i].handle == hmon) {
+            if (!EqualRect(&g_monitors[i].work_area, &mi.rcWork) ||
+                !EqualRect(&g_monitors[i].monitor_area, &mi.rcMonitor)) {
+                g_monitors[i].needs_relayout = true;
+            }
             g_monitors[i].monitor_area = mi.rcMonitor;
             g_monitors[i].work_area    = mi.rcWork;
             g_monitors[i].connected    = true;
@@ -936,6 +953,7 @@ static BOOL CALLBACK enum_monitors_proc(
         newly_allocated = true;
     }
 
+    slot->needs_relayout = !newly_allocated;
     slot->handle       = hmon;
     slot->monitor_area = mi.rcMonitor;
     slot->work_area    = mi.rcWork;
@@ -989,6 +1007,15 @@ void zones_refresh_monitors(void) {
     // Ensure windows on unplugged monitors are never stranded hidden
     for (size_t i = 0; i < g_monitor_count; i++) {
         if (!g_monitors[i].connected) {
+            // Keep the stacks so they can be refilled when the monitor comes back
+            bool occupied = false;
+            for (size_t z_idx = 0; z_idx < MAX_ZONES_PER_LAYOUT; z_idx++) {
+                occupied |= g_monitors[i].zones[z_idx].count > 0;
+            }
+            if (occupied) {
+                memcpy(g_monitors[i].parked, g_monitors[i].zones, sizeof(g_monitors[i].parked));
+                g_monitors[i].has_parked = true;
+            }
             for (size_t z_idx = 0; z_idx < MAX_ZONES_PER_LAYOUT; z_idx++) {
                 ZoneStack *z = &g_monitors[i].zones[z_idx];
                 for (size_t w_idx = 0; w_idx < z->count; w_idx++) {
@@ -999,6 +1026,67 @@ void zones_refresh_monitors(void) {
                 z->count      = 0;
                 z->active_idx = 0;
             }
+        }
+    }
+}
+
+// Forget a parked window once it is closed or deliberately placed somewhere else
+static void unpark_window(HWND hwnd) {
+    for (size_t m = 0; m < g_monitor_count; m++) {
+        if (!g_monitors[m].has_parked) {
+            continue;
+        }
+        for (size_t z_idx = 0; z_idx < MAX_ZONES_PER_LAYOUT; z_idx++) {
+            ZoneStack *z = &g_monitors[m].parked[z_idx];
+            for (size_t i = 0; i < z->count; i++) {
+                if (z->windows[i] == hwnd) {
+                    z->windows[i] = nullptr;
+                }
+            }
+        }
+    }
+}
+
+// Refill the stacks of monitors that were unplugged and are connected again
+static void restore_parked_stacks(void) {
+    for (size_t m = 0; m < g_monitor_count; m++) {
+        MonitorZones *mon = &g_monitors[m];
+        if (!mon->connected || !mon->has_parked || mon->zone_count == 0) {
+            continue;
+        }
+        mon->has_parked     = false;
+        mon->needs_relayout = true;
+
+        for (size_t p = 0; p < MAX_ZONES_PER_LAYOUT; p++) {
+            const ZoneStack *parked = &mon->parked[p];
+            size_t zone_idx = (p < mon->zone_count) ? p : mon->zone_count - 1;
+            ZoneStack *z    = &mon->zones[zone_idx];
+            HWND active     = nullptr;
+            for (size_t i = 0; i < parked->count; i++) {
+                HWND hwnd = parked->windows[i];
+                if (z->count >= MAX_STACK || !zones_is_manageable_window(hwnd)) {
+                    continue;
+                }
+                remove_window_from_all_zones_ex(hwnd, false);
+                z->windows[z->count++] = hwnd;
+                if (i == parked->active_idx || active == nullptr) {
+                    active        = hwnd;
+                    z->active_idx = z->count - 1;
+                }
+            }
+        }
+    }
+}
+
+void zones_on_display_changed(void) {
+    zones_refresh_monitors();
+    if (!g_desktop_ready) {
+        return;
+    }
+    restore_parked_stacks();
+    for (size_t m = 0; m < g_monitor_count; m++) {
+        if (g_monitors[m].connected && g_monitors[m].needs_relayout) {
+            zones_set_layout_ex(g_monitors[m].handle, g_monitors[m].layout, false);
         }
     }
 }
@@ -1146,6 +1234,7 @@ bool zones_sync_virtual_desktop(void) {
     }
     if (switched || recovered) {
         zones_refresh_monitors();
+        restore_parked_stacks();
         HMONITOR selected_hmon = g_selected_hmon;
         size_t selected_zone = g_selected_zone_idx;
         bool had_selection = g_has_selection;
@@ -1469,6 +1558,15 @@ bool zones_is_manageable_window(HWND hwnd) {
         }
     }
 
+    // Windows of elevated apps reject every placement; tiling one would only blank its zone.
+    // This changes nothing, but fails with the same access check a real placement would.
+    if (!SetWindowPos(hwnd, nullptr, 0, 0, 0, 0,
+                      SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_NOACTIVATE |
+                      SWP_NOSENDCHANGING | SWP_ASYNCWINDOWPOS) &&
+        GetLastError() == ERROR_ACCESS_DENIED) {
+        return false;
+    }
+
     return true;
 }
 
@@ -1711,7 +1809,48 @@ bool zones_snap_window(HWND hwnd, HMONITOR hmon, Zone zone) {
 
     // SWP_SHOWWINDOW makes the window visible, so it is no longer hidden by WMStack
     hidden_untrack(hwnd);
+    WindowState *st = find_window_state(hwnd);
+    if (placed && st != nullptr) {
+        st->is_fullscreen     = false;
+        st->minimized_in_zone = false;
+    }
     return placed;
+}
+
+bool zones_window_overrides_zone(HWND hwnd, const MonitorZones *mon, size_t zone_idx) {
+    if (hwnd == nullptr || mon == nullptr || zone_idx >= mon->zone_count) {
+        return false;
+    }
+    const WindowState *st = find_window_state(hwnd);
+    if (IsZoomed(hwnd) || (st != nullptr && st->is_fullscreen)) {
+        return true;
+    }
+
+    // Apps go fullscreen on their own too. A zone that fills the whole monitor proves nothing.
+    RECT screen = mon->monitor_area;
+    RECT zone   = zones_compute_pixel_rect(mon->work_area, mon->zones[zone_idx].rect);
+    RECT rc     = {};
+    RECT common = {};
+    return !EqualRect(&zone, &screen) && GetWindowRect(hwnd, &rc) &&
+           IntersectRect(&common, &rc, &screen) && EqualRect(&common, &screen);
+}
+
+// Re-place a zone's active window after its geometry changed. Minimized windows stay minimized.
+// With `keep_expanded`, maximized and fullscreen windows are left alone too: used when the user
+// did not ask for a new arrangement (desktop switch, config reload, display change).
+static void resnap_active(MonitorZones *mon, size_t zone_idx, bool keep_expanded) {
+    ZoneStack *z = &mon->zones[zone_idx];
+    if (z->count == 0) {
+        return;
+    }
+    HWND active = z->windows[z->active_idx];
+    if (!IsIconic(active) &&
+        !(keep_expanded && zones_window_overrides_zone(active, mon, zone_idx))) {
+        zones_snap_window(active, mon->handle, z->rect);
+    }
+    if (!IsWindowVisible(active)) {
+        stack_show(active, SW_SHOWNA); // Keeps the minimized/maximized state
+    }
 }
 
 static bool remove_window_from_all_zones_ex(HWND hwnd, bool focus_replacement) {
@@ -1752,7 +1891,7 @@ static bool remove_window_from_all_zones_ex(HWND hwnd, bool focus_replacement) {
                         }
                         if (was_active) {
                             HWND next = z->windows[z->active_idx];
-                            stack_show(next, SW_SHOW);
+                            stack_show(next, focus_replacement ? SW_SHOW : SW_SHOWNA);
                             zones_snap_window(next, mon->handle, z->rect);
                             if (focus_replacement) {
                                 stack_focus(next);
@@ -1808,34 +1947,32 @@ bool zones_add_window(HMONITOR hmon, size_t zone_idx, HWND hwnd) {
     }
 
     remove_window_from_all_zones_ex(hwnd, false);
+    unpark_window(hwnd);
     prune_dead_windows(mon, zone_idx, false);
 
-    // Hide the previously active window in the destination zone
-    if (target_zone->count > 0) {
-        HWND prev = target_zone->windows[target_zone->active_idx];
-        if (prev != nullptr && IsWindow(prev) && prev != hwnd) {
-            stack_hide(prev);
-        }
+    WindowState *st = remember_original_rect(hwnd);
+    if (st != nullptr) {
+        st->is_fullscreen = false;
+        st->detached      = false;
     }
+
+    size_t prev_idx = target_zone->active_idx;
+    HWND   prev     = target_zone->count > 0 ? target_zone->windows[prev_idx] : nullptr;
 
     target_zone->windows[target_zone->count] = hwnd;
     target_zone->active_idx                  = target_zone->count;
     target_zone->count++;
 
-    WindowState *st = get_or_create_window_state(hwnd);
-    if (st != nullptr) {
-        if (!st->has_original_rect) {
-            RECT rc = {};
-            if (GetWindowRect(hwnd, &rc)) {
-                st->original_rect     = rc;
-                st->has_original_rect = true;
-            }
-        }
-        st->is_fullscreen = false;
+    // Never hide the previous window for one that could not take its place
+    if (!zones_snap_window(hwnd, mon->handle, target_zone->rect)) {
+        target_zone->count--;
+        target_zone->active_idx = prev_idx;
+        return false;
     }
-
-    zones_snap_window(hwnd, mon->handle, target_zone->rect);
     stack_focus(hwnd);
+    if (prev != nullptr) {
+        stack_hide(prev); // Only now, so the wallpaper never shows through
+    }
     zones_set_selected_zone(mon->handle, zone_idx);
     return target_zone->count > 1;
 }
@@ -1883,15 +2020,8 @@ void zones_toggle_float(HWND hwnd) {
         return;
     }
 
-    st = get_or_create_window_state(hwnd);
+    st = remember_original_rect(hwnd);
     if (st != nullptr) {
-        if (!st->has_original_rect) {
-            RECT rc = {};
-            if (GetWindowRect(hwnd, &rc)) {
-                st->original_rect     = rc;
-                st->has_original_rect = true;
-            }
-        }
         if (in_zone) {
             st->last_hmon     = cur_hmon;
             st->last_zone_idx = cur_zone;
@@ -2580,8 +2710,30 @@ void zones_arrange_existing_windows(HMONITOR target_hmon) {
             continue;
         }
 
-        // Pick the least-populated zone so empty zones fill first (top-to-bottom Z-order)
+        WindowState *st        = remember_original_rect(hwnd);
+        const ConfigRule *rule = find_matching_rule(hwnd, config_get());
+        if (rule != nullptr && rule->has_float && rule->float_window) {
+            if (st != nullptr) {
+                st->is_floating = true;
+            }
+            continue;
+        }
+        if (rule != nullptr && rule->monitor > 0) {
+            MonitorZones *rule_mon = get_monitor_by_index_1based(rule->monitor);
+            if (rule_mon != nullptr && rule_mon->zone_count > 0) {
+                mon = rule_mon;
+            }
+        }
+
+        // Pick the least-populated zone so empty zones fill first (top-to-bottom Z-order).
+        // A rule's `layout` is not applied here: it would undo the layout being arranged.
         size_t best_zone = find_least_populated_zone(mon);
+        if (rule != nullptr && rule->zone > 0) {
+            best_zone = (size_t)(rule->zone - 1);
+            if (best_zone >= mon->zone_count) {
+                best_zone = mon->zone_count - 1;
+            }
+        }
 
         ZoneStack *z = &mon->zones[best_zone];
         if (z->count >= MAX_STACK) {
@@ -2590,6 +2742,9 @@ void zones_arrange_existing_windows(HMONITOR target_hmon) {
 
         bool was_empty = (z->count == 0);
         z->windows[z->count++] = hwnd;
+        if (st != nullptr) {
+            st->detached = false;
+        }
         if (was_empty) {
             z->active_idx = 0;
             zones_snap_window(hwnd, mon->handle, z->rect);
@@ -2712,10 +2867,9 @@ static LayoutId zones_set_layout_ex(HMONITOR hmon, LayoutId next_layout, bool sa
             }
         }
 
-        HWND active = z->windows[z->active_idx];
-        zones_snap_window(active, mon->handle, z->rect);
-        stack_show(active, SW_SHOW);
+        resnap_active(mon, z_idx, !save_state);
     }
+    mon->needs_relayout = false;
 
     // Also arrange any newly opened untracked windows on this monitor
     zones_arrange_existing_windows(mon->handle);
@@ -2759,6 +2913,19 @@ bool zones_on_window_shown(HWND hwnd) {
         return false;
     }
 
+    // A window that was minimized or closed to the tray goes back to the zone it left
+    WindowState *returning = find_window_state(hwnd);
+    if (returning != nullptr && returning->detached) {
+        returning->detached = false;
+        MonitorZones *last  = zones_get_monitor(returning->last_hmon);
+        bool same_desktop   = !g_virtual_desktops ||
+                              (returning->has_last_desktop && g_active_desktop != nullptr &&
+                               memcmp(&returning->last_desktop_id, &g_active_desktop->id, sizeof(GUID)) == 0);
+        if (same_desktop && last != nullptr && returning->last_zone_idx < last->zone_count) {
+            return zones_add_window(last->handle, returning->last_zone_idx, hwnd);
+        }
+    }
+
     const WMStackConfig *cfg = config_get();
     const ConfigRule *rule   = find_matching_rule(hwnd, cfg);
     if (rule == nullptr && !cfg->auto_tile_new) {
@@ -2766,15 +2933,8 @@ bool zones_on_window_shown(HWND hwnd) {
     }
 
     if (rule != nullptr && rule->has_float && rule->float_window) {
-        WindowState *st = get_or_create_window_state(hwnd);
+        WindowState *st = remember_original_rect(hwnd);
         if (st != nullptr) {
-            if (!st->has_original_rect) {
-                RECT rc = {};
-                if (GetWindowRect(hwnd, &rc)) {
-                    st->original_rect     = rc;
-                    st->has_original_rect = true;
-                }
-            }
             st->is_floating   = true;
             st->is_fullscreen = false;
         }
@@ -2814,7 +2974,132 @@ bool zones_on_window_shown(HWND hwnd) {
     return zones_add_window(mon->handle, target_zone, hwnd);
 }
 
+static ZoneStack *find_stack(MonitorZones *monitors, size_t count, HWND hwnd, size_t *out_mon, size_t *out_zone) {
+    for (size_t m = 0; m < count; m++) {
+        for (size_t z_idx = 0; z_idx < MAX_ZONES_PER_LAYOUT; z_idx++) {
+            ZoneStack *z = &monitors[m].zones[z_idx];
+            for (size_t i = 0; i < z->count; i++) {
+                if (z->windows[i] == hwnd) {
+                    if (out_mon != nullptr) *out_mon = m;
+                    if (out_zone != nullptr) *out_zone = z_idx;
+                    return z;
+                }
+            }
+        }
+    }
+    return nullptr;
+}
+
+bool zones_tracks_window(HWND hwnd) {
+    if (find_stack(g_monitors, g_monitor_count, hwnd, nullptr, nullptr) != nullptr) {
+        return true;
+    }
+    for (DesktopState *state = g_desktops; state != nullptr; state = state->next) {
+        if (state != g_active_desktop &&
+            find_stack(state->monitors, state->monitor_count, hwnd, nullptr, nullptr) != nullptr) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Take a window that is no longer on screen out of its stack and reveal the next one
+static void detach_window(HWND hwnd, size_t mon_idx, size_t zone_idx) {
+    WindowState *st = get_or_create_window_state(hwnd);
+    if (st != nullptr) {
+        st->last_hmon        = g_monitors[mon_idx].handle;
+        st->last_zone_idx    = zone_idx;
+        st->has_last_zone    = true;
+        st->has_last_desktop = g_active_desktop != nullptr;
+        st->last_desktop_id  = g_active_desktop != nullptr ? g_active_desktop->id : (GUID){};
+        st->detached         = true;
+    }
+    remove_window_from_all_zones_ex(hwnd, false);
+}
+
+bool zones_on_window_hidden(HWND hwnd) {
+    if (!IsWindow(hwnd) || IsWindowVisible(hwnd)) {
+        return false; // Destroyed, or already shown again
+    }
+
+    // WMStack only ever hides inactive stack members, so a hidden active window was hidden by its app
+    size_t mon_idx = 0, zone_idx = 0;
+    ZoneStack *z = find_stack(g_monitors, g_monitor_count, hwnd, &mon_idx, &zone_idx);
+    if (z != nullptr) {
+        if (!g_desktop_ready || z->windows[z->active_idx] != hwnd) {
+            return false;
+        }
+        detach_window(hwnd, mon_idx, zone_idx);
+        hidden_untrack(hwnd);
+        return true;
+    }
+
+    for (DesktopState *state = g_desktops; state != nullptr; state = state->next) {
+        if (state == g_active_desktop) {
+            continue;
+        }
+        z = find_stack(state->monitors, state->monitor_count, hwnd, nullptr, nullptr);
+        if (z == nullptr || z->windows[z->active_idx] != hwnd) {
+            continue;
+        }
+        // The next window is revealed when that desktop becomes current
+        for (size_t i = z->active_idx; i + 1 < z->count; i++) {
+            z->windows[i] = z->windows[i + 1];
+        }
+        z->count--;
+        if (z->active_idx >= z->count) {
+            z->active_idx = z->count > 0 ? z->count - 1 : 0;
+        }
+        hidden_untrack(hwnd);
+        return true;
+    }
+    return false;
+}
+
+bool zones_process_minimized(void) {
+    if (!g_desktop_ready) {
+        return false;
+    }
+    HWND   found = nullptr;
+    size_t total = 0, mon_idx = 0, zone_idx = 0;
+    for (size_t m = 0; m < g_monitor_count; m++) {
+        for (size_t z_idx = 0; g_monitors[m].connected && z_idx < g_monitors[m].zone_count; z_idx++) {
+            const ZoneStack *z = &g_monitors[m].zones[z_idx];
+            HWND active        = z->count > 0 ? z->windows[z->active_idx] : nullptr;
+            if (active == nullptr || !IsIconic(active) || !IsWindowVisible(active)) {
+                continue;
+            }
+            WindowState *st = get_or_create_window_state(active);
+            if (st == nullptr || st->minimized_in_zone) {
+                continue;
+            }
+            st->minimized_in_zone = true;
+            found    = active;
+            mon_idx  = m;
+            zone_idx = z_idx;
+            total++;
+        }
+    }
+
+    // Several at once is Show Desktop / Minimize All: revealing hidden windows would defeat it
+    if (total != 1) {
+        return false;
+    }
+    find_window_state(found)->minimized_in_zone = false;
+    detach_window(found, mon_idx, zone_idx);
+    return true;
+}
+
+bool zones_on_window_restored(HWND hwnd) {
+    WindowState *st = find_window_state(hwnd);
+    if (st != nullptr) {
+        st->minimized_in_zone = false;
+    }
+    return zones_on_window_shown(hwnd);
+}
+
 void zones_on_window_destroyed(HWND hwnd) {
+    unpark_window(hwnd);
     remove_window_from_all_zones_ex(hwnd, true);
     reconcile_desktop_windows(hwnd);
     hidden_untrack(hwnd);
@@ -2846,10 +3131,10 @@ void zones_on_window_foreground(HWND hwnd) {
                 if (z->windows[i] == hwnd) {
                     if (z->active_idx != i) {
                         HWND prev = z->windows[z->active_idx];
+                        z->active_idx = i; // First: a hidden active window means its app hid it
                         if (prev != nullptr && prev != hwnd && IsWindow(prev)) {
                             stack_hide(prev);
                         }
-                        z->active_idx = i;
                     }
                     if (!IsWindowVisible(hwnd)) {
                         stack_show(hwnd, SW_SHOW);
@@ -3062,10 +3347,7 @@ bool zones_resize_zone(HMONITOR hmon, int dx, int dy, bool grow) {
         mon->layout_overrides[mon->layout][i] = mon->zones[i].rect;
         if (changed[i]) {
             prune_dead_windows(mon, i, false);
-            ZoneStack *z = &mon->zones[i];
-            if (z->count > 0) {
-                zones_snap_window(z->windows[z->active_idx], mon->handle, z->rect);
-            }
+            resnap_active(mon, i, false);
         }
     }
 
@@ -3088,10 +3370,7 @@ void zones_reset_layout(HMONITOR hmon) {
 
     for (size_t i = 0; i < mon->zone_count; i++) {
         prune_dead_windows(mon, i, false);
-        ZoneStack *z = &mon->zones[i];
-        if (z->count > 0) {
-            zones_snap_window(z->windows[z->active_idx], mon->handle, z->rect);
-        }
+        resnap_active(mon, i, false);
     }
 
     if (config_get()->remember_layouts) {

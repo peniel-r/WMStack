@@ -24,7 +24,7 @@ constexpr UINT        REVEAL_HOLD_MS      = 950;
 constexpr UINT        REVEAL_FADE_TICK_MS = 16;
 constexpr int         REVEAL_FADE_STEP    = 14;
 constexpr UINT        WM_REFRESH_BORDER   = WM_APP + 0x43;
-constexpr UINT        WM_REFRESH_MONITORS = WM_APP + 0x44;
+
 
 static HWND      g_overlay_hwnd  = nullptr;
 static HINSTANCE g_overlay_hinst = nullptr;
@@ -496,6 +496,17 @@ static bool foreground_allows_border(HWND fg) {
     return g_explicit_selection;
 }
 
+// A maximized or fullscreen window has left its zone, so an outline would cut across it
+static bool g_border_overridden = false;
+
+static bool focused_window_overrides_zone(void) {
+    HWND     fg       = get_foreground_root();
+    HMONITOR hmon     = nullptr;
+    size_t   zone_idx = 0;
+    return fg != nullptr && zones_find_window(fg, &hmon, &zone_idx, nullptr) &&
+           zones_window_overrides_zone(fg, zones_get_monitor(hmon), zone_idx);
+}
+
 static bool is_overlay_internal_hwnd(HWND hwnd) {
     return hwnd == g_border_hwnd || hwnd == g_overlay_hwnd || hwnd == g_badge_hwnd;
 }
@@ -541,6 +552,10 @@ static void sync_border_with_foreground(void) {
     HWND fg = get_foreground_root();
 
     if (fg == g_last_observed_fg) {
+        // Maximizing or entering fullscreen does not change the focus
+        if (focused_window_overrides_zone() != g_border_overridden) {
+            overlay_update_selection_border();
+        }
         // Still keep the border below windows newly opened or raised above the focused one
         HWND insert_after = find_border_insert_after();
         if (g_border_visible && g_border_hwnd != nullptr) {
@@ -617,18 +632,6 @@ static LRESULT CALLBACK overlay_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPA
         case WM_ERASEBKGND:
             return 1;
 
-        case WM_DISPLAYCHANGE:
-            PostMessageW(hwnd, WM_REFRESH_MONITORS, 0, 0);
-            return 0;
-
-        case WM_REFRESH_MONITORS:
-            if (hooks_sync_virtual_desktop()) {
-                zones_refresh_monitors();
-                overlay_hide();
-                overlay_invalidate_cache();
-                overlay_update_selection_border();
-            }
-            return 0;
 
         case WM_TIMER:
             if (wparam == TIMER_FG_SYNC) {
@@ -915,7 +918,9 @@ void overlay_update_selection_border(void) {
     }
 
     RECT rc = {};
-    if (!foreground_allows_border(get_foreground_root()) || !zones_get_selected_zone(nullptr, nullptr, &rc)) {
+    g_border_overridden = focused_window_overrides_zone();
+    if (g_border_overridden || !foreground_allows_border(get_foreground_root()) ||
+        !zones_get_selected_zone(nullptr, nullptr, &rc)) {
         hide_border_window();
         return;
     }

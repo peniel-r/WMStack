@@ -111,6 +111,7 @@ pub fn build(b: *std.Build) !void {
         description: []const u8,
     }{
         .{ .name = "resize_and_ipc", .step = "test-features", .description = "Run keyboard zone resize and IPC regression tests" },
+        .{ .name = "window_events", .step = "test-events", .description = "Run live minimize, hide and maximize tests against another process" },
         .{ .name = "selection_border", .step = "test-border", .description = "Run live selection border visibility tests" },
     };
     for (feature_tests) |feature_test| {

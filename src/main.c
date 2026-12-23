@@ -361,7 +361,7 @@ static void reload_config_live_ex(bool from_watcher) {
 
     if (failed[0] != L'\0') {
         notify_hotkey_failures(failed);
-    } else {
+    } else if (!from_watcher) { // Saving the file is routine; the change itself is the feedback
         tray_notify(L"WMStack", L"Configuration reloaded from wmstack.toml.", false);
     }
 }

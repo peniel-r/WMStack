@@ -694,8 +694,170 @@ static void test_shutdown_restores_all_snapshots(void) {
     puts("PASS shutdown restores hidden windows from all snapshots without activation or placement");
 }
 
-int main(void) {
-    CHECK(atexit(cleanup) == 0);
+static void quiet_show(TestWindow *window, int cmd) {
+    bool observing = observe_operations;
+    observe_operations = false; // The app or the user does this, not WMStack
+    ShowWindow(window->hwnd, cmd);
+    observe_operations = observing;
+}
+
+static void test_minimize_reveals_next(void) {
+    HMONITOR hmon = begin_case();
+    TestWindow *under = create_window(&DESKTOP_A);
+    TestWindow *top   = create_window(&DESKTOP_A);
+    TestWindow *other = create_window(&DESKTOP_A);
+    zones_add_window(hmon, 0, under->hwnd);
+    zones_add_window(hmon, 0, top->hwnd);
+    zones_add_window(hmon, 1, other->hwnd);
+
+    quiet_show(top, SW_MINIMIZE);
+    CHECK(zones_process_minimized());
+    CHECK(IsWindowVisible(under->hwnd) && IsIconic(top->hwnd));
+    CHECK(!zones_find_window(top->hwnd, nullptr, nullptr, nullptr));
+
+    quiet_show(top, SW_RESTORE);
+    CHECK(zones_on_window_restored(top->hwnd)); // auto_tile_new is off; it still returns
+    expect_member(top, hmon, 0, 1);
+    CHECK(!IsWindowVisible(under->hwnd));
+
+    // Show Desktop: everything minimizes, nothing hidden may pop up
+    quiet_show(top, SW_MINIMIZE);
+    quiet_show(other, SW_MINIMIZE);
+    CHECK(!zones_process_minimized());
+    CHECK(!zones_process_minimized());
+    CHECK(!IsWindowVisible(under->hwnd));
+    switch_to(&DESKTOP_B);
+    switch_to(&DESKTOP_A);
+    CHECK(IsIconic(top->hwnd) && IsIconic(other->hwnd));
+    expect_member(top, hmon, 0, 1);
+    puts("PASS minimizing reveals the next window, restoring returns it, Show Desktop stays minimized");
+}
+
+static void test_app_hides_window(void) {
+    HMONITOR hmon = begin_case();
+    TestWindow *under = create_window(&DESKTOP_A);
+    TestWindow *top   = create_window(&DESKTOP_A);
+    top->hidden_id_unavailable = true;
+    zones_add_window(hmon, 0, under->hwnd);
+    zones_add_window(hmon, 0, top->hwnd);
+    CHECK(zones_tracks_window(under->hwnd));
+    CHECK(!zones_on_window_hidden(under->hwnd)); // Hidden by WMStack itself
+    CHECK(!zones_on_window_hidden(top->hwnd));   // Still visible
+
+    quiet_show(top, SW_HIDE);
+    CHECK(zones_on_window_hidden(top->hwnd));
+    CHECK(!zones_tracks_window(top->hwnd) && IsWindowVisible(under->hwnd));
+    switch_to(&DESKTOP_B);
+    switch_to(&DESKTOP_A);
+    restore_all_windows();
+    CHECK(!IsWindowVisible(top->hwnd));
+
+    quiet_show(top, SW_SHOWNOACTIVATE);
+    CHECK(zones_on_window_shown(top->hwnd));
+    expect_member(top, hmon, 0, 1);
+    puts("PASS a window closed to the tray leaves its stack, stays closed and returns to its zone");
+}
+
+static void test_expanded_windows_survive_switch(void) {
+    HMONITOR hmon = begin_case();
+    TestWindow *zoomed = create_window(&DESKTOP_A);
+    TestWindow *full   = create_window(&DESKTOP_A);
+    zones_add_window(hmon, 0, zoomed->hwnd);
+    zones_add_window(hmon, 1, full->hwnd);
+    const MonitorZones *mon = zones_get_monitor(hmon);
+    CHECK(!zones_window_overrides_zone(zoomed->hwnd, mon, 0));
+    quiet_show(zoomed, SW_MAXIMIZE);
+    zones_toggle_fullscreen(full->hwnd);
+    CHECK(zones_window_overrides_zone(zoomed->hwnd, mon, 0));
+    CHECK(zones_window_overrides_zone(full->hwnd, mon, 1));
+    RECT full_rect = window_rect(full);
+    switch_to(&DESKTOP_B);
+    switch_to(&DESKTOP_A);
+    CHECK(IsZoomed(zoomed->hwnd));
+    expect_rect(full, full_rect);
+
+    zones_set_layout(hmon, LAYOUT_COLUMNS_3); // Asked for by the user: everything goes to its zone
+    CHECK(!IsZoomed(zoomed->hwnd));
+    CHECK(!zones_window_overrides_zone(full->hwnd, zones_get_monitor(hmon), 1));
+    puts("PASS maximized and fullscreen windows survive a desktop switch but not a layout change");
+}
+
+static void test_display_changes(void) {
+    HMONITOR hmon = begin_case();
+    TestWindow *under = create_window(&DESKTOP_A);
+    TestWindow *top   = create_window(&DESKTOP_A);
+    zones_add_window(hmon, 1, under->hwnd);
+    zones_add_window(hmon, 1, top->hwnd);
+    RECT tiled = window_rect(top);
+
+    // A stale cached work area stands in for a taskbar that moved
+    MonitorZones *mon = zones_get_monitor(hmon);
+    mon->work_area.bottom -= 100;
+    native_place(top, 90, 120);
+    zones_on_display_changed();
+    expect_rect(top, tiled);
+
+    // Unplug: the slot no longer matches any display
+    size_t slot = (size_t)(mon - g_monitors), count = g_monitor_count;
+    MonitorZones before = *mon;
+    mon->handle = (HMONITOR)(uintptr_t)1;
+    wcscpy(mon->monitor_id, L"gone");
+    wcscpy(mon->device_name, L"gone");
+    zones_on_display_changed();
+    CHECK(!zones_tracks_window(top->hwnd));
+    CHECK(IsWindowVisible(under->hwnd) && IsWindowVisible(top->hwnd));
+    zones_on_display_changed(); // Repeated notifications must not lose the parked stacks
+
+    // Plug back in
+    CHECK(g_monitor_count == count + 1);
+    g_monitor_count = count;
+    wcscpy(g_monitors[slot].monitor_id, before.monitor_id);
+    wcscpy(g_monitors[slot].device_name, before.device_name);
+    zones_on_display_changed();
+    expect_member(under, hmon, 1, 0);
+    expect_member(top, hmon, 1, 1);
+    CHECK(!IsWindowVisible(under->hwnd) && IsWindowVisible(top->hwnd));
+    expect_rect(top, tiled);
+    puts("PASS work area changes re-tile; a reconnected monitor gets its stacks back");
+}
+
+static void test_arrange_applies_rules(void) {
+    HMONITOR hmon = begin_case();
+    TestWindow *floating = create_window(&DESKTOP_A);
+    TestWindow *ruled    = create_window(&DESKTOP_A);
+    SetWindowTextW(floating->hwnd, L"rule-float");
+    SetWindowTextW(ruled->hwnd, L"rule-zone");
+    RECT float_rect = window_rect(floating), original = window_rect(ruled);
+    test_config.rule_count = 2;
+    wcscpy(test_config.rules[0].title, L"rule-float");
+    test_config.rules[0].has_float = test_config.rules[0].float_window = true;
+    wcscpy(test_config.rules[1].title, L"rule-zone");
+    test_config.rules[1].zone = 2;
+    test_config.auto_arrange  = true;
+    zones_arrange_existing_windows(nullptr);
+    CHECK(!zones_tracks_window(floating->hwnd));
+    expect_rect(floating, float_rect);
+    expect_member(ruled, hmon, 1, 0);
+    zones_toggle_float(ruled->hwnd);
+    expect_rect(ruled, original);
+    puts("PASS arranging open windows applies rules and remembers their original size");
+}
+
+static void test_journal_keeps_owners_aligned(void) {
+    begin_case();
+    TestWindow *dead = create_window(&DESKTOP_A);
+    TestWindow *live = create_window(&DESKTOP_A);
+    stack_hide(dead->hwnd);
+    stack_hide(live->hwnd);
+    CHECK(g_hidden_count == 2);
+    g_hidden_desktops[0] = DESKTOP_B;
+    DestroyWindow(dead->hwnd);
+    journal_save();
+    CHECK(g_hidden_count == 1 && same_id(&g_hidden_desktops[0], &DESKTOP_A));
+    puts("PASS journal compaction keeps desktop owners aligned");
+}
+
+int main(void) {    CHECK(atexit(cleanup) == 0);
     isolate_journal();
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     WNDCLASSW cls = {.lpfnWndProc = window_proc, .hInstance = GetModuleHandleW(nullptr),
@@ -718,6 +880,12 @@ int main(void) {
     test_disabled_mode_and_live_toggles();
     test_hidden_stack_cycling();
     test_shutdown_restores_all_snapshots();
+    test_minimize_reveals_next();
+    test_app_hides_window();
+    test_expanded_windows_survive_switch();
+    test_display_changes();
+    test_arrange_applies_rules();
+    test_journal_keeps_owners_aligned();
     puts("PASS all virtual desktop API regressions");
     return 0;
 }

@@ -4,6 +4,7 @@
 #include "zones.h"
 
 #include <aclapi.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -17,6 +18,42 @@ static void get_pipe_name(wchar_t *out, size_t cap) {
     DWORD session_id = 0;
     ProcessIdToSessionId(GetCurrentProcessId(), &session_id);
     swprintf(out, cap, L"\\\\.\\pipe\\wmstack-%lu", session_id);
+}
+
+static IpcRequest *request_create(void) {
+    IpcRequest *req = calloc(1, sizeof(*req));
+    if (req == nullptr) {
+        return nullptr;
+    }
+    req->refs       = 1;
+    req->done_event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    if (req->done_event == nullptr) {
+        free(req);
+        return nullptr;
+    }
+    return req;
+}
+
+static void request_release(IpcRequest *req) {
+    if (InterlockedDecrement(&req->refs) == 0) {
+        CloseHandle(req->done_event);
+        free(req);
+    }
+}
+
+// Append formatted text; on truncation the position stops at the terminator, never past the buffer
+static size_t json_appendf(char *dst, size_t cap, size_t pos, const char *fmt, ...) {
+    if (pos + 1 >= cap) {
+        return pos;
+    }
+    va_list args;
+    va_start(args, fmt);
+    int n = vsnprintf(dst + pos, cap - pos, fmt, args);
+    va_end(args);
+    if (n < 0) {
+        return pos;
+    }
+    return ((size_t)n < cap - pos) ? pos + (size_t)n : cap - 1;
 }
 
 static size_t json_append_escaped(char *dst, size_t cap, size_t pos, const char *s) {
@@ -124,7 +161,7 @@ static bool parse_direction(const char *arg, int *out_dx, int *out_dy) {
 
 static void build_query_reply(char *reply, size_t cap) {
     size_t pos = 0;
-    pos += (size_t)snprintf(reply + pos, cap - pos, "{\"monitors\":[");
+    pos = json_appendf(reply, cap, pos, "{\"monitors\":[");
 
     size_t slot_count   = zones_get_monitor_slot_count();
     bool   first_mon    = true;
@@ -134,15 +171,15 @@ static void build_query_reply(char *reply, size_t cap) {
             continue;
         }
         if (!first_mon) {
-            pos += (size_t)snprintf(reply + pos, cap - pos, ",");
+            pos = json_appendf(reply, cap, pos, ",");
         }
         first_mon = false;
 
-        pos += (size_t)snprintf(reply + pos, cap - pos, "{\"device\":");
+        pos = json_appendf(reply, cap, pos, "{\"device\":");
         pos = json_append_wide(reply, cap, pos, mon->device_name);
-        pos += (size_t)snprintf(reply + pos, cap - pos, ",\"layout\":");
+        pos = json_appendf(reply, cap, pos, ",\"layout\":");
         pos = json_append_wide(reply, cap, pos, zones_layout_name(mon->layout));
-        pos += (size_t)snprintf(reply + pos, cap - pos, ",\"zones\":[");
+        pos = json_appendf(reply, cap, pos, ",\"zones\":[");
 
         for (size_t z = 0; z < mon->zone_count && pos + 64 < cap; z++) {
             const ZoneStack *zs = &mon->zones[z];
@@ -154,28 +191,23 @@ static void build_query_reply(char *reply, size_t cap) {
                 }
             }
             if (z > 0) {
-                pos += (size_t)snprintf(reply + pos, cap - pos, ",");
+                pos = json_appendf(reply, cap, pos, ",");
             }
-            pos += (size_t)snprintf(reply + pos, cap - pos, "{\"count\":%zu,\"active\":", zs->count);
+            pos = json_appendf(reply, cap, pos, "{\"count\":%zu,\"active\":", zs->count);
             pos = json_append_wide(reply, cap, pos, title);
-            pos += (size_t)snprintf(reply + pos, cap - pos, "}");
+            pos = json_appendf(reply, cap, pos, "}");
         }
-        pos += (size_t)snprintf(reply + pos, cap - pos, "]}");
+        pos = json_appendf(reply, cap, pos, "]}");
     }
 
-    snprintf(reply + pos, cap - pos, "]}\n");
+    json_appendf(reply, cap, pos, "]}\n");
 }
 
-void ipc_dispatch_request(IpcRequest *req, void (*on_reload)(void)) {
-    if (req == nullptr) {
-        return;
-    }
-
+static void dispatch_request(IpcRequest *req, void (*on_reload)(void)) {
     char cmd[64]  = {};
     char arg[128] = {};
     if (!json_extract_string(req->request, "cmd", cmd, sizeof(cmd))) {
         snprintf(req->reply, sizeof(req->reply), "{\"ok\":false,\"error\":\"missing cmd\"}\n");
-        SetEvent(req->done_event);
         return;
     }
     json_extract_string(req->request, "arg", arg, sizeof(arg));
@@ -183,7 +215,6 @@ void ipc_dispatch_request(IpcRequest *req, void (*on_reload)(void)) {
     if (_stricmp(cmd, "query") == 0) {
         hooks_sync_virtual_desktop();
         build_query_reply(req->reply, sizeof(req->reply));
-        SetEvent(req->done_event);
         return;
     }
 
@@ -192,20 +223,17 @@ void ipc_dispatch_request(IpcRequest *req, void (*on_reload)(void)) {
             on_reload();
         }
         snprintf(req->reply, sizeof(req->reply), "{\"ok\":true}\n");
-        SetEvent(req->done_event);
         return;
     }
 
     if (_stricmp(cmd, "quit") == 0) {
         snprintf(req->reply, sizeof(req->reply), "{\"ok\":true}\n");
-        SetEvent(req->done_event);
         PostQuitMessage(0);
         return;
     }
 
     if (!hooks_sync_virtual_desktop()) {
         snprintf(req->reply, sizeof(req->reply), "{\"ok\":false,\"error\":\"virtual desktop unavailable\"}\n");
-        SetEvent(req->done_event);
         return;
     }
 
@@ -326,15 +354,20 @@ void ipc_dispatch_request(IpcRequest *req, void (*on_reload)(void)) {
         snprintf(req->reply, sizeof(req->reply), "{\"ok\":false,\"error\":\"%s\"}\n",
                  err != nullptr ? err : "failed");
     }
+}
+
+void ipc_dispatch_request(IpcRequest *req, void (*on_reload)(void)) {
+    if (req == nullptr) {
+        return;
+    }
+    dispatch_request(req, on_reload);
     SetEvent(req->done_event);
+    request_release(req);
 }
 
 static DWORD WINAPI ipc_server_thread([[maybe_unused]] LPVOID param) {
     HANDLE connect_ev = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-    HANDLE done_ev    = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-    if (connect_ev == nullptr || done_ev == nullptr) {
-        if (connect_ev != nullptr) CloseHandle(connect_ev);
-        if (done_ev != nullptr) CloseHandle(done_ev);
+    if (connect_ev == nullptr) {
         return 0;
     }
 
@@ -366,9 +399,13 @@ static DWORD WINAPI ipc_server_thread([[maybe_unused]] LPVOID param) {
             }
         }
 
-        IpcRequest req = { .done_event = done_ev };
-        size_t total   = 0;
-        while (total + 1 < sizeof(req.request)) {
+        IpcRequest *req = request_create();
+        if (req == nullptr) {
+            DisconnectNamedPipe(g_ipc_pipe);
+            continue;
+        }
+        size_t total = 0;
+        while (total + 1 < sizeof(req->request)) {
             char  ch   = 0;
             DWORD read = 0;
             if (!ReadFile(g_ipc_pipe, &ch, 1, &read, nullptr) || read == 0) {
@@ -378,31 +415,36 @@ static DWORD WINAPI ipc_server_thread([[maybe_unused]] LPVOID param) {
                 break;
             }
             if (ch != '\r') {
-                req.request[total++] = ch;
+                req->request[total++] = ch;
             }
         }
-        req.request[total] = '\0';
+        req->request[total] = '\0';
 
-        if (total > 0 && g_ipc_main_tid != 0 &&
-            PostThreadMessageW(g_ipc_main_tid, WM_WMSTACK_IPC, (WPARAM)&req, 0)) {
-            HANDLE waits[2] = { g_ipc_stop_event, done_ev };
-            DWORD wr = WaitForMultipleObjects(2, waits, FALSE, 5000);
-            if (wr == WAIT_OBJECT_0) {
-                DisconnectNamedPipe(g_ipc_pipe);
-                break;
-            }
-            if (wr == WAIT_OBJECT_0 + 1) {
-                DWORD written = 0;
-                WriteFile(g_ipc_pipe, req.reply, (DWORD)strlen(req.reply), &written, nullptr);
-                FlushFileBuffers(g_ipc_pipe);
+        bool stopping = false;
+        if (total > 0 && g_ipc_main_tid != 0) {
+            // The main thread holds its own reference: it may only get here after we time out
+            InterlockedIncrement(&req->refs);
+            if (PostThreadMessageW(g_ipc_main_tid, WM_WMSTACK_IPC, (WPARAM)req, 0)) {
+                HANDLE waits[2] = { g_ipc_stop_event, req->done_event };
+                DWORD wr = WaitForMultipleObjects(2, waits, FALSE, 5000);
+                stopping = wr == WAIT_OBJECT_0;
+                if (wr == WAIT_OBJECT_0 + 1) {
+                    DWORD written = 0;
+                    WriteFile(g_ipc_pipe, req->reply, (DWORD)strlen(req->reply), &written, nullptr);
+                    FlushFileBuffers(g_ipc_pipe);
+                }
+            } else {
+                request_release(req);
             }
         }
+        request_release(req);
 
         DisconnectNamedPipe(g_ipc_pipe);
+        if (stopping) {
+            break;
+        }
     }
-
     CloseHandle(connect_ev);
-    CloseHandle(done_ev);
     return 0;
 }
 

@@ -58,6 +58,9 @@ typedef struct {
     wchar_t   monitor_id[256];
     bool      has_overrides[MAX_LAYOUTS];
     Zone      layout_overrides[MAX_LAYOUTS][MAX_ZONES_PER_LAYOUT];
+    bool      needs_relayout; // Work area changed since the windows were last placed
+    bool      has_parked;     // Stacks held while the monitor is unplugged
+    ZoneStack parked[MAX_ZONES_PER_LAYOUT];
 } MonitorZones;
 
 void zones_init(void);
@@ -67,6 +70,7 @@ bool zones_on_window_desktop_changed(HWND hwnd);
 void zones_apply_config(const WMStackConfig *cfg, bool apply_default_to_existing);
 void zones_arrange_existing_windows(HMONITOR target_hmon);
 void zones_refresh_monitors(void);
+void zones_on_display_changed(void); // Refresh, re-tile changed monitors, refill reconnected ones
 void zones_add_internal_window(HWND hwnd);
 void zones_remove_internal_window(HWND hwnd);
 
@@ -112,6 +116,13 @@ LayoutId zones_cycle_layout(HMONITOR hmon);
 void zones_on_window_destroyed(HWND hwnd);
 void zones_on_window_foreground(HWND hwnd);
 bool zones_on_window_shown(HWND hwnd);
+bool zones_tracks_window(HWND hwnd);     // Cheap: in a stack on any desktop, no desktop queries
+bool zones_on_window_hidden(HWND hwnd);  // The app hid it (e.g. closed to the tray)
+bool zones_process_minimized(void);      // Call once a burst of minimize events has settled
+bool zones_on_window_restored(HWND hwnd); // Un-minimized; returns true if it joined a stack
+
+// Maximized or fullscreen instead of sitting in its zone
+bool zones_window_overrides_zone(HWND hwnd, const MonitorZones *mon, size_t zone_idx);
 
 void restore_all_windows(void);
 

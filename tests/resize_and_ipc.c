@@ -174,6 +174,15 @@ static void test_ipc_pipe_roundtrip(void) {
 
     run_ipc_roundtrip(4, "layout", "no_such_layout", 1);
 
+    // Busy main thread: the server gives up on the request, which is then dispatched late
+    ClientThreadArgs late = { .args = { "wmstack.exe", "msg", "query" }, .argc = 3, .rc = -1 };
+    HANDLE th = CreateThread(nullptr, 0, run_client_thread, &late, 0, nullptr);
+    CHECK(th != nullptr && WaitForSingleObject(th, 10000) == WAIT_OBJECT_0);
+    CloseHandle(th);
+    CHECK(late.rc == 1);
+    run_ipc_roundtrip(3, "query", nullptr, 0); // Dispatches both; the late one must not answer this
+    puts("PASS a request that timed out is still safe to dispatch");
+
     ipc_shutdown();
     zones_shutdown();
     printf("PASS IPC named-pipe roundtrip\n");

@@ -162,7 +162,8 @@ active_border   = "#66D0FF"
 #   { x = 0.75, y = 0.0, w = 0.25, h = 1.0, padding_px = 0 },
 # ]
 #
-# Per-app placement rules (up to 64 entries):
+# Per-app placement rules (up to 64 entries). They apply to new windows and, with auto_arrange,
+# to windows that are already open (except `layout`, which only new windows switch):
 # [[rules]]
 # process = "Code.exe"      # match on process / class / title (case-insensitive)
 # zone    = 1               # 1-based zone index, optional
