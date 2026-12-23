@@ -2,16 +2,19 @@
 #include "config.h"
 #include "desktops.h"
 #include "hooks.h"
+#include "motion.h"
 #include "zones.h"
 
 #include <dwmapi.h>
 #include <math.h>
+#include <shellscalingapi.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 
 static const wchar_t *OVERLAY_CLASS_NAME = L"WMStackZoneOverlayClass";
 static const wchar_t *BORDER_CLASS_NAME  = L"WMStackSelectionBorderClass";
+static const wchar_t *HIGHLIGHT_CLASS_NAME = L"WMStackZoneHighlightClass";
 static const wchar_t *BADGE_CLASS_NAME   = L"WMStackStackBadgeClass";
 constexpr UINT_PTR    TIMER_LAYOUT_FLASH = 101;
 constexpr UINT_PTR    TIMER_FG_SYNC      = 102;
@@ -22,13 +25,15 @@ constexpr UINT_PTR    TIMER_BORDER_FADE  = 106;
 constexpr UINT        FG_SYNC_INTERVAL_MS = 80;
 constexpr UINT        REVEAL_HOLD_MS      = 950;
 constexpr UINT        REVEAL_FADE_TICK_MS = 16;
-constexpr int         REVEAL_FADE_STEP    = 14;
+constexpr double      REVEAL_FADE_MS      = 300.0;
+constexpr double      OVERLAY_FADE_MS     = 150.0;
 constexpr UINT        WM_REFRESH_BORDER   = WM_APP + 0x43;
 
 
 static HWND      g_overlay_hwnd  = nullptr;
 static HINSTANCE g_overlay_hinst = nullptr;
-static bool      g_visible       = false;
+static bool      g_visible       = false; // False as soon as it starts to fade out
+static bool      g_on_screen     = false;
 static bool      g_flashing      = false;
 
 static HMONITOR  g_cached_hmon   = nullptr;
@@ -43,17 +48,86 @@ static uint32_t *g_dib_pixels    = nullptr;
 static int       g_dib_w         = 0;
 static int       g_dib_h         = 0;
 
-// Dedicated 2px topmost hollow-HRGN zone selection border (zero bitmap RAM).
+// Opacity that eases to a new value
+typedef struct {
+    double from;
+    double to;
+    double value;
+    double start;
+} Fade;
+
+static void fade_to(Fade *f, double to) {
+    if (!motion_enabled()) {
+        *f = (Fade){ .from = to, .to = to, .value = to };
+    } else if (f->to != to) {
+        *f = (Fade){ .from = f->value, .to = to, .value = f->value, .start = motion_now() };
+        motion_request_frames();
+    }
+}
+
+static bool fade_step(Fade *f) {
+    if (f->value == f->to) {
+        return false;
+    }
+    double p = (motion_now() - f->start) / OVERLAY_FADE_MS;
+    f->value = (p >= 1.0) ? f->to : f->from + (f->to - f->from) * (p * (2.0 - p));
+    return f->value != f->to;
+}
+
+// Rectangle that springs to a new position, from wherever it currently is
+typedef struct {
+    RECT   from;
+    RECT   to;
+    RECT   value;
+    double start;
+} Glide;
+
+static void glide_to(Glide *g, RECT to) {
+    if (!motion_enabled()) {
+        *g = (Glide){ .from = to, .to = to, .value = to };
+    } else if (!EqualRect(&g->to, &to)) {
+        *g = (Glide){ .from = g->value, .to = to, .value = g->value, .start = motion_now() };
+        motion_request_frames();
+    }
+}
+
+static bool glide_step(Glide *g) {
+    if (EqualRect(&g->value, &g->to)) {
+        return false;
+    }
+    g->value = motion_lerp(g->from, g->to, motion_spring(motion_now() - g->start));
+    return true;
+}
+
+static Fade g_overlay_fade = {};
+
+// The card under the cursor. A plain window below the overlay, so sliding it between zones costs
+// no repainting and the zone number stays readable on top.
+static HWND   g_highlight_hwnd  = nullptr;
+static bool   g_highlight_shown = false;
+static Fade   g_highlight_fade  = {};
+static Glide  g_highlight_glide = {};
+static HBRUSH g_highlight_brush = nullptr;
+
+// The selection border is four thin windows (top, bottom, left, right; the first two include the
+// corners), so even a border around a 4K zone takes little memory and is cheap to move.
 // Shown only when a managed zone is focused or explicitly selected; hidden automatically
 // whenever an unmanaged/excluded/floating window (Task Manager, dialogs, Start Menu) is active.
-static HWND     g_border_hwnd        = nullptr;
-static bool     g_border_visible     = false;
-static RECT     g_border_cached_rc   = {};
-static COLORREF g_border_cached_rgb  = 0xFFFFFFFFu;
-static uint8_t  g_border_cached_a    = 0;
-static int      g_border_cached_thk  = 0;
-static HBRUSH   g_border_brush       = nullptr;
+constexpr size_t BORDER_STRIPS = 4;
+typedef struct {
+    RECT     rc;
+    COLORREF rgb;
+    int      thick;
+    int      radius;
+    bool     valid;
+} BorderLook;
 
+static HWND       g_border_hwnds[BORDER_STRIPS] = {};
+static bool       g_border_visible  = false;
+static uint8_t    g_border_cached_a = 0;
+static HMONITOR   g_border_hmon     = nullptr;
+static BorderLook g_border_drawn    = {};
+static Glide      g_border_glide    = {};
 static HWND     g_badge_hwnd    = nullptr;
 static bool     g_badge_visible = false;
 
@@ -61,6 +135,7 @@ static bool     g_badge_visible = false;
 typedef struct {
     UINT_PTR hold_timer;
     UINT_PTR fade_timer;
+    double   fade_start;
     int      alpha;
     bool     active;
 } Reveal;
@@ -87,16 +162,24 @@ static void reveal_start(Reveal *r) {
 static bool reveal_on_timer(Reveal *r, UINT_PTR timer_id) {
     if (timer_id == r->hold_timer) {
         KillTimer(g_overlay_hwnd, r->hold_timer);
+        if (!motion_enabled()) {
+            r->alpha = 0;
+            reveal_stop(r);
+            return true;
+        }
+        r->fade_start = motion_now();
         SetTimer(g_overlay_hwnd, r->fade_timer, REVEAL_FADE_TICK_MS, nullptr);
         return false;
     }
     if (timer_id != r->fade_timer) {
         return false;
     }
-    r->alpha -= REVEAL_FADE_STEP;
-    if (r->alpha <= 0) {
+    double p = (motion_now() - r->fade_start) / REVEAL_FADE_MS;
+    if (p >= 1.0) {
         r->alpha = 0;
         reveal_stop(r);
+    } else {
+        r->alpha = (int)(255.0 * (1.0 - p * p * (3.0 - 2.0 * p)));
     }
     return true;
 }
@@ -175,34 +258,97 @@ static bool ensure_dib_surface(int width, int height) {
     return true;
 }
 
-static void fill_rect_argb(RECT rc, uint32_t color) {
-    int x0 = (rc.left < 0) ? 0 : rc.left;
-    int y0 = (rc.top < 0) ? 0 : rc.top;
-    int x1 = (rc.right > g_dib_w) ? g_dib_w : rc.right;
-    int y1 = (rc.bottom > g_dib_h) ? g_dib_h : rc.bottom;
+static inline float clampf01(float v) {
+    if (v < 0.0f) return 0.0f;
+    if (v > 1.0f) return 1.0f;
+    return v;
+}
 
-    if (x0 >= x1 || y0 >= y1) {
+static inline float sdf_round_rect(float px, float py, float cx, float cy, float hx, float hy, float r) {
+    float qx       = fabsf(px - cx) - (hx - r);
+    float qy       = fabsf(py - cy) - (hy - r);
+    float ox       = (qx > 0.0f) ? qx : 0.0f;
+    float oy       = (qy > 0.0f) ? qy : 0.0f;
+    float out_dist = sqrtf(ox * ox + oy * oy);
+    float in_dist  = fminf(fmaxf(qx, qy), 0.0f);
+    return out_dist + in_dist - r;
+}
+
+static inline uint32_t scale_premul(uint32_t color, float k) {
+    uint32_t out = 0;
+    for (int shift = 0; shift < 32; shift += 8) {
+        out |= (uint32_t)((float)((color >> shift) & 0xFFu) * k + 0.5f) << shift;
+    }
+    return out;
+}
+
+static void paint_span(uint32_t *row, int width, int x0, int x1, uint32_t color) {
+    if (x0 < 0) x0 = 0;
+    if (x1 > width) x1 = width;
+    for (int x = x0; x < x1; x++) {
+        row[x] = color;
+    }
+}
+
+// Rounded card with a border, in premultiplied colors. The card may reach outside the buffer.
+// Only the corners are anti-aliased per pixel, which keeps full-screen cards cheap.
+static void paint_card(uint32_t *pixels, int buf_w, int buf_h, RECT rc, int radius, int thick,
+                       uint32_t fill, uint32_t border) {
+    int w = rc.right - rc.left, h = rc.bottom - rc.top;
+    if (w <= 0 || h <= 0) {
         return;
     }
+    int limit = (w < h ? w : h) / 2;
+    if (radius > limit) radius = limit;
+    if (thick > limit) thick = limit;
 
+    float cx = (float)(rc.left + rc.right) * 0.5f, cy = (float)(rc.top + rc.bottom) * 0.5f;
+    int y0 = rc.top < 0 ? 0 : rc.top;
+    int y1 = rc.bottom > buf_h ? buf_h : rc.bottom;
     for (int y = y0; y < y1; y++) {
-        uint32_t *row = g_dib_pixels + (size_t)y * (size_t)g_dib_w;
-        for (int x = x0; x < x1; x++) {
-            row[x] = color;
+        uint32_t *row    = pixels + (size_t)y * (size_t)buf_w;
+        bool edge_row    = y < rc.top + thick || y >= rc.bottom - thick;
+        bool corner_row  = y < rc.top + radius || y >= rc.bottom - radius;
+        int  side        = corner_row ? radius : 0;
+        if (edge_row) {
+            paint_span(row, buf_w, rc.left + side, rc.right - side, border);
+        } else {
+            int ring = thick > side ? thick : side;
+            paint_span(row, buf_w, rc.left + side, rc.left + ring, border);
+            paint_span(row, buf_w, rc.left + ring, rc.right - ring, fill);
+            paint_span(row, buf_w, rc.right - ring, rc.right - side, border);
+        }
+        for (int i = 0; i < side * 2; i++) {
+            int x = i < side ? rc.left + i : rc.right - side * 2 + i;
+            if (x < 0 || x >= buf_w) {
+                continue;
+            }
+            float d     = sdf_round_rect((float)x + 0.5f, (float)y + 0.5f, cx, cy,
+                                         (float)w * 0.5f, (float)h * 0.5f, (float)radius);
+            float outer = clampf01(0.5f - d);
+            float inner = clampf01(0.5f - d - (float)thick);
+            row[x] = scale_premul(border, outer - inner) + scale_premul(fill, inner);
         }
     }
 }
 
-static void stroke_rect_argb(RECT rc, int thickness, uint32_t color) {
-    if (thickness <= 0) {
-        return;
+static int corner_radius_px(UINT dpi) {
+    static int system_radius = -1;
+    if (system_radius < 0) {
+        // Windows 11 rounds window corners by 8 DIPs, Windows 10 not at all
+        typedef LONG(WINAPI * RtlGetVersionFn)(OSVERSIONINFOW *);
+        OSVERSIONINFOW info = { .dwOSVersionInfoSize = sizeof(info) };
+        RtlGetVersionFn get = (RtlGetVersionFn)(void *)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "RtlGetVersion");
+        system_radius = (get != nullptr && get(&info) == 0 && info.dwBuildNumber >= 22000) ? 8 : 0;
     }
-    fill_rect_argb((RECT){ rc.left, rc.top, rc.right, rc.top + thickness }, color);
-    fill_rect_argb((RECT){ rc.left, rc.bottom - thickness, rc.right, rc.bottom }, color);
-    fill_rect_argb((RECT){ rc.left, rc.top + thickness, rc.left + thickness, rc.bottom - thickness }, color);
-    fill_rect_argb((RECT){ rc.right - thickness, rc.top + thickness, rc.right, rc.bottom - thickness }, color);
+    int radius = config_get()->corner_radius;
+    return MulDiv(radius >= 0 ? radius : system_radius, (int)dpi, 96);
 }
 
+static UINT monitor_dpi(HMONITOR hmon) {
+    UINT x = 96, y = 96;
+    return SUCCEEDED(GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &x, &y)) ? x : 96;
+}
 static void fixup_gdi_text_alpha(RECT rc, uint32_t bg_premul) {
     int x0 = (rc.left < 0) ? 0 : rc.left;
     int y0 = (rc.top < 0) ? 0 : rc.top;
@@ -249,227 +395,317 @@ static bool prepare_internal_window(HWND hwnd) {
     return desktops_move_internal_window(hwnd, &current);
 }
 
-static void render_and_present(MonitorZones *mon, int hovered_zone_idx) {
-    RECT work  = mon->work_area;
-    int width  = work.right - work.left;
-    int height = work.bottom - work.top;
-    if (!ensure_dib_surface(width, height)) {
+static COLORREF accent_rgb(void);
+
+static ConfigColor active_fill_color(void) {
+    ConfigColor c = config_get()->active_fill;
+    if (config_get()->active_fill_accent) {
+        COLORREF rgb = accent_rgb();
+        c = (ConfigColor){ GetRValue(rgb), GetGValue(rgb), GetBValue(rgb), c.a };
+    }
+    return c;
+}
+
+static ConfigColor active_border_color(void) {
+    ConfigColor c = config_get()->active_border;
+    if (config_get()->active_border_accent) {
+        COLORREF rgb = accent_rgb();
+        c = (ConfigColor){ (uint8_t)((GetRValue(rgb) + 255) / 2), (uint8_t)((GetGValue(rgb) + 255) / 2),
+                           (uint8_t)((GetBValue(rgb) + 255) / 2), c.a };
+    }
+    return c;
+}
+
+// Screen rectangle of a zone's card
+static RECT zone_card_rect(const MonitorZones *mon, size_t i, UINT dpi) {
+    const WMStackConfig *cfg = config_get();
+    RECT rc = zones_compute_pixel_rect(mon->work_area, mon->zones[i].rect);
+    if (mon->zones[i].rect.padding_px <= 0 && cfg->spacing.zone_gap_px <= 0 &&
+        cfg->spacing.edge_padding.value <= 0.0) {
+        int margin = MulDiv(cfg->overlay_card_margin_px, (int)dpi, 96);
+        InflateRect(&rc, -margin, -margin);
+    }
+    return rc;
+}
+
+static HFONT create_overlay_font(int size, int weight, UINT dpi) {
+    return CreateFontW(
+        -MulDiv(size, (int)dpi, 96), 0, 0, 0, weight,
+        FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+        OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+        ANTIALIASED_QUALITY, DEFAULT_PITCH | FF_SWISS,
+        L"Segoe UI"
+    );
+}
+
+static void draw_zone_card(const MonitorZones *mon, size_t i, bool hovered, UINT dpi) {
+    const WMStackConfig *cfg = config_get();
+    RECT card = zone_card_rect(mon, i, dpi);
+    OffsetRect(&card, -mon->work_area.left, -mon->work_area.top);
+    if (card.right <= card.left || card.bottom <= card.top) {
         return;
     }
 
-    // Move window onto target monitor first so GetDpiForWindow reflects that display's DPI
-    SetWindowPos(
-        g_overlay_hwnd, HWND_TOPMOST,
-        work.left, work.top, width, height,
-        SWP_NOACTIVATE
-    );
-
-    UINT dpi = GetDpiForWindow(g_overlay_hwnd);
-    if (dpi == 0) {
-        dpi = 96;
+    // The highlight window below supplies the hovered card's fill and border
+    uint32_t fill   = 0;
+    uint32_t border = 0;
+    if (!hovered) {
+        fill   = make_premul_argb(cfg->inactive_fill.a, cfg->inactive_fill.r, cfg->inactive_fill.g, cfg->inactive_fill.b);
+        border = make_premul_argb(cfg->inactive_border.a, cfg->inactive_border.r, cfg->inactive_border.g, cfg->inactive_border.b);
     }
+    int thick = MulDiv(1, (int)dpi, 96);
+    paint_card(g_dib_pixels, g_dib_w, g_dib_h, card, corner_radius_px(dpi), thick < 1 ? 1 : thick, fill, border);
 
-    memset(g_dib_pixels, 0, (size_t)width * (size_t)height * sizeof(uint32_t));
-
-    const WMStackConfig *cfg = config_get();
-
-    int margin       = MulDiv(cfg->overlay_card_margin_px, (int)dpi, 96);
-    int border_norm  = MulDiv(2, (int)dpi, 96);
-    int border_hover = MulDiv(4, (int)dpi, 96);
-    if (border_norm < 1) {
-        border_norm = 1;
+    RECT inner = card;
+    InflateRect(&inner, -(thick + 6), -(thick + 6));
+    if (inner.right <= inner.left || inner.bottom <= inner.top) {
+        return;
     }
-    if (border_hover < 2) {
-        border_hover = 2;
-    }
+    int mid_y   = (inner.top + inner.bottom) / 2;
+    RECT num_rc = { inner.left, mid_y - MulDiv(34, (int)dpi, 96), inner.right, mid_y + MulDiv(4, (int)dpi, 96) };
+    RECT sub_rc = { inner.left, mid_y + MulDiv(6, (int)dpi, 96), inner.right, mid_y + MulDiv(34, (int)dpi, 96) };
 
-    uint32_t fill_inactive   = make_premul_argb(cfg->inactive_fill.a, cfg->inactive_fill.r, cfg->inactive_fill.g, cfg->inactive_fill.b);
-    uint32_t border_inactive = make_premul_argb(cfg->inactive_border.a, cfg->inactive_border.r, cfg->inactive_border.g, cfg->inactive_border.b);
-    uint32_t fill_active     = make_premul_argb(cfg->active_fill.a, cfg->active_fill.r, cfg->active_fill.g, cfg->active_fill.b);
-    uint32_t border_active   = make_premul_argb(cfg->active_border.a, cfg->active_border.r, cfg->active_border.g, cfg->active_border.b);
-
-    HFONT title_font = CreateFontW(
-        -MulDiv(28, (int)dpi, 96), 0, 0, 0, FW_BOLD,
-        FALSE, FALSE, FALSE, DEFAULT_CHARSET,
-        OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-        ANTIALIASED_QUALITY, DEFAULT_PITCH | FF_SWISS,
-        L"Segoe UI"
-    );
-    HFONT sub_font = CreateFontW(
-        -MulDiv(13, (int)dpi, 96), 0, 0, 0, FW_SEMIBOLD,
-        FALSE, FALSE, FALSE, DEFAULT_CHARSET,
-        OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-        ANTIALIASED_QUALITY, DEFAULT_PITCH | FF_SWISS,
-        L"Segoe UI"
-    );
+    wchar_t num_buf[32] = {};
+    swprintf(num_buf, 32, L"%zu", i + 1);
+    wchar_t sub_buf[128] = {};
+    size_t stacked = mon->zones[i].count;
+    swprintf(sub_buf, 128, L"%ls  |  %zu window%ls", zones_layout_name(mon->layout), stacked, stacked == 1 ? L"" : L"s");
 
     SetBkMode(g_mem_dc, TRANSPARENT);
     SetTextColor(g_mem_dc, RGB(255, 255, 255));
+    HFONT title_font = create_overlay_font(28, FW_BOLD, dpi);
+    HFONT sub_font   = create_overlay_font(13, FW_SEMIBOLD, dpi);
+    HGDIOBJ prev     = SelectObject(g_mem_dc, title_font);
+    DrawTextW(g_mem_dc, num_buf, -1, &num_rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    SelectObject(g_mem_dc, sub_font);
+    DrawTextW(g_mem_dc, sub_buf, -1, &sub_rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    SelectObject(g_mem_dc, prev);
+    DeleteObject(title_font);
+    DeleteObject(sub_font);
+    GdiFlush();
+    fixup_gdi_text_alpha(inner, fill);
+}
 
-    const wchar_t *layout_title = zones_layout_name(mon->layout);
+static BYTE overlay_alpha(void) {
+    return (BYTE)(g_overlay_fade.value * 255.0 + 0.5);
+}
 
+static void set_layered_alpha(HWND hwnd, BYTE alpha) {
+    BLENDFUNCTION blend = {
+        .BlendOp = AC_SRC_OVER, .SourceConstantAlpha = alpha, .AlphaFormat = AC_SRC_ALPHA,
+    };
+    UpdateLayeredWindow(hwnd, nullptr, nullptr, nullptr, nullptr, nullptr, 0, &blend, ULW_ALPHA);
+}
+
+// Uploads the overlay bitmap, or only `dirty` (in bitmap coordinates)
+static void present_overlay(RECT work, const RECT *dirty) {
+    POINT dst = { work.left, work.top }, src = {};
+    SIZE size = { g_dib_w, g_dib_h };
+    BLENDFUNCTION blend = {
+        .BlendOp = AC_SRC_OVER, .SourceConstantAlpha = overlay_alpha(), .AlphaFormat = AC_SRC_ALPHA,
+    };
+    UPDATELAYEREDWINDOWINFO info = {
+        .cbSize = sizeof(info), .pptDst = &dst, .psize = &size, .hdcSrc = g_mem_dc, .pptSrc = &src,
+        .pblend = &blend, .dwFlags = ULW_ALPHA, .prcDirty = dirty,
+    };
+    UpdateLayeredWindowIndirect(g_overlay_hwnd, &info);
+}
+
+static void apply_highlight(void) {
+    if (g_highlight_hwnd == nullptr) {
+        return;
+    }
+    double opacity = g_highlight_fade.value * g_overlay_fade.value;
+    if (opacity <= 0.0) {
+        if (g_highlight_shown) {
+            ShowWindow(g_highlight_hwnd, SW_HIDE);
+            g_highlight_shown = false;
+        }
+        return;
+    }
+    RECT rc = g_highlight_glide.value;
+    SetLayeredWindowAttributes(g_highlight_hwnd, 0, (BYTE)(active_fill_color().a * opacity + 0.5), LWA_ALPHA);
+    SetWindowPos(g_highlight_hwnd, g_overlay_hwnd, rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top,
+                 SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    g_highlight_shown = true;
+}
+
+static void move_highlight(const MonitorZones *mon, int zone_idx, UINT dpi) {
+    if (g_highlight_hwnd == nullptr) {
+        return;
+    }
+    if (zone_idx < 0 || !prepare_internal_window(g_highlight_hwnd)) {
+        fade_to(&g_highlight_fade, 0.0);
+        apply_highlight();
+        return;
+    }
+
+    RECT card = zone_card_rect(mon, (size_t)zone_idx, dpi);
+    if (!g_highlight_shown) {
+        ConfigColor fill = active_fill_color(), edge = active_border_color();
+        if (g_highlight_brush != nullptr) {
+            DeleteObject(g_highlight_brush);
+        }
+        g_highlight_brush = CreateSolidBrush(RGB(fill.r, fill.g, fill.b));
+        InvalidateRect(g_highlight_hwnd, nullptr, FALSE);
+
+        // Windows 11 draws the rounded corners and the border; Windows 10 ignores both
+        DWORD    corners = corner_radius_px(96) > 0 ? 2u : 1u; // DWMWCP_ROUND : DWMWCP_DONOTROUND
+        COLORREF rim     = RGB(edge.r, edge.g, edge.b);
+        DwmSetWindowAttribute(g_highlight_hwnd, 33 /* DWMWA_WINDOW_CORNER_PREFERENCE */, &corners, sizeof(corners));
+        DwmSetWindowAttribute(g_highlight_hwnd, 34 /* DWMWA_BORDER_COLOR */, &rim, sizeof(rim));
+
+        // Grow out of the zone's center
+        RECT small = card;
+        InflateRect(&small, -(card.right - card.left) / 24, -(card.bottom - card.top) / 24);
+        g_highlight_glide = (Glide){ .from = small, .to = small, .value = small };
+        g_highlight_fade  = (Fade){};
+    }
+    glide_to(&g_highlight_glide, card);
+    fade_to(&g_highlight_fade, 1.0);
+    apply_highlight();
+}
+
+static void render_and_present(MonitorZones *mon, int hovered_zone_idx) {
+    RECT work = mon->work_area;
+    if (!ensure_dib_surface(work.right - work.left, work.bottom - work.top)) {
+        return;
+    }
+    UINT dpi = monitor_dpi(mon->handle);
+    memset(g_dib_pixels, 0, (size_t)g_dib_w * (size_t)g_dib_h * sizeof(uint32_t));
     for (size_t i = 0; i < mon->zone_count; i++) {
-        bool is_hovered = ((int)i == hovered_zone_idx);
-
-        bool has_real_spacing = (mon->zones[i].rect.padding_px > 0) ||
-                                (cfg->spacing.zone_gap_px > 0) ||
-                                (cfg->spacing.edge_padding.value > 0.0);
-        int card_margin = has_real_spacing ? 0 : margin;
-        RECT zr = zones_compute_pixel_rect(work, mon->zones[i].rect);
-        RECT card = {
-            .left   = (zr.left - work.left) + card_margin,
-            .top    = (zr.top - work.top) + card_margin,
-            .right  = (zr.right - work.left) - card_margin,
-            .bottom = (zr.bottom - work.top) - card_margin,
-        };
-        if (card.right <= card.left || card.bottom <= card.top) {
-            continue;
-        }
-
-        uint32_t fill_col   = is_hovered ? fill_active : fill_inactive;
-        uint32_t border_col = is_hovered ? border_active : border_inactive;
-        int      b_thick    = is_hovered ? border_hover : border_norm;
-
-        fill_rect_argb(card, fill_col);
-        stroke_rect_argb(card, b_thick, border_col);
-
-        RECT inner = {
-            .left   = card.left + b_thick + 4,
-            .top    = card.top + b_thick + 4,
-            .right  = card.right - b_thick - 4,
-            .bottom = card.bottom - b_thick - 4,
-        };
-        if (inner.right <= inner.left || inner.bottom <= inner.top) {
-            continue;
-        }
-
-        int mid_y = (inner.top + inner.bottom) / 2;
-        RECT num_rc = {
-            .left   = inner.left,
-            .top    = mid_y - MulDiv(34, (int)dpi, 96),
-            .right  = inner.right,
-            .bottom = mid_y + MulDiv(4, (int)dpi, 96),
-        };
-        RECT sub_rc = {
-            .left   = inner.left,
-            .top    = mid_y + MulDiv(6, (int)dpi, 96),
-            .right  = inner.right,
-            .bottom = mid_y + MulDiv(34, (int)dpi, 96),
-        };
-
-        wchar_t num_buf[32] = {};
-        swprintf(num_buf, 32, L"%zu", i + 1);
-
-        wchar_t sub_buf[128] = {};
-        size_t stacked = mon->zones[i].count;
-        swprintf(
-            sub_buf, 128, L"%ls  |  %zu window%ls",
-            layout_title, stacked, (stacked == 1) ? L"" : L"s"
-        );
-
-        HGDIOBJ prev_font = nullptr;
-        if (title_font != nullptr) {
-            prev_font = SelectObject(g_mem_dc, title_font);
-        }
-        DrawTextW(g_mem_dc, num_buf, -1, &num_rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-
-        if (sub_font != nullptr) {
-            SelectObject(g_mem_dc, sub_font);
-        }
-        DrawTextW(g_mem_dc, sub_buf, -1, &sub_rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-
-        if (prev_font != nullptr) {
-            SelectObject(g_mem_dc, prev_font);
-        }
-
-        fixup_gdi_text_alpha(inner, fill_col);
+        draw_zone_card(mon, i, (int)i == hovered_zone_idx, dpi);
     }
 
-    if (title_font != nullptr) {
-        DeleteObject(title_font);
-    }
-    if (sub_font != nullptr) {
-        DeleteObject(sub_font);
-    }
-
-    HDC screen_dc = GetDC(nullptr);
-    if (screen_dc != nullptr) {
-        POINT pt_dst = { work.left, work.top };
-        SIZE  sz_wnd = { width, height };
-        POINT pt_src = { 0, 0 };
-        BLENDFUNCTION blend = {
-            .BlendOp             = AC_SRC_OVER,
-            .BlendFlags          = 0,
-            .SourceConstantAlpha = 255,
-            .AlphaFormat         = AC_SRC_ALPHA,
-        };
-
-        UpdateLayeredWindow(
-            g_overlay_hwnd, screen_dc,
-            &pt_dst, &sz_wnd,
-            g_mem_dc, &pt_src,
-            0, &blend, ULW_ALPHA
-        );
-        ReleaseDC(nullptr, screen_dc);
-    }
-
-    if (!g_visible) {
+    g_visible = true;
+    fade_to(&g_overlay_fade, 1.0);
+    present_overlay(work, nullptr);
+    if (!g_on_screen) {
         ShowWindow(g_overlay_hwnd, SW_SHOWNOACTIVATE);
-        SetWindowPos(
-            g_overlay_hwnd, HWND_TOPMOST,
-            0, 0, 0, 0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE
-        );
-        g_visible = true;
+        g_on_screen = true;
     }
+    SetWindowPos(g_overlay_hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    move_highlight(mon, hovered_zone_idx, dpi);
+}
+
+// The cursor moved to another zone: repaint just the cards that change
+static void update_hovered_card(MonitorZones *mon, int old_idx, int new_idx) {
+    UINT dpi = monitor_dpi(mon->handle);
+    int changed[2] = { old_idx, new_idx };
+    for (size_t c = 0; c < 2; c++) {
+        if (changed[c] < 0 || (size_t)changed[c] >= mon->zone_count) {
+            continue;
+        }
+        RECT dirty = zone_card_rect(mon, (size_t)changed[c], dpi);
+        for (size_t i = 0; i < mon->zone_count; i++) {
+            RECT other = zone_card_rect(mon, i, dpi), common = {};
+            if ((int)i != changed[c] && IntersectRect(&common, &dirty, &other)) {
+                render_and_present(mon, new_idx); // Overlapping custom zones
+                return;
+            }
+        }
+        OffsetRect(&dirty, -mon->work_area.left, -mon->work_area.top);
+        draw_zone_card(mon, (size_t)changed[c], changed[c] == new_idx, dpi);
+        present_overlay(mon->work_area, &dirty);
+    }
+    move_highlight(mon, new_idx, dpi);
+}
+static COLORREF accent_rgb(void) {
+    // Windows 10/11 stores the live System Accent Color as ABGR DWORD here
+    DWORD abgr = 0;
+    DWORD size = sizeof(abgr);
+    if (RegGetValueW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\DWM", L"AccentColor",
+                     RRF_RT_REG_DWORD, nullptr, &abgr, &size) == ERROR_SUCCESS) {
+        return abgr & 0x00FFFFFFu; // Same byte order as COLORREF
+    }
+    DWORD argb  = 0;
+    BOOL opaque = FALSE;
+    if (SUCCEEDED(DwmGetColorizationColor(&argb, &opaque))) {
+        return RGB((argb >> 16) & 0xFFu, (argb >> 8) & 0xFFu, argb & 0xFFu);
+    }
+    return RGB(0, 120, 215);
 }
 
 static COLORREF resolve_selection_border_rgb(uint8_t *out_alpha) {
-    const WMStackConfig *cfg = config_get();
-    uint8_t r = cfg->selection_border.custom_color.r;
-    uint8_t g = cfg->selection_border.custom_color.g;
-    uint8_t b = cfg->selection_border.custom_color.b;
+    const ConfigSelectionBorder *cfg = &config_get()->selection_border;
     if (out_alpha != nullptr) {
-        *out_alpha = cfg->selection_border.alpha;
+        *out_alpha = cfg->alpha;
     }
-
-    if (cfg->selection_border.use_accent_color) {
-        bool got_accent = false;
-
-        // Windows 10/11 stores the live System Accent Color as ABGR DWORD here
-        HKEY key = nullptr;
-        if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\DWM", 0, KEY_QUERY_VALUE, &key) == ERROR_SUCCESS) {
-            DWORD abgr = 0;
-            DWORD size = sizeof(abgr);
-            DWORD type = 0;
-            if (RegQueryValueExW(key, L"AccentColor", nullptr, &type, (LPBYTE)&abgr, &size) == ERROR_SUCCESS &&
-                type == REG_DWORD) {
-                r          = (uint8_t)(abgr & 0xFFu);
-                g          = (uint8_t)((abgr >> 8) & 0xFFu);
-                b          = (uint8_t)((abgr >> 16) & 0xFFu);
-                got_accent = true;
-            }
-            RegCloseKey(key);
-        }
-
-        if (!got_accent) {
-            DWORD colorization = 0;
-            BOOL opaque        = FALSE;
-            if (SUCCEEDED(DwmGetColorizationColor(&colorization, &opaque))) {
-                r = (uint8_t)((colorization >> 16) & 0xFFu);
-                g = (uint8_t)((colorization >> 8) & 0xFFu);
-                b = (uint8_t)(colorization & 0xFFu);
-            } else {
-                r = 0;
-                g = 120;
-                b = 215;
-            }
-        }
-    }
-
-    return RGB(r, g, b);
+    return cfg->use_accent_color ? accent_rgb()
+                                 : RGB(cfg->custom_color.r, cfg->custom_color.g, cfg->custom_color.b);
 }
 
+// Draws the border at `look.rc`, or only changes its opacity if nothing else is different
+static void draw_border(BorderLook look, uint8_t alpha) {
+    look.valid = true;
+    bool same = g_border_drawn.valid && EqualRect(&look.rc, &g_border_drawn.rc) && look.rgb == g_border_drawn.rgb &&
+                look.thick == g_border_drawn.thick && look.radius == g_border_drawn.radius;
+    if (same) {
+        if (alpha != g_border_cached_a) {
+            for (size_t i = 0; i < BORDER_STRIPS; i++) {
+                set_layered_alpha(g_border_hwnds[i], alpha);
+            }
+            g_border_cached_a = alpha;
+        }
+        return;
+    }
+
+    RECT rc    = look.rc;
+    int height = rc.bottom - rc.top;
+    int band   = look.radius > look.thick ? look.radius : look.thick;
+    if (band > (height - 1) / 2) {
+        band = (height - 1) / 2;
+    }
+    RECT strips[BORDER_STRIPS] = {
+        { rc.left, rc.top, rc.right, rc.top + band },
+        { rc.left, rc.bottom - band, rc.right, rc.bottom },
+        { rc.left, rc.top + band, rc.left + look.thick, rc.bottom - band },
+        { rc.right - look.thick, rc.top + band, rc.right, rc.bottom - band },
+    };
+    uint32_t color = make_premul_argb(255, GetRValue(look.rgb), GetGValue(look.rgb), GetBValue(look.rgb));
+
+    HDC dc = CreateCompatibleDC(nullptr);
+    for (size_t i = 0; dc != nullptr && i < BORDER_STRIPS; i++) {
+        SIZE size = { strips[i].right - strips[i].left, strips[i].bottom - strips[i].top };
+        BITMAPINFO bmi = { .bmiHeader = {
+            .biSize = sizeof(BITMAPINFOHEADER), .biWidth = size.cx, .biHeight = -size.cy,
+            .biPlanes = 1, .biBitCount = 32, .biCompression = BI_RGB,
+        } };
+        void *bits  = nullptr;
+        HBITMAP bmp = CreateDIBSection(dc, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0);
+        if (bmp == nullptr) {
+            continue;
+        }
+        RECT card = rc;
+        OffsetRect(&card, -strips[i].left, -strips[i].top);
+        paint_card(bits, size.cx, size.cy, card, look.radius, look.thick, 0, color);
+
+        HGDIOBJ old = SelectObject(dc, bmp);
+        POINT dst   = { strips[i].left, strips[i].top }, src = {};
+        BLENDFUNCTION blend = {
+            .BlendOp = AC_SRC_OVER, .SourceConstantAlpha = alpha, .AlphaFormat = AC_SRC_ALPHA,
+        };
+        UpdateLayeredWindow(g_border_hwnds[i], nullptr, &dst, &size, dc, &src, 0, &blend, ULW_ALPHA);
+        SelectObject(dc, old);
+        DeleteObject(bmp);
+    }
+    DeleteDC(dc);
+    g_border_drawn    = look;
+    g_border_cached_a = alpha;
+}
+
+// Windows refuses to stack below some shell windows; go to the top then, not nowhere
+static void stack_below(HWND hwnd, HWND insert_after) {
+    if (!SetWindowPos(hwnd, insert_after, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)) {
+        SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    }
+}
+
+static void restack_border(HWND insert_after) {
+    for (size_t i = 0; i < BORDER_STRIPS; i++) {
+        stack_below(g_border_hwnds[i], insert_after);
+    }
+}
 static HWND g_last_observed_fg = nullptr;
 static HWND g_last_focused     = nullptr; // Survives cache invalidation, so a reload is not a focus change
 
@@ -508,7 +744,12 @@ static bool focused_window_overrides_zone(void) {
 }
 
 static bool is_overlay_internal_hwnd(HWND hwnd) {
-    return hwnd == g_border_hwnd || hwnd == g_overlay_hwnd || hwnd == g_badge_hwnd;
+    for (size_t i = 0; i < BORDER_STRIPS; i++) {
+        if (hwnd == g_border_hwnds[i]) {
+            return true;
+        }
+    }
+    return hwnd == g_overlay_hwnd || hwnd == g_badge_hwnd || hwnd == g_highlight_hwnd;
 }
 
 // Returns the window the border goes directly below: the lowest visible one above the focused
@@ -558,19 +799,12 @@ static void sync_border_with_foreground(void) {
         }
         // Still keep the border below windows newly opened or raised above the focused one
         HWND insert_after = find_border_insert_after();
-        if (g_border_visible && g_border_hwnd != nullptr) {
-            SetWindowPos(
-                g_border_hwnd, insert_after,
-                0, 0, 0, 0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE
-            );
+        if (g_border_visible) {
+            restack_border(insert_after);
         }
         if (g_badge_visible && g_badge_hwnd != nullptr) {
-            SetWindowPos(
-                g_badge_hwnd, insert_after,
-                0, 0, 0, 0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE
-            );
+            stack_below(g_badge_hwnd, insert_after);
+
         }
         return;
     }
@@ -591,34 +825,66 @@ static LRESULT CALLBACK border_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPAR
         case WM_MOUSEACTIVATE:
             return MA_NOACTIVATE;
 
-        case WM_ERASEBKGND:
-            return 1;
-
-        case WM_PAINT: {
-            PAINTSTRUCT ps = {};
-            HDC hdc = BeginPaint(hwnd, &ps);
-            if (hdc != nullptr && g_border_brush != nullptr) {
-                RECT client = {};
-                GetClientRect(hwnd, &client);
-                FillRect(hdc, &client, g_border_brush);
-            }
-            EndPaint(hwnd, &ps);
-            return 0;
-        }
-
         case WM_DWMCOLORIZATIONCOLORCHANGED:
             PostMessageW(hwnd, WM_REFRESH_BORDER, 0, 0);
             return 0;
 
         case WM_REFRESH_BORDER:
-            g_border_cached_rgb = 0xFFFFFFFFu;
             overlay_update_selection_border();
             return 0;
+        default:
+            break;
+    }
+    return DefWindowProcW(hwnd, msg, wparam, lparam);
+}
+
+static LRESULT CALLBACK highlight_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
+    switch (msg) {
+        case WM_NCHITTEST:
+            return HTTRANSPARENT;
+
+        case WM_MOUSEACTIVATE:
+            return MA_NOACTIVATE;
+
+        case WM_ERASEBKGND: {
+            RECT client = {};
+            GetClientRect(hwnd, &client);
+            if (g_highlight_brush != nullptr) {
+                FillRect((HDC)wparam, &client, g_highlight_brush);
+            }
+            return 1;
+        }
 
         default:
             break;
     }
     return DefWindowProcW(hwnd, msg, wparam, lparam);
+}
+
+// One frame of everything this file animates; returns true while there is more to come
+static bool overlay_step(void) {
+    bool more = false;
+    if (g_border_visible && glide_step(&g_border_glide)) {
+        BorderLook look = g_border_drawn;
+        look.rc         = g_border_glide.value;
+        draw_border(look, g_border_cached_a);
+        more = true;
+    }
+    if (g_on_screen) {
+        BYTE before = overlay_alpha();
+        more |= fade_step(&g_overlay_fade);
+        more |= fade_step(&g_highlight_fade);
+        more |= glide_step(&g_highlight_glide);
+        if (overlay_alpha() != before) {
+            set_layered_alpha(g_overlay_hwnd, overlay_alpha());
+        }
+        apply_highlight();
+        if (!g_visible && g_overlay_fade.value <= 0.0) {
+            ShowWindow(g_overlay_hwnd, SW_HIDE);
+            g_on_screen = false;
+        }
+    }
+    return more;
 }
 
 static LRESULT CALLBACK overlay_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
@@ -652,8 +918,7 @@ static LRESULT CALLBACK overlay_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPA
                 } else if (!g_border_reveal.active) {
                     overlay_hide_selection_border();
                 } else if (g_border_visible) {
-                    g_border_cached_a = border_effective_alpha(config_get()->selection_border.alpha);
-                    SetLayeredWindowAttributes(g_border_hwnd, 0, g_border_cached_a, LWA_ALPHA);
+                    draw_border(g_border_drawn, border_effective_alpha(config_get()->selection_border.alpha));
                 }
                 return 0;
             }
@@ -725,7 +990,28 @@ bool overlay_init(HINSTANCE hinstance) {
 
     zones_add_internal_window(g_overlay_hwnd);
 
-    // Topmost hollow border guarantees instant visibility over the focused managed window;
+    motion_init(); // Without it everything still works, just not animated
+    motion_set_ui_step(overlay_step);
+
+    WNDCLASSEXW hwc = {
+        .cbSize        = sizeof(WNDCLASSEXW),
+        .style         = CS_HREDRAW | CS_VREDRAW,
+        .lpfnWndProc   = highlight_wnd_proc,
+        .hInstance     = g_overlay_hinst,
+        .hCursor       = LoadCursorW(nullptr, (LPCWSTR)IDC_ARROW),
+        .lpszClassName = HIGHLIGHT_CLASS_NAME,
+    };
+    if (RegisterClassExW(&hwc) || GetLastError() == ERROR_CLASS_ALREADY_EXISTS) {
+        g_highlight_hwnd = CreateWindowExW(
+            ex_style, HIGHLIGHT_CLASS_NAME, L"WMStack Zone Highlight", WS_POPUP,
+            0, 0, 1, 1, nullptr, nullptr, g_overlay_hinst, nullptr
+        );
+        if (g_highlight_hwnd != nullptr) {
+            zones_add_internal_window(g_highlight_hwnd);
+        }
+    }
+
+    // Topmost border windows guarantee instant visibility over the focused managed window;
     // it is hidden immediately whenever an unmanaged/floating/dialog window takes focus.
     DWORD border_ex_style = WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST |
                             WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
@@ -739,16 +1025,19 @@ bool overlay_init(HINSTANCE hinstance) {
         .lpszClassName = BORDER_CLASS_NAME,
     };
     if (RegisterClassExW(&bwc) || GetLastError() == ERROR_CLASS_ALREADY_EXISTS) {
-        g_border_hwnd = CreateWindowExW(
-            border_ex_style,
-            BORDER_CLASS_NAME,
-            L"WMStack Selection Border",
-            WS_POPUP,
-            0, 0, 1, 1,
-            nullptr, nullptr, g_overlay_hinst, nullptr
-        );
-        if (g_border_hwnd != nullptr) {
-            zones_add_internal_window(g_border_hwnd);
+        for (size_t i = 0; i < BORDER_STRIPS; i++) {
+            g_border_hwnds[i] = CreateWindowExW(
+                border_ex_style,
+                BORDER_CLASS_NAME,
+                L"WMStack Selection Border",
+                WS_POPUP,
+                0, 0, 1, 1,
+                nullptr, nullptr, g_overlay_hinst, nullptr
+            );
+            if (g_border_hwnds[i] == nullptr) {
+                break; // The border needs all four; see overlay_update_selection_border()
+            }
+            zones_add_internal_window(g_border_hwnds[i]);
         }
     }
 
@@ -767,6 +1056,7 @@ bool overlay_init(HINSTANCE hinstance) {
 }
 
 void overlay_shutdown(void) {
+    motion_shutdown(); // First: from here on, hiding is immediate
     overlay_hide();
     overlay_hide_selection_border();
     overlay_hide_stack_badges();
@@ -779,17 +1069,23 @@ void overlay_shutdown(void) {
         g_badge_visible = false;
     }
 
-    if (g_border_brush != nullptr) {
-        DeleteObject(g_border_brush);
-        g_border_brush = nullptr;
+    if (g_highlight_hwnd != nullptr) {
+        zones_remove_internal_window(g_highlight_hwnd);
+        DestroyWindow(g_highlight_hwnd);
+        g_highlight_hwnd = nullptr;
+    }
+    if (g_highlight_brush != nullptr) {
+        DeleteObject(g_highlight_brush);
+        g_highlight_brush = nullptr;
     }
 
-    if (g_border_hwnd != nullptr) {
-        zones_remove_internal_window(g_border_hwnd);
-        DestroyWindow(g_border_hwnd);
-        g_border_hwnd = nullptr;
+    for (size_t i = 0; i < BORDER_STRIPS; i++) {
+        if (g_border_hwnds[i] != nullptr) {
+            zones_remove_internal_window(g_border_hwnds[i]);
+            DestroyWindow(g_border_hwnds[i]);
+            g_border_hwnds[i] = nullptr;
+        }
     }
-
     if (g_overlay_hwnd != nullptr) {
         KillTimer(g_overlay_hwnd, TIMER_FG_SYNC);
         zones_remove_internal_window(g_overlay_hwnd);
@@ -799,6 +1095,7 @@ void overlay_shutdown(void) {
 
     if (g_overlay_hinst != nullptr) {
         UnregisterClassW(BADGE_CLASS_NAME, g_overlay_hinst);
+        UnregisterClassW(HIGHLIGHT_CLASS_NAME, g_overlay_hinst);
         UnregisterClassW(BORDER_CLASS_NAME, g_overlay_hinst);
         UnregisterClassW(OVERLAY_CLASS_NAME, g_overlay_hinst);
     }
@@ -840,12 +1137,22 @@ void overlay_show_zones(HMONITOR hmon, int hovered_zone_idx) {
         return;
     }
 
+    // Anything but a plain change of the hovered zone needs a full repaint
+    int  old_hover  = g_cached_hover;
+    bool hover_only = g_visible && g_dib_pixels != nullptr && old_hover >= -1 &&
+                      g_cached_hmon == hmon && g_cached_layout == mon->layout &&
+                      EqualRect(&g_cached_work, &mon->work_area);
+
     g_cached_hmon   = hmon;
     g_cached_layout = mon->layout;
     g_cached_hover  = hovered_zone_idx;
     g_cached_work   = mon->work_area;
 
-    render_and_present(mon, hovered_zone_idx);
+    if (hover_only) {
+        update_hovered_card(mon, old_hover, hovered_zone_idx);
+    } else {
+        render_and_present(mon, hovered_zone_idx);
+    }
 }
 
 void overlay_flash_layout(HMONITOR hmon) {
@@ -867,19 +1174,14 @@ void overlay_flash_layout(HMONITOR hmon) {
 // Hides the window only: a running reveal survives, so a momentary loss of the foreground while
 // WMStack switches windows does not swallow the border the user just asked for.
 static void hide_border_window(void) {
-    if (g_border_hwnd == nullptr) {
-        return;
-    }
     if (g_border_visible) {
-        ShowWindow(g_border_hwnd, SW_HIDE);
+        for (size_t i = 0; i < BORDER_STRIPS; i++) {
+            ShowWindow(g_border_hwnds[i], SW_HIDE);
+        }
         g_border_visible = false;
     }
-    g_border_cached_rc  = (RECT){};
-    g_border_cached_rgb = 0xFFFFFFFFu;
-    g_border_cached_a   = 0;
-    g_border_cached_thk = 0;
+    g_border_drawn.valid = false;
 }
-
 void overlay_hide_selection_border(void) {
     reveal_stop(&g_border_reveal);
     hide_border_window();
@@ -907,7 +1209,7 @@ void overlay_update_selection_border(void) {
         overlay_hide_stack_badges();
         return;
     }
-    if (g_border_hwnd == nullptr) {
+    if (g_border_hwnds[BORDER_STRIPS - 1] == nullptr) {
         return;
     }
 
@@ -917,10 +1219,11 @@ void overlay_update_selection_border(void) {
         return;
     }
 
-    RECT rc = {};
+    RECT rc       = {};
+    HMONITOR hmon = nullptr;
     g_border_overridden = focused_window_overrides_zone();
     if (g_border_overridden || !foreground_allows_border(get_foreground_root()) ||
-        !zones_get_selected_zone(nullptr, nullptr, &rc)) {
+        !zones_get_selected_zone(&hmon, nullptr, &rc)) {
         hide_border_window();
         return;
     }
@@ -931,79 +1234,44 @@ void overlay_update_selection_border(void) {
         return;
     }
 
-    if (!prepare_internal_window(g_border_hwnd)) {
+    for (size_t i = 0; i < BORDER_STRIPS; i++) {
+        if (!prepare_internal_window(g_border_hwnds[i])) {
+            hide_border_window();
+            return;
+        }
+    }
+    if (rc.right <= rc.left || rc.bottom <= rc.top) {
         hide_border_window();
         return;
     }
 
-    int width  = rc.right - rc.left;
-    int height = rc.bottom - rc.top;
-    int thick  = cfg->selection_border.thickness_px;
-    if (width <= 0 || height <= 0) {
-        hide_border_window();
-        return;
-    }
-    if (thick < 1) {
-        thick = 1;
-    }
-
-    uint8_t alpha     = 255;
-    COLORREF rgb      = resolve_selection_border_rgb(&alpha);
-    alpha             = border_effective_alpha(alpha);
-    HWND insert_after = find_border_insert_after();
-
-    bool geom_changed  = !g_border_visible || !EqualRect(&g_border_cached_rc, &rc) || g_border_cached_thk != thick;
-    bool color_changed = !g_border_visible || g_border_cached_rgb != rgb;
-    bool alpha_changed = !g_border_visible || g_border_cached_a != alpha;
-
-    if (color_changed) {
-        if (g_border_brush != nullptr) {
-            DeleteObject(g_border_brush);
-        }
-        g_border_brush      = CreateSolidBrush(rgb);
-        g_border_cached_rgb = rgb;
+    UINT dpi      = monitor_dpi(hmon);
+    uint8_t alpha = 255;
+    BorderLook look = {
+        .rgb    = resolve_selection_border_rgb(&alpha),
+        .thick  = MulDiv(cfg->selection_border.thickness_px, (int)dpi, 96),
+        .radius = corner_radius_px(dpi),
+    };
+    if (look.thick < 1) {
+        look.thick = 1;
     }
 
-    if (alpha_changed) {
-        SetLayeredWindowAttributes(g_border_hwnd, 0, alpha, LWA_ALPHA);
-        g_border_cached_a = alpha;
-    }
-
-    if (geom_changed) {
-        SetWindowPos(
-            g_border_hwnd, insert_after,
-            rc.left, rc.top, width, height,
-            SWP_NOACTIVATE
-        );
-
-        HRGN outer = CreateRectRgn(0, 0, width, height);
-        HRGN inner = CreateRectRgn(thick, thick, width - thick, height - thick);
-        if (outer != nullptr && inner != nullptr) {
-            CombineRgn(outer, outer, inner, RGN_DIFF);
-            DeleteObject(inner);
-            SetWindowRgn(g_border_hwnd, outer, TRUE); // Window takes ownership of outer HRGN
-        } else {
-            if (outer != nullptr) DeleteObject(outer);
-            if (inner != nullptr) DeleteObject(inner);
-        }
-
-        g_border_cached_rc  = rc;
-        g_border_cached_thk = thick;
+    // Glide between zones of a monitor; appear in place otherwise
+    if (g_border_visible && g_border_hmon == hmon) {
+        glide_to(&g_border_glide, rc);
     } else {
-        SetWindowPos(
-            g_border_hwnd, insert_after,
-            0, 0, 0, 0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE
-        );
+        g_border_glide = (Glide){ .from = rc, .to = rc, .value = rc };
     }
+    g_border_hmon = hmon;
+    look.rc       = g_border_glide.value;
+    draw_border(look, border_effective_alpha(alpha));
+    restack_border(find_border_insert_after());
 
     if (!g_border_visible) {
-        ShowWindow(g_border_hwnd, SW_SHOWNOACTIVATE);
+        for (size_t i = 0; i < BORDER_STRIPS; i++) {
+            ShowWindow(g_border_hwnds[i], SW_SHOWNOACTIVATE);
+        }
         g_border_visible = true;
-    }
-
-    if (geom_changed || color_changed) {
-        InvalidateRect(g_border_hwnd, nullptr, FALSE);
     }
 }
 
@@ -1086,22 +1354,6 @@ static HICON get_window_small_icon(HWND hwnd) {
         return (HICON)res;
     }
     return (HICON)GetClassLongPtrW(hwnd, GCLP_HICON);
-}
-
-static inline float clampf01(float v) {
-    if (v < 0.0f) return 0.0f;
-    if (v > 1.0f) return 1.0f;
-    return v;
-}
-
-static inline float sdf_round_rect(float px, float py, float cx, float cy, float hx, float hy, float r) {
-    float qx       = fabsf(px - cx) - (hx - r);
-    float qy       = fabsf(py - cy) - (hy - r);
-    float ox       = (qx > 0.0f) ? qx : 0.0f;
-    float oy       = (qy > 0.0f) ? qy : 0.0f;
-    float out_dist = sqrtf(ox * ox + oy * oy);
-    float in_dist  = fminf(fmaxf(qx, qy), 0.0f);
-    return out_dist + in_dist - r;
 }
 
 static inline uint32_t blend_premul_over(uint32_t dst, uint8_t sr, uint8_t sg, uint8_t sb, uint8_t sa) {
@@ -1345,11 +1597,10 @@ void overlay_show_stack_indicator(HMONITOR hmon, size_t zone_idx) {
 
     // Move onto the target monitor first so GetDpiForWindow returns its real DPI
     HWND insert_after = find_border_insert_after();
-    SetWindowPos(
-        badge_hwnd, insert_after,
-        zr.left, zr.top, 1, 1,
-        SWP_NOACTIVATE | SWP_NOREDRAW
-    );
+    if (!SetWindowPos(badge_hwnd, insert_after, zr.left, zr.top, 1, 1, SWP_NOACTIVATE | SWP_NOREDRAW)) {
+        insert_after = HWND_TOPMOST; // See stack_below()
+        SetWindowPos(badge_hwnd, insert_after, zr.left, zr.top, 1, 1, SWP_NOACTIVATE | SWP_NOREDRAW);
+    }
     UINT dpi = GetDpiForWindow(badge_hwnd);
     if (dpi == 0) {
         dpi = 96;
@@ -1413,10 +1664,12 @@ void overlay_show_stack_indicator(HMONITOR hmon, size_t zone_idx) {
                 HGDIOBJ prev_font = (font != nullptr) ? SelectObject(mem_dc, font) : nullptr;
                 SetBkMode(mem_dc, TRANSPARENT);
 
+                ConfigColor tab_fill = active_fill_color();
+                ConfigColor tab_rim  = active_border_color();
                 uint32_t bg_norm   = make_premul_argb(215, 20, 26, 36);
-                uint32_t bg_active = make_premul_argb(230, cfg->active_fill.r, cfg->active_fill.g, cfg->active_fill.b);
+                uint32_t bg_active = make_premul_argb(230, tab_fill.r, tab_fill.g, tab_fill.b);
                 uint32_t bd_norm   = make_premul_argb(220, cfg->inactive_border.r, cfg->inactive_border.g, cfg->inactive_border.b);
-                uint32_t bd_active = make_premul_argb(255, cfg->active_border.r, cfg->active_border.g, cfg->active_border.b);
+                uint32_t bd_active = make_premul_argb(255, tab_rim.r, tab_rim.g, tab_rim.b);
 
                 int gap       = MulDiv(3, (int)dpi, 96);
                 int total_gap = gap * (int)(z->count - 1);
@@ -1643,8 +1896,6 @@ void overlay_show_stack_indicator_for_selected(void) {
 void overlay_invalidate_cache(void) {
     g_cached_hmon       = nullptr;
     g_cached_hover      = -99;
-    g_border_cached_rgb = 0xFFFFFFFFu;
-    g_border_cached_thk = 0;
     g_last_observed_fg  = nullptr;
 }
 
@@ -1658,12 +1909,17 @@ void overlay_hide(void) {
         g_flashing = false;
     }
 
-    if (g_visible) {
-        ShowWindow(g_overlay_hwnd, SW_HIDE);
-        g_visible = false;
+    g_visible = false;
+    if (g_on_screen) {
+        fade_to(&g_overlay_fade, 0.0);
+        if (g_overlay_fade.value <= 0.0) { // Not animated; otherwise overlay_step() finishes
+            ShowWindow(g_overlay_hwnd, SW_HIDE);
+            g_on_screen = false;
+            apply_highlight();
+        }
     }
 
-    // Release full-screen drag overlay DIB memory whenever hidden
+    // Release full-screen drag overlay DIB memory; fading only changes the opacity
     free_dib_surface();
 
     g_cached_hmon  = nullptr;

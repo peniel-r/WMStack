@@ -36,6 +36,7 @@ It is a single native executable with no runtime dependencies. It runs from the 
 - **Multi-monitor and per-monitor DPI aware**: each monitor has its own layout. Windows on a monitor you unplug are shown again, and return to their stacks when you plug it back in.
 - **Virtual desktop isolation**: each Windows virtual desktop keeps its own monitor layouts, stacks and zone selection while WMStack runs. Switch desktops without pulling other desktops' windows into view.
 - **Selection border**: a click-through border around the selected zone, in your Windows accent color or any color you choose.
+- **Spring animations**: windows, the border and the zone highlight glide to their place, in step with your display. Follows the Windows "Animation effects" setting.
 - **Gaps and padding**: gaps between zones and padding at the screen edges, in pixels or as a percentage.
 - **Auto-arrange**: on startup, layout change or config reload, existing windows are placed into zones.
 - **Exclusions**: dialogs and popups are ignored automatically. You can also exclude windows by process name, window class or title.
@@ -162,6 +163,8 @@ default_layout        = "split_50_50"  # built-in name or a custom layout's `nam
 override_windows_snap = true           # disable Aero Snap + Win+Arrows while running
 auto_arrange          = true           # arrange existing windows on startup/layout change/reload
 virtual_desktops      = true           # separate layouts/stacks/selection per Windows desktop
+animations            = true           # spring motion; also off when Windows' "Animation effects" are off
+corner_radius         = "auto"         # border and overlay corners: "auto" (like Windows) or 0..32
 uniwindow_padding_px  = 20             # 0..400, used when [spacing].edge_padding is "0px"
 resize_step           = 0.05           # 0.01..0.25, keyboard zone resize step
 drag_modifier         = "shift"        # "shift" | "ctrl" | "alt"
@@ -189,7 +192,7 @@ edge_padding = "0px"  # "12px" / 12 (0..500) or "2%" (0..45%)
 [selection_border]
 enabled      = true
 autohide     = false     # true: show only after a focus change or WMStack action, then fade out
-thickness_px = 2         # 1..16
+thickness_px = 2         # 1..16, scaled with the display
 color        = "accent"  # "accent" / "system" or "#RRGGBB"
 alpha        = 255       # 0..255
 ```
@@ -252,9 +255,9 @@ card_margin_px    = 7        # 0..64, card inset when [spacing] is 0
 inactive_fill     = "#141A24"
 inactive_alpha    = 108
 inactive_border   = "#738AA8"
-active_fill       = "#0C70D4"
+active_fill       = "accent"   # "accent" or "#RRGGBB"
 active_alpha      = 158
-active_border     = "#66D0FF"
+active_border     = "accent"
 ```
 </details>
 
@@ -307,7 +310,9 @@ src/
 ├── zones.c/h   Monitors, layouts, zone stacks, window placement and navigation
 ├── desktops.c/h Windows virtual desktop identity and window ownership
 ├── hooks.c/h   WinEvent hooks (drag/focus/destroy), low-level keyboard hook, Snap override
-├── overlay.c/h Layered drag overlay, layout flash, selection border
+├── overlay.c/h Drag overlay, layout flash, selection border, stack indicator
+├── motion.c/h  Spring animation clock, gliding windows
+├── ipc.c/h     Named-pipe commands from other processes
 └── tray.c/h    Notification-area icon, menu, autostart, toast notifications
 ```
 
@@ -319,6 +324,7 @@ src/
 - **Virtual desktop ownership** uses the public Windows virtual desktop API; identifying the current desktop also reads Explorer's desktop ID from the registry, using the Windows 11 global or Windows 10 session value without modifying either. This follows the PowerToys approach and does not use undocumented COM interfaces. Layouts and stacks are kept separately in memory; managed windows are never moved between desktops by WMStack.
 - **Monitor geometry** is cached and refreshed when the display or taskbar changes and when a drag starts, instead of on every 16 ms drag poll.
 - **Placement** reads `DWMWA_EXTENDED_FRAME_BOUNDS` to account for invisible window borders, so windows fit their zones exactly on any DPI.
+- **Animation** gives a window its final size at once and then only moves it, so apps do not have to redraw on every frame. Frames are paced by the Windows compositor on a separate thread, and nothing runs while everything is still.
 - **Snap override** changes `SPI_SETWINARRANGING` / `DOCKMOVING` / `SNAPSIZING` only for the current session, without writing to the registry, and restores the previous values on exit.
 
 ## Troubleshooting / FAQ

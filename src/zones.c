@@ -1,5 +1,6 @@
 #include "zones.h"
 #include "desktops.h"
+#include "motion.h"
 
 #include <ctype.h>
 #include <dwmapi.h>
@@ -239,6 +240,7 @@ static bool g_virtual_desktops = true;
 static ULONGLONG g_last_desktop_reconcile = 0;
 
 static bool hidden_on_active_desktop(HWND hwnd);
+static bool just_shown_on_active_desktop(HWND hwnd);
 static bool remove_window_from_all_zones_ex(HWND hwnd, bool focus_replacement);
 
 static bool window_on_active_desktop(HWND hwnd) {
@@ -255,7 +257,7 @@ static bool window_on_active_desktop(HWND hwnd) {
     }
     // SW_HIDE can remove the shell's desktop view. Use ownership recorded before
     // WMStack hid this exact window; a successfully queried different GUID still wins.
-    return hidden_on_active_desktop(hwnd);
+    return hidden_on_active_desktop(hwnd) || just_shown_on_active_desktop(hwnd);
 }
 
 static bool window_is_cloaked(HWND hwnd) {
@@ -300,8 +302,47 @@ static JournalEntry g_hidden[MAX_HIDDEN] = {};
 static size_t       g_hidden_count       = 0;
 static GUID         g_hidden_desktops[MAX_HIDDEN] = {};
 
-static bool hidden_on_active_desktop(HWND hwnd) {
+// Windows WMStack has just shown again. The shell may still answer from their old desktop view
+// for a moment, then know nothing until it has built the new one.
+constexpr size_t    MAX_JUST_SHOWN      = 16;
+constexpr ULONGLONG JUST_SHOWN_GRACE_MS = 2000;
+typedef struct {
+    HWND      hwnd;
+    DWORD     pid;
+    GUID      desktop;
+    ULONGLONG until;
+} JustShown;
+
+static JustShown g_just_shown[MAX_JUST_SHOWN] = {};
+static size_t    g_just_shown_next            = 0;
+
+static void remember_just_shown(HWND hwnd, GUID desktop) {
+    size_t slot = g_just_shown_next;
+    for (size_t i = 0; i < MAX_JUST_SHOWN; i++) {
+        if (g_just_shown[i].hwnd == hwnd) {
+            slot = i;
+        }
+    }
+    if (slot == g_just_shown_next) {
+        g_just_shown_next = (g_just_shown_next + 1) % MAX_JUST_SHOWN;
+    }
+    g_just_shown[slot] = (JustShown){ .hwnd = hwnd, .desktop = desktop, .until = GetTickCount64() + JUST_SHOWN_GRACE_MS };
+    GetWindowThreadProcessId(hwnd, &g_just_shown[slot].pid);
+}
+
+static bool just_shown_on_active_desktop(HWND hwnd) {
     DWORD pid = 0;
+    GetWindowThreadProcessId(hwnd, &pid);
+    for (size_t i = 0; i < MAX_JUST_SHOWN; i++) {
+        const JustShown *s = &g_just_shown[i];
+        if (s->hwnd == hwnd && s->pid == pid && GetTickCount64() < s->until && IsWindowVisible(hwnd)) {
+            return memcmp(&s->desktop, &g_active_desktop->id, sizeof(GUID)) == 0;
+        }
+    }
+    return false;
+}
+
+static bool hidden_on_active_desktop(HWND hwnd) {    DWORD pid = 0;
     GetWindowThreadProcessId(hwnd, &pid);
     for (size_t i = 0; i < g_hidden_count; i++) {
         JournalEntry *entry = &g_hidden[i];
@@ -764,6 +805,9 @@ static void hidden_untrack(HWND hwnd) {
     uint64_t key = (uint64_t)(uintptr_t)hwnd;
     for (size_t i = 0; i < g_hidden_count; i++) {
         if (g_hidden[i].hwnd == key) {
+            if (IsWindow(hwnd) && IsWindowVisible(hwnd)) {
+                remember_just_shown(hwnd, g_hidden_desktops[i]);
+            }
             g_hidden[i] = g_hidden[--g_hidden_count];
             g_hidden_desktops[i] = g_hidden_desktops[g_hidden_count];
             journal_save();
@@ -1750,12 +1794,27 @@ bool zones_hit_test(HMONITOR hmon, POINT pt_screen, size_t *out_zone_idx) {
     return false;
 }
 
+// Width of the invisible borders around the visible frame, per side
+static RECT measure_insets(HWND hwnd) {
+    RECT insets = {}, win = {}, frame = {};
+    if (motion_get_insets(hwnd, &insets)) {
+        return insets; // A moving window cannot be measured reliably
+    }
+    if (GetWindowRect(hwnd, &win) &&
+        SUCCEEDED(DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, &frame, sizeof(frame)))) {
+        insets = (RECT){ frame.left - win.left, frame.top - win.top,
+                         win.right - frame.right, win.bottom - frame.bottom };
+    }
+    return insets;
+}
+
 bool zones_snap_window(HWND hwnd, HMONITOR hmon, Zone zone) {
     if (hwnd == nullptr || !IsWindow(hwnd) || !window_on_active_desktop(hwnd)) {
         return false;
     }
 
-    if (IsZoomed(hwnd) || IsIconic(hwnd)) {
+    bool restored = IsZoomed(hwnd) || IsIconic(hwnd);
+    if (restored) {
         ShowWindow(hwnd, SW_RESTORE);
     }
 
@@ -1778,6 +1837,7 @@ bool zones_snap_window(HWND hwnd, HMONITOR hmon, Zone zone) {
     // WM_DPICHANGED and reports accurate DWM extended frame bounds for the new DPI.
     HMONITOR cur_mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
     if (cur_mon != hmon) {
+        motion_cancel(hwnd);
         SetWindowPos(
             hwnd, HWND_TOP,
             target_x, target_y, target_w, target_h,
@@ -1785,28 +1845,23 @@ bool zones_snap_window(HWND hwnd, HMONITOR hmon, Zone zone) {
         );
     }
 
-    RECT win_rect   = {};
-    RECT frame_rect = {};
-    if (GetWindowRect(hwnd, &win_rect) &&
-        SUCCEEDED(DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS,
-                                        &frame_rect, sizeof(frame_rect)))) {
-        LONG border_left   = frame_rect.left - win_rect.left;
-        LONG border_top    = frame_rect.top  - win_rect.top;
-        LONG border_right  = win_rect.right  - frame_rect.right;
-        LONG border_bottom = win_rect.bottom - frame_rect.bottom;
+    RECT insets = measure_insets(hwnd);
+    RECT outer  = {
+        target_x - insets.left,
+        target_y - insets.top,
+        target_x + target_w + insets.right,
+        target_y + target_h + insets.bottom,
+    };
 
-        target_x -= border_left;
-        target_y -= border_top;
-        target_w += border_left + border_right;
-        target_h += border_top  + border_bottom;
+    // Windows already animates a restore; a second motion on top would look like a stumble
+    if (restored) {
+        motion_cancel(hwnd);
     }
-
-    bool placed = SetWindowPos(
+    bool placed = (!restored && motion_move_window(hwnd, outer, insets)) || SetWindowPos(
         hwnd, HWND_TOP,
-        target_x, target_y, target_w, target_h,
+        outer.left, outer.top, outer.right - outer.left, outer.bottom - outer.top,
         SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW
     ) != 0;
-
     // SWP_SHOWWINDOW makes the window visible, so it is no longer hidden by WMStack
     hidden_untrack(hwnd);
     WindowState *st = find_window_state(hwnd);
@@ -2046,15 +2101,17 @@ void zones_toggle_float(HWND hwnd) {
             ShowWindow(hwnd, SW_RESTORE);
         }
         RECT r = st->original_rect;
-        SetWindowPos(
-            hwnd,
-            HWND_TOP,
-            r.left,
-            r.top,
-            r.right - r.left,
-            r.bottom - r.top,
-            SWP_NOOWNERZORDER | SWP_SHOWWINDOW
-        );
+        if (!motion_move_window(hwnd, r, measure_insets(hwnd))) {
+            SetWindowPos(
+                hwnd,
+                HWND_TOP,
+                r.left,
+                r.top,
+                r.right - r.left,
+                r.bottom - r.top,
+                SWP_NOOWNERZORDER | SWP_SHOWWINDOW
+            );
+        }
         stack_focus(hwnd);
     }
 }
@@ -2071,6 +2128,7 @@ void zones_toggle_fullscreen(HWND hwnd) {
         return;
     }
 
+    motion_cancel(hwnd);
     WindowState *st = find_window_state(hwnd);
     if (st != nullptr && st->is_fullscreen) {
         st->is_fullscreen = false;

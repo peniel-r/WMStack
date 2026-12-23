@@ -1,6 +1,7 @@
 #include "hooks.h"
 #include "config.h"
 #include "desktops.h"
+#include "motion.h"
 #include "overlay.h"
 #include "zones.h"
 
@@ -447,6 +448,7 @@ static void handle_movesize_start(HWND hwnd) {
     }
 
     hooks_cancel_drag();
+    motion_cancel(hwnd); // The user has taken hold of it
 
     // Refresh cached monitor work areas once per drag instead of on every 16ms poll
     zones_refresh_monitors();

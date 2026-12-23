@@ -158,6 +158,8 @@ typedef struct {
     bool                  watch_config;
     bool                  remember_layouts;
     bool                  auto_tile_new;
+    bool                  animations;
+    int                   corner_radius; // 96-DPI pixels; -1 matches the Windows version
     LONG                  uniwindow_padding_px;
     double                resize_step;
     UINT                  drag_modifier_vk;
@@ -169,6 +171,8 @@ typedef struct {
     ConfigColor           inactive_border;
     ConfigColor           active_fill;
     ConfigColor           active_border;
+    bool                  active_fill_accent;   // Use the Windows accent color instead of the RGB above
+    bool                  active_border_accent; // Same, lightened
     ConfigSpacing         spacing;
     ConfigSelectionBorder selection_border;
     ConfigStackIndicator  stack_indicator;

@@ -32,6 +32,12 @@ remember_layouts = true
 # Automatically tile newly opened windows
 auto_tile_new = true
 
+# Animate windows, the border and the zone overlay (also follows Windows' "Animation effects")
+animations = true
+
+# Corner radius of the border and overlay: "auto" matches Windows, or 0..32
+corner_radius = "auto"
+
 # Fallback edge padding in pixels (0..400) for Uniwindow when [spacing].edge_padding is "0px"
 uniwindow_padding_px = 20
 
@@ -142,13 +148,13 @@ flash_duration_ms = 850
 # Fallback card inset margin in 96-DPI scaled pixels (0..64) when [spacing] is 0
 card_margin_px = 7
 
-# Zone preview card colors (#RRGGBB) and fill opacity (0..255)
+# Zone preview card colors (#RRGGBB, or "accent" for the active ones) and fill opacity (0..255)
 inactive_fill   = "#141A24"
 inactive_alpha  = 108
 inactive_border = "#738AA8"
-active_fill     = "#0C70D4"
+active_fill     = "accent"
 active_alpha    = 158
-active_border   = "#66D0FF"
+active_border   = "accent"
 
 # Custom layouts (up to 11 entries, up to 8 zones each).
 # Coordinates x, y, w, h are normalized 0.0..1.0; padding_px is optional (0..400).

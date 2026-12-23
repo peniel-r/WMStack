@@ -44,6 +44,7 @@ pub fn build(b: *std.Build) !void {
             "src/desktops.c",
             "src/zones.c",
             "src/overlay.c",
+            "src/motion.c",
             "src/hooks.c",
             "src/tray.c",
             "src/ipc.c",
@@ -56,7 +57,7 @@ pub fn build(b: *std.Build) !void {
     });
     exe.root_module.addCMacro("WMSTACK_VERSION", b.fmt("\"{s}\"", .{version}));
     exe.subsystem = if (console) .console else .windows;
-    for ([_][]const u8{ "user32", "gdi32", "dwmapi", "shell32", "advapi32", "ole32", "uuid" }) |name| {
+    for ([_][]const u8{ "user32", "gdi32", "dwmapi", "shell32", "advapi32", "ole32", "uuid", "shcore" }) |name| {
         exe.root_module.linkSystemLibrary(name, .{});
     }
     b.installArtifact(exe);
@@ -68,10 +69,11 @@ pub fn build(b: *std.Build) !void {
         sources: []const []const u8,
         with_config: bool,
     }{
-        .{ .name = "virtual_desktops", .sources = &.{"tests/virtual_desktops.c"}, .with_config = false },
-        .{ .name = "cross_monitor", .sources = &.{ "tests/cross_monitor.c", "src/desktops.c" }, .with_config = false },
+        .{ .name = "virtual_desktops", .sources = &.{ "tests/virtual_desktops.c", "src/motion.c" }, .with_config = false },
+        .{ .name = "cross_monitor", .sources = &.{ "tests/cross_monitor.c", "src/desktops.c", "src/motion.c" }, .with_config = false },
         .{ .name = "desktop_config", .sources = &.{ "tests/desktop_config.c", "src/config.c" }, .with_config = true },
     };
+    const compile_step = b.step("test-compile", "Compile every test without running it");
     const test_step = b.step("test-desktops", "Run virtual desktop and configuration regression tests");
     var previous_test: ?*std.Build.Step = null;
     for (desktop_tests) |desktop_test| {
@@ -93,9 +95,10 @@ pub fn build(b: *std.Build) !void {
         if (desktop_test.with_config) {
             test_exe.root_module.linkLibrary(toml_lib);
         }
-        for ([_][]const u8{ "user32", "gdi32", "dwmapi", "shell32", "advapi32", "ole32", "uuid" }) |name| {
+        for ([_][]const u8{ "user32", "gdi32", "dwmapi", "shell32", "advapi32", "ole32", "uuid", "shcore" }) |name| {
             test_exe.root_module.linkSystemLibrary(name, .{});
         }
+        compile_step.dependOn(&test_exe.step);
         const test_run = b.addRunArtifact(test_exe);
         // Live window tests share the foreground input queue, so run them serially.
         if (previous_test) |previous| {
@@ -132,15 +135,23 @@ pub fn build(b: *std.Build) !void {
                 "src/config.c",
                 "src/desktops.c",
                 "src/zones.c",
-                "src/overlay.c",
+                "src/motion.c",
                 "src/hooks.c",
                 "src/tray.c",
                 "src/ipc.c",
             },
             .flags = &.{ "-std=c23", "-Wall", "-Wextra", "-pedantic" },
         });
+        // selection_border includes overlay.c itself, to see the border's parts
+        if (!std.mem.eql(u8, feature_test.name, "selection_border")) {
+            feat_test.root_module.addCSourceFile(.{
+                .file = b.path("src/overlay.c"),
+                .flags = &.{ "-std=c23", "-Wall", "-Wextra", "-pedantic" },
+            });
+        }
         feat_test.root_module.linkLibrary(toml_lib);
-        for ([_][]const u8{ "user32", "gdi32", "dwmapi", "shell32", "advapi32", "ole32", "uuid" }) |name| {
+        compile_step.dependOn(&feat_test.step);
+        for ([_][]const u8{ "user32", "gdi32", "dwmapi", "shell32", "advapi32", "ole32", "uuid", "shcore" }) |name| {
             feat_test.root_module.linkSystemLibrary(name, .{});
         }
         const feat_run = b.addRunArtifact(feat_test);

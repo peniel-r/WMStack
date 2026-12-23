@@ -2,7 +2,8 @@
 // or an explicitly selected zone, never while a floating or excluded window is focused.
 #include "../src/config.h"
 #include "../src/hooks.h"
-#include "../src/overlay.h"
+#include "../src/motion.h"
+#include "../src/overlay.c" // The border and overlay are checked part by part
 #include "../src/zones.h"
 
 #include <stdio.h>
@@ -48,23 +49,36 @@ static HWND find_own_window(const wchar_t *class_name) {
     return nullptr;
 }
 
-static HWND find_border(void) {
-    return find_own_window(L"WMStackSelectionBorderClass");
-}
 
 static bool badge_visible(void) {
     return IsWindowVisible(find_own_window(L"WMStackStackBadgeClass")) != 0;
 }
 
 static bool border_visible(void) {
-    return IsWindowVisible(find_border()) != 0;
+    int shown = 0;
+    for (size_t i = 0; i < BORDER_STRIPS; i++) {
+        shown += IsWindowVisible(g_border_hwnds[i]) != 0;
+    }
+    CHECK(shown == 0 || shown == BORDER_STRIPS);
+    return shown != 0;
+}
+
+static RECT border_rect(void) {
+    RECT all = {};
+    for (size_t i = 0; i < BORDER_STRIPS; i++) {
+        RECT rc = {}, sum = {};
+        CHECK(GetWindowRect(g_border_hwnds[i], &rc));
+        UnionRect(&sum, &all, &rc);
+        all = sum;
+    }
+    return all;
 }
 
 static bool border_on_zone(HMONITOR hmon, size_t zone) {
     MonitorZones *mon = zones_get_monitor(hmon);
     RECT want = zones_compute_pixel_rect(mon->work_area, mon->zones[zone].rect);
-    RECT got  = {};
-    return border_visible() && GetWindowRect(find_border(), &got) && EqualRect(&want, &got);
+    RECT got  = border_rect();
+    return border_visible() && EqualRect(&want, &got);
 }
 
 static bool is_above(HWND upper, HWND lower) {
@@ -72,6 +86,28 @@ static bool is_above(HWND upper, HWND lower) {
         if (h == lower) return true;
     }
     return false;
+}
+
+static bool border_directly_above(HWND hwnd, HWND covering) {
+    for (size_t i = 0; i < BORDER_STRIPS; i++) {
+        if (!is_above(g_border_hwnds[i], hwnd) || (covering != nullptr && !is_above(covering, g_border_hwnds[i]))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// What is really on the screen. Something of the user's may cover part of the edge, so look along it.
+static bool border_painted(void) {
+    HDC  screen = GetDC(nullptr);
+    RECT rc     = border_rect();
+    int  hits   = 0;
+    for (int i = 1; i < 16; i++) {
+        hits += GetPixel(screen, rc.left + (rc.right - rc.left) * i / 16, rc.top) == g_border_drawn.rgb;
+        hits += GetPixel(screen, rc.left, rc.top + (rc.bottom - rc.top) * i / 16) == g_border_drawn.rgb;
+    }
+    ReleaseDC(nullptr, screen);
+    return hits >= 10;
 }
 
 static HWND create_window(const wchar_t *class_name) {
@@ -95,10 +131,7 @@ static void focus(HWND hwnd) {
 }
 
 static BYTE border_alpha(void) {
-    BYTE  alpha = 0;
-    DWORD flags = 0;
-    CHECK(GetLayeredWindowAttributes(find_border(), nullptr, &alpha, &flags) && (flags & LWA_ALPHA) != 0);
-    return alpha;
+    return g_border_cached_a;
 }
 
 static void expect_stays_hidden(DWORD ms) {
@@ -190,6 +223,170 @@ static void test_stack_indicator_fade(HMONITOR hmon, HWND managed) {
     puts("PASS stack indicator holds, restarts and fades out");
 }
 
+static void test_painting(void) {
+    constexpr int W = 64, H = 48;
+    static uint32_t px[W * H];
+    const uint32_t fill = make_premul_argb(100, 200, 100, 50), rim = make_premul_argb(255, 10, 20, 30);
+    paint_card(px, W, H, (RECT){ 0, 0, W, H }, 12, 2, fill, rim);
+    CHECK(px[0] == 0 && px[W - 1] == 0 && px[(H - 1) * W] == 0 && px[H * W - 1] == 0);
+    CHECK(px[W / 2] == rim && px[W + W / 2] == rim && px[2 * W + W / 2] == fill);
+    CHECK(px[H / 2 * W] == rim && px[H / 2 * W + 1] == rim && px[H / 2 * W + 2] == fill);
+    for (int y = 0; y < H; y++) {
+        for (int x = 0; x < W; x++) {
+            uint32_t c = px[y * W + x], a = c >> 24;
+            CHECK(c == px[y * W + (W - 1 - x)] && c == px[(H - 1 - y) * W + x]);              // Symmetric
+            CHECK((c & 0xFF) <= a && ((c >> 8) & 0xFF) <= a && ((c >> 16) & 0xFF) <= a); // Valid premultiplied
+        }
+    }
+
+    // Any slice of a card must equal the same part of the whole: the border is drawn in slices
+    static uint32_t part[W * H];
+    paint_card(part, 20, 10, (RECT){ -40, -5, W - 40, H - 5 }, 12, 2, fill, rim);
+    for (int y = 0; y < 10; y++) {
+        for (int x = 0; x < 20; x++) {
+            CHECK(part[y * 20 + x] == px[(y + 5) * W + x + 40]);
+        }
+    }
+    paint_card(px, W, H, (RECT){ 5, 5, 6, 6 }, 12, 2, fill, rim); // Smaller than its own corners
+    paint_card(px, W, H, (RECT){ 5, 5, 5, 9 }, 12, 2, fill, rim);
+    puts("PASS cards have clean, symmetric rounded corners");
+}
+
+static void test_spring(void) {
+    double last = 0.0;
+    for (double ms = 0.0; ms <= 400.0; ms += 1.0) {
+        double v = motion_spring(ms);
+        CHECK(v >= last && v <= 1.0);
+        CHECK(v - last < 0.05); // No visible jump, also not where it settles
+        last = v;
+    }
+    CHECK(motion_spring(0.0) == 0.0 && last == 1.0);
+    puts("PASS spring is smooth, never overshoots and settles exactly");
+}
+
+static RECT visible_frame(HWND hwnd) {
+    RECT rc = {};
+    CHECK(SUCCEEDED(DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, &rc, sizeof(rc))));
+    return rc;
+}
+
+static bool window_on_zone(HWND hwnd, HMONITOR hmon, size_t zone) {
+    const MonitorZones *mon = zones_get_monitor(hmon);
+    RECT want = zones_compute_pixel_rect(mon->work_area, mon->zones[zone].rect);
+    RECT got  = visible_frame(hwnd);
+    return labs(want.left - got.left) <= 1 && labs(want.top - got.top) <= 1 &&
+           labs(want.right - got.right) <= 1 && labs(want.bottom - got.bottom) <= 1;
+}
+
+static void test_window_motion(WMStackConfig *cfg, HMONITOR hmon, HWND hwnd) {
+    const MonitorZones *mon = zones_get_monitor(hmon);
+    focus(hwnd);
+    CHECK(zones_snap_window(hwnd, hmon, mon->zones[0].rect));
+    WAIT_FOR(window_on_zone(hwnd, hmon, 0));
+    if (!motion_enabled()) {
+        puts("SKIP window motion: animation effects are turned off in Windows");
+        return;
+    }
+
+    CHECK(zones_snap_window(hwnd, hmon, mon->zones[1].rect));
+    CHECK(!window_on_zone(hwnd, hmon, 1));
+    LONG last = visible_frame(hwnd).left;
+    int  steps = 0;
+    ULONGLONG begin = GetTickCount64();
+    while (!window_on_zone(hwnd, hmon, 1)) {
+        CHECK(GetTickCount64() - begin < 3000);
+        pump();
+        LONG left = visible_frame(hwnd).left;
+        CHECK(left >= last);
+        steps += left != last;
+        last = left;
+    }
+    printf("     %d distinct positions in %llu ms\n", steps, GetTickCount64() - begin);
+    CHECK(steps >= 4);
+    puts("PASS a window glides to its zone without going backwards");
+
+    // Changing direction halfway must not lose track of the invisible borders
+    for (int i = 0; i < 6; i++) {
+        CHECK(zones_snap_window(hwnd, hmon, mon->zones[i % 2].rect));
+        pump();
+        pump();
+    }
+    CHECK(zones_snap_window(hwnd, hmon, mon->zones[0].rect));
+    WAIT_FOR(window_on_zone(hwnd, hmon, 0));
+    puts("PASS interrupted motion still lands exactly");
+
+    CHECK(zones_snap_window(hwnd, hmon, mon->zones[1].rect));
+    pump();
+    motion_cancel(hwnd);
+    for (int i = 0; i < 5; i++) pump(); // Let a position already on its way arrive
+    RECT held = visible_frame(hwnd);
+    for (int i = 0; i < 20; i++) pump();
+    RECT now = visible_frame(hwnd);
+    CHECK(EqualRect(&held, &now));
+    puts("PASS a grabbed window stops moving");
+
+    cfg->animations = false;
+    config_set_current(cfg);
+    CHECK(zones_snap_window(hwnd, hmon, mon->zones[0].rect) && window_on_zone(hwnd, hmon, 0));
+    cfg->animations = true;
+    config_set_current(cfg);
+    puts("PASS animations = false places windows at once");
+}
+
+static void test_border_glide(HMONITOR hmon, HWND managed, HWND other) {
+    if (!motion_enabled()) {
+        return;
+    }
+    focus(managed);
+    WAIT_FOR(border_on_zone(hmon, 0));
+    focus(other);
+    int between = 0;
+    ULONGLONG begin = GetTickCount64();
+    while (!border_on_zone(hmon, 1)) {
+        CHECK(GetTickCount64() - begin < 3000);
+        CHECK(border_visible());
+        between += !border_on_zone(hmon, 0);
+        pump();
+    }
+    CHECK(between >= 3);
+    puts("PASS the border glides between zones");
+    focus(managed); // The next test starts with a focus change
+    WAIT_FOR(border_on_zone(hmon, 0));
+}
+
+static void test_zone_overlay(HMONITOR hmon) {
+    overlay_show_zones(hmon, 0);
+    CHECK(overlay_is_visible() && IsWindowVisible(g_overlay_hwnd));
+    WAIT_FOR(g_overlay_fade.value >= 1.0 && EqualRect(&g_highlight_glide.value, &g_highlight_glide.to));
+    MonitorZones *mon = zones_get_monitor(hmon);
+    RECT card = zone_card_rect(mon, 0, monitor_dpi(hmon)), got = {};
+    CHECK(GetWindowRect(g_highlight_hwnd, &got) && EqualRect(&card, &got));
+    CHECK(is_above(g_overlay_hwnd, g_highlight_hwnd));
+
+    // Repainting only the changed cards must give the same picture as a full repaint
+    overlay_show_zones(hmon, 1);
+    size_t bytes = (size_t)g_dib_w * (size_t)g_dib_h * sizeof(uint32_t);
+    void *partial = malloc(bytes);
+    CHECK(partial != nullptr);
+    memcpy(partial, g_dib_pixels, bytes);
+    render_and_present(mon, 1);
+    CHECK(memcmp(partial, g_dib_pixels, bytes) == 0);
+    free(partial);
+    card = zone_card_rect(mon, 1, monitor_dpi(hmon));
+    WAIT_FOR(GetWindowRect(g_highlight_hwnd, &got) && EqualRect(&card, &got));
+    puts("PASS the highlight follows the hovered zone");
+
+    overlay_hide();
+    CHECK(!overlay_is_visible());
+    pump();
+    overlay_show_zones(hmon, 0); // Back again while it fades out
+    WAIT_FOR(g_overlay_fade.value >= 1.0);
+    CHECK(IsWindowVisible(g_overlay_hwnd) && IsWindowVisible(g_highlight_hwnd));
+    overlay_hide();
+    WAIT_FOR(!IsWindowVisible(g_overlay_hwnd) && !IsWindowVisible(g_highlight_hwnd));
+    puts("PASS the zone overlay fades in and out and survives interruption");
+}
+
 static void test_focus_follows_mouse_setting(void) {
     BOOL  tracking = FALSE, now = FALSE;
     DWORD delay = 0, now_delay = 0;
@@ -212,6 +409,8 @@ int main(void) {
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
 
     test_focus_follows_mouse_setting();
+    test_painting();
+    test_spring();
 
     static WMStackConfig cfg = {};
     config_set_defaults(&cfg);
@@ -250,22 +449,27 @@ int main(void) {
     zones_add_window(hmon, 0, managed);
     overlay_update_selection_border();
     WAIT_FOR(border_on_zone(hmon, 0));
-    puts("PASS focused managed window shows the border");
+    WAIT_FOR(border_painted());
+    SetWindowPos(managed, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    WAIT_FOR(border_directly_above(managed, nullptr) && border_painted());
+    SetWindowPos(managed, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    WAIT_FOR(border_directly_above(managed, nullptr) && border_painted());
+    puts("PASS focused managed window shows the border, also when it is always on top");
 
     // Any unrelated window event calls overlay_update_selection_border()
     // Focused but not raised, as with focus_follows_mouse: windows covering it cover the border too
     SetWindowPos(excluded, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
     CHECK(GetForegroundWindow() == managed);
-    WAIT_FOR(is_above(excluded, find_border()) && is_above(find_border(), managed));
+    WAIT_FOR(border_directly_above(managed, excluded));
     SetWindowPos(managed, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-    WAIT_FOR(is_above(find_border(), managed) && is_above(managed, excluded));
+    WAIT_FOR(border_directly_above(managed, nullptr) && is_above(managed, excluded));
     puts("PASS border stays directly above the focused window, below windows covering it");
 
     focus(excluded);
     WAIT_FOR(!border_visible());
     overlay_update_selection_border();
     CHECK(!border_visible());
-    PostMessageW(find_border(), WM_DWMCOLORIZATIONCOLORCHANGED, 0, 0);
+    PostMessageW(g_border_hwnds[0], WM_DWMCOLORIZATIONCOLORCHANGED, 0, 0);
     for (int i = 0; i < 20; i++) {
         pump();
         CHECK(!border_visible());
@@ -315,8 +519,12 @@ int main(void) {
 
     zones_toggle_float(managed); // Tile it again: zone 0 = managed, zone 1 = other
     CHECK(zones_find_window(managed, nullptr, nullptr, nullptr));
+    overlay_update_selection_border();
+    test_border_glide(hmon, managed, other);
+    test_zone_overlay(hmon);
     test_autohide(&cfg, hmon, managed, other, excluded);
     test_stack_indicator_fade(hmon, managed);
+    test_window_motion(&cfg, hmon, other);
 
     DestroyWindow(excluded);
     DestroyWindow(other);

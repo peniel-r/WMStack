@@ -95,6 +95,18 @@ int main(void) {
     CHECK(hover.focus_follows_mouse && hover.focus_follows_mouse_delay_ms == 300);
     CHECK(expect_config("out-of-range hover delay keeps the default",
         "[general]\nfocus_follows_mouse_delay_ms = 9000\n", true).focus_follows_mouse_delay_ms == 150);
+    WMStackConfig looks = expect_config("animations and accent colors default on", "", true);
+    CHECK(looks.animations && looks.corner_radius == -1);
+    CHECK(looks.active_fill_accent && looks.active_border_accent);
+    looks = expect_config("animations off, own corners and colors",
+        "[general]\nanimations = false\ncorner_radius = 0\n"
+        "[overlay]\nactive_fill = \"#0C70D4\"\nactive_border = \"accent\"\n", true);
+    CHECK(!looks.animations && looks.corner_radius == 0);
+    CHECK(!looks.active_fill_accent && looks.active_fill.r == 0x0C && looks.active_fill.b == 0xD4);
+    CHECK(looks.active_border_accent);
+    looks = expect_config("bad corner radius and color keep the defaults",
+        "[general]\ncorner_radius = 99\n[overlay]\nactive_fill = \"blue\"\n", true);
+    CHECK(looks.corner_radius == -1 && looks.active_fill_accent);
     puts("PASS all real desktop configuration regressions");
     return 0;
 }

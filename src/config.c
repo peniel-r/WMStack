@@ -39,6 +39,12 @@ static const char *DEFAULT_TOML_TEMPLATE =
     "# Automatically tile newly opened windows\n"
     "auto_tile_new = true\n"
     "\n"
+    "# Animate windows, the border and the zone overlay (also follows Windows' \"Animation effects\")\n"
+    "animations = true\n"
+    "\n"
+    "# Corner radius of the border and overlay: \"auto\" matches Windows, or 0..32\n"
+    "corner_radius = \"auto\"\n"
+    "\n"
     "# Fallback edge padding in pixels for Uniwindow when [spacing].edge_padding is \"0px\"\n"
     "uniwindow_padding_px = 20\n"
     "\n"
@@ -124,13 +130,13 @@ static const char *DEFAULT_TOML_TEMPLATE =
     "flash_duration_ms = 850\n"
     "# Card inset margin (96-DPI scaled px) for zero-padding layouts\n"
     "card_margin_px = 7\n"
-    "# Zone preview colors (#RRGGBB) and opacity (0..255)\n"
+    "# Zone preview colors (#RRGGBB, or \"accent\" for the active ones) and opacity (0..255)\n"
     "inactive_fill   = \"#141A24\"\n"
     "inactive_alpha  = 108\n"
     "inactive_border = \"#738AA8\"\n"
-    "active_fill     = \"#0C70D4\"\n"
+    "active_fill     = \"accent\"\n"
     "active_alpha    = 158\n"
-    "active_border   = \"#66D0FF\"\n"
+    "active_border   = \"accent\"\n"
     "\n"
     "# Example custom layout (uncomment to add to the layout cycle):\n"
     "# [[layouts]]\n"
@@ -479,6 +485,8 @@ void config_set_defaults(WMStackConfig *cfg) {
         .watch_config           = true,
         .remember_layouts       = true,
         .auto_tile_new          = true,
+        .animations             = true,
+        .corner_radius          = -1,
         .uniwindow_padding_px   = 20,
         .resize_step            = 0.05,
         .drag_modifier_vk       = VK_SHIFT,
@@ -490,6 +498,8 @@ void config_set_defaults(WMStackConfig *cfg) {
         .inactive_border        = { 115, 138, 168, 185 },
         .active_fill            = { 12, 112, 212, 158 },
         .active_border          = { 102, 208, 255, 248 },
+        .active_fill_accent     = true,
+        .active_border_accent   = true,
         .spacing                = {
             .zone_gap_px  = 8,
             .edge_padding = { .value = 0.0, .is_percent = false, .specified = false },
@@ -580,6 +590,16 @@ static void parse_general_section(toml_datum_t root, WMStackConfig *cfg) {
     d = toml_seek(root, "general.auto_tile_new");
     if (d.type == TOML_BOOLEAN) {
         cfg->auto_tile_new = d.u.boolean;
+    }
+
+    d = toml_seek(root, "general.animations");
+    if (d.type == TOML_BOOLEAN) {
+        cfg->animations = d.u.boolean;
+    }
+
+    d = toml_seek(root, "general.corner_radius");
+    if (d.type == TOML_INT64 && d.u.int64 >= 0 && d.u.int64 <= 32) {
+        cfg->corner_radius = (int)d.u.int64;
     }
 
     d = toml_seek(root, "general.uniwindow_padding_px");
@@ -880,6 +900,17 @@ static void parse_keybindings_section(toml_datum_t root, WMStackConfig *cfg) {
     }
 }
 
+static void parse_accent_or_rgb(toml_datum_t d, ConfigColor *color, bool *use_accent) {
+    if (d.type != TOML_STRING) {
+        return;
+    }
+    if (ascii_iequals(d.u.s, "accent") || ascii_iequals(d.u.s, "system")) {
+        *use_accent = true;
+    } else if (parse_hex_rgb(d.u.s, &color->r, &color->g, &color->b)) {
+        *use_accent = false;
+    }
+}
+
 static void parse_overlay_section(toml_datum_t root, WMStackConfig *cfg) {
     toml_datum_t d = toml_seek(root, "overlay.flash_duration_ms");
     if (d.type == TOML_INT64 && d.u.int64 >= 100 && d.u.int64 <= 5000) {
@@ -906,20 +937,14 @@ static void parse_overlay_section(toml_datum_t root, WMStackConfig *cfg) {
         parse_hex_rgb(d.u.s, &cfg->inactive_border.r, &cfg->inactive_border.g, &cfg->inactive_border.b);
     }
 
-    d = toml_seek(root, "overlay.active_fill");
-    if (d.type == TOML_STRING) {
-        parse_hex_rgb(d.u.s, &cfg->active_fill.r, &cfg->active_fill.g, &cfg->active_fill.b);
-    }
+    parse_accent_or_rgb(toml_seek(root, "overlay.active_fill"), &cfg->active_fill, &cfg->active_fill_accent);
 
     d = toml_seek(root, "overlay.active_alpha");
     if (d.type == TOML_INT64) {
         cfg->active_fill.a = clamp_u8(d.u.int64);
     }
 
-    d = toml_seek(root, "overlay.active_border");
-    if (d.type == TOML_STRING) {
-        parse_hex_rgb(d.u.s, &cfg->active_border.r, &cfg->active_border.g, &cfg->active_border.b);
-    }
+    parse_accent_or_rgb(toml_seek(root, "overlay.active_border"), &cfg->active_border, &cfg->active_border_accent);
 }
 
 static void parse_custom_layouts(toml_datum_t root, WMStackConfig *cfg) {
