@@ -300,6 +300,20 @@ static void test_ipc_pipe_roundtrip(void) {
     size_t sel_z = 0;
     CHECK(zones_get_selected_zone(nullptr, &sel_z, nullptr) && sel_z == 2);
     run_ipc_roundtrip(4, "select_zone", "9", 1);
+
+    // With a monitor: by keyword, number or device name
+    char device[CCHDEVICENAME * 3] = {}, arg[sizeof(device) + 8] = {};
+    WideCharToMultiByte(CP_UTF8, 0, tmon->device_name, -1, device, sizeof(device), nullptr, nullptr);
+    snprintf(arg, sizeof(arg), "%s:2", device);
+    HMONITOR sel_mon = nullptr;
+    run_ipc_roundtrip(4, "select_zone", arg, 0);
+    CHECK(zones_get_selected_zone(&sel_mon, &sel_z, nullptr) && sel_mon == target_hmon && sel_z == 1);
+    run_ipc_roundtrip(4, "select_zone", "primary:1", 0);
+    run_ipc_roundtrip(4, "select_zone", "1:1", 0);
+    run_ipc_roundtrip(4, "select_zone", "primary:9", 1);
+    run_ipc_roundtrip(4, "select_zone", "\\\\.\\DISPLAY999:1", 1); // Must not fall back to another monitor
+    run_ipc_roundtrip(4, "select_zone", "99:1", 1);
+    run_ipc_roundtrip(4, "select_zone", ":1", 1);
     zones_set_selected_zone(target_hmon, 0);
 
     run_ipc_roundtrip(4, "grow", "right", 0);

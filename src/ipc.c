@@ -267,20 +267,45 @@ static void build_yasb_offline_reply(char *reply, size_t cap) {
     ipc_build_yasb_offline_reply(reply, cap);
 }
 
-static MonitorZones *resolve_yasb_monitor(const char *arg, HWND active,
-                                          size_t *out_mon_1b, size_t *out_mon_total) {
-    HMONITOR primary_hmon = MonitorFromPoint((POINT){ 0, 0 }, MONITOR_DEFAULTTOPRIMARY);
-    HMONITOR active_hmon  = zones_get_target_monitor(active);
-
-    MonitorZones *connected[MAX_MONITORS] = {};
-    size_t        conn_count              = 0;
-    size_t        slot_count              = zones_get_monitor_slot_count();
-    for (size_t i = 0; i < slot_count && conn_count < MAX_MONITORS; i++) {
+static size_t connected_monitors(MonitorZones *out[static MAX_MONITORS]) {
+    size_t count = 0;
+    size_t slots = zones_get_monitor_slot_count();
+    for (size_t i = 0; i < slots && count < MAX_MONITORS; i++) {
         MonitorZones *m = zones_get_monitor_at(i);
         if (m != nullptr && m->connected) {
-            connected[conn_count++] = m;
+            out[count++] = m;
         }
     }
+    return count;
+}
+
+// `name` is primary, secondary, a number from 1 or a device name such as \\.\DISPLAY2.
+// Returns nullptr if there is no such monitor.
+static MonitorZones *find_monitor(const char *name, MonitorZones *const *connected, size_t count) {
+    HMONITOR primary = MonitorFromPoint((POINT){ 0, 0 }, MONITOR_DEFAULTTOPRIMARY);
+    if (_stricmp(name, "primary") == 0) {
+        return zones_get_monitor(primary);
+    }
+    if (name[0] >= '1' && name[0] <= '9') {
+        int idx = atoi(name);
+        return (size_t)idx <= count ? connected[idx - 1] : nullptr;
+    }
+    bool    secondary       = _stricmp(name, "secondary") == 0;
+    wchar_t device[CCHDEVICENAME] = {};
+    MultiByteToWideChar(CP_UTF8, 0, name, -1, device, CCHDEVICENAME - 1);
+    for (size_t i = 0; i < count; i++) {
+        if (secondary ? connected[i]->handle != primary
+                      : device[0] != L'\0' && _wcsicmp(connected[i]->device_name, device) == 0) {
+            return connected[i];
+        }
+    }
+    return nullptr;
+}
+
+static MonitorZones *resolve_yasb_monitor(const char *arg, HWND active,
+                                          size_t *out_mon_1b, size_t *out_mon_total) {
+    MonitorZones *connected[MAX_MONITORS] = {};
+    size_t        conn_count              = connected_monitors(connected);
     if (out_mon_total != nullptr) {
         *out_mon_total = conn_count;
     }
@@ -289,28 +314,13 @@ static MonitorZones *resolve_yasb_monitor(const char *arg, HWND active,
         return nullptr;
     }
 
-    MonitorZones *chosen = nullptr;
-    if (arg != nullptr && _stricmp(arg, "primary") == 0) {
-        chosen = zones_get_monitor(primary_hmon);
-    } else if (arg != nullptr && _stricmp(arg, "secondary") == 0) {
-        for (size_t i = 0; i < conn_count; i++) {
-            if (connected[i]->handle != primary_hmon) {
-                chosen = connected[i];
-                break;
-            }
-        }
-        if (chosen == nullptr) {
-            chosen = zones_get_monitor(primary_hmon);
-        }
-    } else if (arg != nullptr && arg[0] >= '1' && arg[0] <= '9') {
-        int idx = atoi(arg);
-        if (idx >= 1 && (size_t)idx <= conn_count) {
-            chosen = connected[idx - 1];
-        }
+    MonitorZones *chosen = arg != nullptr ? find_monitor(arg, connected, conn_count) : nullptr;
+    if (chosen == nullptr && arg != nullptr && _stricmp(arg, "secondary") == 0) {
+        chosen = find_monitor("primary", connected, conn_count);
     }
 
     if (chosen == nullptr || !chosen->connected) {
-        chosen = zones_get_monitor(active_hmon);
+        chosen = zones_get_monitor(zones_get_target_monitor(active));
     }
     if (chosen == nullptr || !chosen->connected) {
         chosen = connected[0];
@@ -688,11 +698,24 @@ static void dispatch_request(IpcRequest *req, void (*on_reload)(void)) {
         zones_add_window(hmon, (size_t)(cmd[10] - '1'), active);
         overlay_update_selection_border();
     } else if (_stricmp(cmd, "select_zone") == 0) {
-        int z = atoi(arg);
-        MonitorZones *mon = zones_get_monitor(hmon);
-        if (mon != nullptr && z >= 1 && (size_t)z <= mon->zone_count) {
+        // "<zone>" on the active monitor, or "<monitor>:<zone>"
+        MonitorZones *mon  = zones_get_monitor(hmon);
+        const char   *zone = arg;
+        char         *sep  = strrchr(arg, ':');
+        if (sep != nullptr) {
+            MonitorZones *connected[MAX_MONITORS] = {};
+            size_t        count                   = connected_monitors(connected);
+            *sep = '\0';
+            zone = sep + 1;
+            mon  = find_monitor(arg, connected, count);
+        }
+        int z = atoi(zone);
+        if (mon == nullptr) {
+            ok  = false;
+            err = "unknown monitor";
+        } else if (z >= 1 && (size_t)z <= mon->zone_count) {
             size_t zidx = (size_t)(z - 1);
-            zones_set_selected_zone(hmon, zidx);
+            zones_set_selected_zone(mon->handle, zidx);
             const ZoneStack *zs = &mon->zones[zidx];
             if (zs->count > 0) {
                 size_t aidx = (zs->active_idx < zs->count) ? zs->active_idx : 0;

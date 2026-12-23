@@ -154,7 +154,7 @@ wmstack.exe [options]
 
   msg <cmd> [arg]       Send a command to the running instance over its named pipe
                         (layout <name>, layout_picker, edit_layout, snap <1..8>,
-                         select_zone <1..8>, stack_picker, cycle <prev|next|layout>,
+                         select_zone [<monitor>:]<1..8>, stack_picker, cycle <prev|next|layout>,
                          move/select/swap/grow/shrink <left|right|up|down>, last,
                          reset, float, fullscreen, reload, quit, query, yasb, subscribe)
   --config <path>       Load a specific wmstack.toml
@@ -162,6 +162,8 @@ wmstack.exe [options]
   --version, -v         Print the version and exit
   --help,    -h         Print help (including the config path in use) and exit
 ```
+
+`select_zone 2` selects a zone on the active monitor. Put a monitor in front to select one elsewhere: `primary`, `secondary`, its number or its device name, as in `select_zone secondary:2` or `select_zone \\.\DISPLAY2:2`.
 
 `query` prints the monitors, layouts, zones and active windows as one line of JSON. `yasb [active|primary|secondary|1..16]` prints a flat status-bar JSON payload (layout glyph, short layout name, monochrome zone strip, stack position, float/fullscreen mode and tooltips) and degrades gracefully when WMStack is offline. `subscribe` prints the `query` line right away and again whenever something changes, until you stop it. Up to 8 programs can subscribe at a time.
 
