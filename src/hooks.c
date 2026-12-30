@@ -397,10 +397,14 @@ static void stop_pending_show_tracking(void) {
     g_pending_show_count = 0;
 }
 
+static void drop_pending_show(size_t i) { // Windows are tiled in the order they opened
+    memmove(&g_pending_show[i], &g_pending_show[i + 1], (--g_pending_show_count - i) * sizeof(g_pending_show[0]));
+}
+
 static void remove_pending_show(HWND hwnd) {
     for (size_t i = 0; i < g_pending_show_count; i++) {
         if (g_pending_show[i].hwnd == hwnd) {
-            g_pending_show[i] = g_pending_show[--g_pending_show_count];
+            drop_pending_show(i);
             return;
         }
     }
@@ -450,7 +454,7 @@ static VOID CALLBACK pending_show_timer_proc(
     for (size_t i = 0; i < g_pending_show_count;) {
         if (now >= g_pending_show[i].due_tick) {
             HWND target = g_pending_show[i].hwnd;
-            g_pending_show[i] = g_pending_show[--g_pending_show_count];
+            drop_pending_show(i);
             if (IsIconic(target)) {
                 continue; // It is tiled once it is restored
             }
@@ -861,6 +865,10 @@ static void handle_window_event(DWORD event, HWND hwnd) {
 
 void hooks_begin_work(void) {
     g_busy++;
+}
+
+bool hooks_is_busy(void) {
+    return g_busy > 0;
 }
 
 void hooks_end_work(void) {

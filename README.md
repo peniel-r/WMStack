@@ -139,6 +139,8 @@ Normal tiling, cycling and selection act only on the current desktop. Windows hi
 
 Set `[general] virtual_desktops = false` to use one shared layout and stack state instead. Reloading after changing this option restores hidden windows without activating them, clears stack memberships and starts from the configured default layout. It does not migrate stacks between the two modes.
 
+If Windows cannot report the current desktop, WMStack pauses managed window actions until it can identify the desktop again, preserving the saved desktop states. If the required Windows desktop service cannot initialize with isolation enabled, WMStack refuses to start rather than managing the wrong desktop. **Restore All Windows** and quitting intentionally restore hidden windows from every desktop without changing focus; Windows still controls which desktop is visible.
+
 ### Session restore
 
 Set `[general] restore_session = "running"` and WMStack remembers where your windows are: their virtual desktop, monitor, workspace, zone and place in the stack, which window is in front of each stack, which windows float and which title bars you hid. When WMStack starts again while the apps are still open, after you quit it, it crashed, you ended it in Task Manager or you installed a new version, every window goes back where it was. Windows that WMStack does not know are then arranged as before.
@@ -153,8 +155,6 @@ Set `[general] restore_session = "running"` and WMStack remembers where your win
 `restore_session = "reopened"` also waits for windows that apps open again after you sign out or restart the PC, for `restore_session_wait` seconds (120 by default). A window that opens goes to the place of a window of the same app and kind; the window title decides between several, then the order they were in. That is a guess, and it can be wrong for apps with many alike windows, such as browsers, Explorer or terminals. To be able to tell windows apart, this setting also saves window titles, which can contain document names or mail subjects. WMStack never starts apps itself.
 
 `wmstack msg session save` writes the file right away. `wmstack msg session forget` deletes it, and nothing is written again until WMStack restarts or you save.
-
-If Windows cannot report the current desktop, WMStack pauses managed window actions until it can identify the desktop again, preserving the saved desktop states. If the required Windows desktop service cannot initialize with isolation enabled, WMStack refuses to start rather than managing the wrong desktop. **Restore All Windows** and quitting intentionally restore hidden windows from every desktop without changing focus; Windows still controls which desktop is visible.
 
 ### Built-in layouts
 

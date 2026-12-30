@@ -582,16 +582,26 @@ static void test_crash(void) {
 
 // ---------------------------------------------------------------- Session restore
 
+// WMStack tiles a new window a moment after it opens; before that it can neither be moved nor float
+static bool all_tiled(Owner *owner) {
+    Place now[4] = {};
+    bool  ok = read_places(owner->hwnd, owner->count, now);
+    for (size_t i = 0; ok && i < owner->count; i++) {
+        ok = now[i].zone == 1;
+    }
+    return ok;
+}
+
 // Stacks in two zones, a window on another workspace and a floating one
 static size_t build_session(Owner **out_a, Owner **out_b, Owner **out_c, HWND *windows) {
     Owner *a = start_owner("sa", 3, 200, 200); // The rule puts them in zone 1
-    REQUIRE(WAIT(visible(a) == 1));
+    REQUIRE(WAIT(all_tiled(a) && visible(a) == 1));
     REQUIRE(moves("snap", "2", a->hwnd[0]));
     Owner *b = start_owner("sb", 2, 260, 260);
-    REQUIRE(WAIT(visible(b) == 1));
+    REQUIRE(WAIT(all_tiled(b) && visible(b) == 1));
     REQUIRE(moves("send_to_workspace", "2", b->hwnd[1]) && WAIT(!IsWindowVisible(b->hwnd[1]))); // The front one
     Owner *c = start_owner("sc", 1, 320, 320);
-    REQUIRE(WAIT(IsWindowVisible(c->hwnd[0])));
+    REQUIRE(WAIT(all_tiled(c)));
     char reply[8192] = {};
     REQUIRE(send("float", "", c->hwnd[0], reply, sizeof(reply)) && strstr(reply, "\"ok\":true") != nullptr);
     *out_a = a;
@@ -647,6 +657,8 @@ static void test_session(void) {
     start_app();
     REQUIRE(WAIT(answers()));
     Owner *a2 = start_owner("sa", 3, 600, 200);
+    Place placed[3] = {}; // The last window to open is in front, so one program after the other
+    REQUIRE(WAIT(read_places(a2->hwnd, 3, placed) && placed[0].zone > 0 && placed[1].zone > 0 && placed[2].zone > 0));
     Owner *b2 = start_owner("sb", 2, 660, 260);
     HWND again[] = { a2->hwnd[0], a2->hwnd[1], a2->hwnd[2], b2->hwnd[0], b2->hwnd[1] };
     check_places(again, 5, before, "reopened windows go back to their zones and workspace, told apart by their titles");

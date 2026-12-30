@@ -1,6 +1,6 @@
 # WMStack Roadmap
 
-Everything on this list is implemented. #14 is built for 0.6.0 but not yet tested on Windows; see its section and "Testing still owed". Sections 1–9 keep the original reason and design sketch of each feature, so they describe WMStack as it was before; where the result differs, a note says so. The [README](README.md) describes how WMStack works now.
+Everything on this list is implemented. #14 is built for 0.6.0 and passes its automatic tests; the checks by hand are still owed, see its section and "Testing still owed". Sections 1–9 keep the original reason and design sketch of each feature, so they describe WMStack as it was before; where the result differs, a note says so. The [README](README.md) describes how WMStack works now.
 
 | # | Feature | Effort | Depends on |
 | --- | --- | --- | --- |
@@ -327,7 +327,7 @@ These have not been tested by hand in the running app:
 - [ ] **`stacked_windows = "behind"`:** switch to a stacked window with Alt+Tab and from the taskbar.
 - [ ] **Pickers, tabs, tray and editor:** use them with the mouse and with the keyboard.
 - [ ] **Administrator windows:** they should stay untiled, and the backup hotkeys should work while one has focus.
-- [ ] **Session restore (#14):** run `zig build test-session`, `test-restart` (the new `live_app session` mode), `test-recovery` and `test-displays`, then the checks by hand listed in section 14. None of it has run yet.
+- [ ] **Session restore (#14):** the checks by hand listed in section 14. The automatic ones (`zig build test-session`, `test-restart`, `test-recovery` and `test-displays`) pass on Windows 11.
 
 Tested automatically, with the real `wmstack.exe` on Windows 11:
 

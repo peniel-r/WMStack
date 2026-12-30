@@ -39,5 +39,6 @@ void hooks_cancel_drag(void);
 // Around anything that places windows: window events that arrive in between are handled at the end
 void hooks_begin_work(void);
 void hooks_end_work(void);
+bool hooks_is_busy(void); // Timers that place or read windows wait until it is false
 
 #endif // WMSTACK_HOOKS_H

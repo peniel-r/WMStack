@@ -45,6 +45,7 @@ typedef struct {
 static Owner g_owners[64];
 static size_t g_owner_count;
 static GUID g_current = DESKTOP_A;
+static bool g_no_answer; // As while Windows signs out
 
 static const GUID *owner_of(HWND hwnd) {
     for (size_t i = 0; i < g_owner_count; i++) {
@@ -67,7 +68,7 @@ bool desktops_get_current_id(GUID *out) {
 }
 
 bool desktops_get_window_id(HWND hwnd, GUID *out) {
-    if (!IsWindow(hwnd)) {
+    if (g_no_answer || !IsWindow(hwnd)) {
         return false;
     }
     *out = *owner_of(hwnd);
@@ -77,6 +78,10 @@ bool desktops_get_window_id(HWND hwnd, GUID *out) {
 bool desktops_is_window_current(HWND hwnd) {
     return IsWindow(hwnd) && memcmp(owner_of(hwnd), &g_current, sizeof(GUID)) == 0;
 }
+
+void hooks_begin_work(void) {}
+void hooks_end_work(void) {}
+bool hooks_is_busy(void) { return false; }
 
 // ---------------------------------------------------------------- The journal before every hide
 
@@ -719,6 +724,18 @@ static void test_reopened(void) {
     puts("PASS reopened windows: by title, by saved order, by AUMID, and not after the wait");
 }
 
+// While Windows signs out it does not say which desktop a window is on
+static void test_sign_out(void) {
+    begin(true, RESTORE_SESSION_RUNNING);
+    build_scene();
+    CHECK(zones_session_capture(&g_before, false));
+    CHECK(place_in(&g_before, g_w[6]).floating);
+    g_no_answer = true;
+    check_same_as_before();
+    g_no_answer = false;
+    puts("PASS signing out loses no window, floating ones included");
+}
+
 // main.c writes the session before it restores every window, which empties the workspaces
 static void test_save_on_quit(void) {
     begin(false, RESTORE_SESSION_RUNNING);
@@ -737,11 +754,11 @@ static void test_save_on_quit(void) {
 
 int main(void) {
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-    CHECK(SUCCEEDED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED)));
     wchar_t name[64];
     swprintf(name, 64, L"WMStackSessionTest%lu", GetCurrentProcessId());
     HDESK desktop = CreateDesktopW(name, nullptr, nullptr, 0, GENERIC_ALL, nullptr);
-    CHECK(desktop != nullptr && SetThreadDesktop(desktop));
+    CHECK(desktop != nullptr && SetThreadDesktop(desktop)); // Before COM, which opens a window of its own
+    CHECK(SUCCEEDED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED)));
     isolate_files();
     CHECK(atexit(cleanup) == 0);
     WNDCLASSW wc = { .lpfnWndProc = DefWindowProcW, .hInstance = GetModuleHandleW(nullptr), .lpszClassName = WINDOW_CLASS };
@@ -756,6 +773,7 @@ int main(void) {
     test_damaged_files();
     test_second_desktop();
     test_reopened();
+    test_sign_out();
     test_save_on_quit(); // Last: no save is written after it
     puts("PASS all session checks");
     return 0;

@@ -1,5 +1,6 @@
 #include "session.h"
 #include "config.h"
+#include "hooks.h"
 #include "tomlc17.h"
 #include "zones.h"
 
@@ -391,6 +392,7 @@ static size_t   g_written_len = 0;
 static UINT_PTR g_timer       = 0;
 static bool     g_held        = false;
 static bool     g_finished    = false;
+static bool     g_saving      = false; // By the timer
 
 bool session_path(wchar_t *out, size_t cap) {
     wchar_t appdata[MAX_PATH] = {};
@@ -489,21 +491,30 @@ static void stop_timer(void) {
 
 static VOID CALLBACK save_timer_proc([[maybe_unused]] HWND hwnd, [[maybe_unused]] UINT msg, UINT_PTR timer_id,
                                      [[maybe_unused]] DWORD tick_ms) {
-    KillTimer(nullptr, timer_id);
     if (timer_id != g_timer) {
+        KillTimer(nullptr, timer_id);
         return;
     }
-    g_timer = 0;
+    if (hooks_is_busy()) {
+        return; // The timer keeps running
+    }
+    stop_timer();
     if (!g_held && !g_finished && config_get()->restore_session != RESTORE_SESSION_OFF) {
+        // Asking Windows about a window lets window events in. They must not change the stacks meanwhile.
+        g_saving = true;
+        hooks_begin_work();
         save();
+        hooks_end_work();
+        g_saving = false;
     }
 }
 
 void session_note_change(void) {
-    if (g_held || g_finished || g_timer != 0 || config_get()->restore_session == RESTORE_SESSION_OFF) {
+    if (g_held || g_finished || g_saving || g_timer != 0 || config_get()->restore_session == RESTORE_SESSION_OFF) {
         return;
     }
-    // One timer for a burst of changes, and none at all once everything rests (DESIGN W5)
+    // One timer for a burst of changes. The check once per second ends up here too, so the state is compared
+    // every few seconds; the file is only written if it differs.
     g_timer = SetTimer(nullptr, 0, SESSION_SAVE_DELAY_MS, save_timer_proc);
 }
 

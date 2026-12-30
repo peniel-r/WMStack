@@ -5815,11 +5815,13 @@ static bool on_captured_desktop(const Capture *c, HWND hwnd) {
     if (!c->has_desktop) {
         return true;
     }
-    if (g_active_desktop != nullptr && memcmp(&c->desktop, &g_active_desktop->id, sizeof(GUID)) == 0) {
-        return window_on_active_desktop(hwnd);
-    }
     GUID id = {};
-    return desktops_get_window_id(hwnd, &id) && memcmp(&id, &c->desktop, sizeof(GUID)) == 0;
+    if (desktops_get_window_id(hwnd, &id)) {
+        return memcmp(&id, &c->desktop, sizeof(GUID)) == 0;
+    }
+    // Windows does not say while it signs out. The windows of the other desktops are cloaked.
+    return g_active_desktop != nullptr && memcmp(&c->desktop, &g_active_desktop->id, sizeof(GUID)) == 0 &&
+           !window_is_cloaked(hwnd);
 }
 
 static void capture_monitor(Capture *c, const MonitorZones *mon, size_t slot, bool active_desktop, bool selected,
@@ -6471,4 +6473,5 @@ void zones_shutdown(void) {
     g_saved_layout_count = 0;
     g_saved_override_count = 0;
     g_offer = nullptr; // What is left of it applies to a desktop state that is gone
+    g_session_restored = 0;
 }

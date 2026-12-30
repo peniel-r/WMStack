@@ -70,7 +70,9 @@ static BOOL WINAPI console_ctrl_handler(DWORD ctrl_type) {
 
 // Signing out or shutting down: the session is written while the workspaces are still known
 static void end_session(void) {
+    hooks_begin_work();
     session_finish();
+    hooks_end_work();
     emergency_restore_all();
 }
 
@@ -894,7 +896,9 @@ int main(int argc, char *argv[]) {
     }
 
     // Before anything is restored, which empties the workspaces
+    hooks_begin_work();
     session_finish();
+    hooks_end_work();
     exit_code = 0;
 
 shutdown:
