@@ -20,7 +20,7 @@ A native **macOS Sonoma / Sequoia**-inspired status bar skin for [YASB Reborn](h
 | --- | --- | --- |
 | **Apple / WMStack Menu** | Monochrome `` glyph | **Left**: Dropdown menu with WMStack pickers, layout presets, float/fullscreen/reset/reload & system power items · **Right**: Layout Picker · **Middle**: Layout Editor |
 | **Active Application** | **Bold** app name (`Code`, `Terminal`, `Explorer`, …) | **Left**: Toggle executable / friendly app name · **Right**: Stack Picker · **Middle**: Toggle Float |
-| **WMStack Layout** | Dynamic monochrome layout glyph (`` `` `` `󰝘` `` `󰙪`) + concise preset name (`50/50`, `3-Col`, `60/40`, `2×2`, `Uni`, plus `·` when zone splits are resized) | **Left**: Open WMStack visual **Layout Picker** under the cursor · **Right**: Cycle next layout · **Middle**: Reset zone splits |
+| **WMStack Layout** | Dynamic monochrome layout glyph (`` `` `` `󰝘` `` `󰙪`) + concise preset name (`50/50`, `3-Col`, `60/40`, `2×2`, `Uni`, `Master`, `BSP`, plus `·` when zone splits are resized) | **Left**: Open WMStack visual **Layout Picker** under the cursor · **Right**: Cycle next layout · **Middle**: Reset zone splits |
 | **WMStack Zones & Stack** | Monochrome concentric-circle zone strip + stack/mode badge (`Z1`, `2/4`, `Float`, `Full`) | **Left**: Cycle next window in active stack · **Right**: Open WMStack **Stack Picker** · **Middle**: Toggle Float (`label_alt` available for `Z1:2/4 Z2:1` counts) |
 | **Spaces (Desktops)** | Monochrome virtual desktop pills (`1`, `2`, …) matching WMStack's per-desktop layout/stack isolation | **Left**: Switch desktop · **Right**: Desktop management menu |
 | **Window Title** | Muted monochrome active window title | **Left**: Hide/show title · **Middle**: Toggle Fullscreen |

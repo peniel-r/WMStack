@@ -9,7 +9,8 @@
 
 [general]
 # Default layout applied to monitors on startup:
-#   Built-ins: "split_50_50", "columns_3", "main_60_40", "grid_2x2", "uniwindow"
+#   Built-ins: "split_50_50", "columns_3", "main_60_40", "grid_2x2", "uniwindow",
+#              "master_stack", "bsp" (these two make room for each window you open)
 #   Custom:    any `name` defined in a [[layouts]] entry below
 default_layout = "split_50_50"
 

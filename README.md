@@ -21,7 +21,7 @@
 
 ---
 
-WMStack splits each monitor into **zones** using a layout (50/50, three columns, 2×2 grid, or one you define yourself).
+WMStack splits each monitor into **zones** using a layout (50/50, three columns, 2×2 grid, or one you define yourself). Dynamic layouts make the zones for you, one for each window.
 Every zone holds a **stack** of windows: one is shown and the rest stay hidden until you cycle to them.
 Hold <kbd>Shift</kbd> while dragging a window to see the zones and drop it into one, or do everything from the keyboard.
 
@@ -29,7 +29,8 @@ It is a single native executable with no runtime dependencies. It runs from the 
 
 ## Features
 
-- **Zone layouts per monitor**: five built-in layouts and up to 11 custom layouts with up to 8 zones each.
+- **Zone layouts per monitor**: seven built-in layouts and up to 11 custom layouts with up to 8 zones each.
+- **Dynamic layouts**: Master-Stack and BSP make room for each window you open, and the others fill the space when it closes.
 - **Window stacks**: each zone holds up to 32 windows. Cycle through them with <kbd>Win</kbd>+<kbd>PgUp</kbd> / <kbd>PgDn</kbd>.
 - **Drag-to-zone overlay**: hold a modifier while dragging a window to see the zones on that monitor and drop the window into one.
 - **Mouse resizing**: drag the edge of a tiled window and the neighboring zones follow.
@@ -148,6 +149,18 @@ If Windows cannot report the current desktop, WMStack pauses managed window acti
 | `main_60_40` | 60/40 Main + Stacked Side | A 60% main column and two stacked zones on the right |
 | `grid_2x2` | 2x2 Grid | Four equal quadrants |
 | `uniwindow` | Uniwindow | One padded full-screen zone |
+| `master_stack` | Master-Stack | [Dynamic](#dynamic-layouts): one main window on the left, the others below each other on the right |
+| `bsp` | BSP | [Dynamic](#dynamic-layouts): each new window takes half the space of the selected one |
+
+### Dynamic layouts
+
+In `master_stack` and `bsp` every window has a zone of its own. A new window gets one, and when a window closes, is minimized or leaves, the others fill its space. A window that comes back from being minimized or floating returns to its place.
+
+- **Moving** a window with <kbd>Win</kbd>+arrow keys, or dropping it on another one, swaps the two. A window from another monitor, or a floating one, shares the space of the window you drop it on.
+- **Stacking** still works: <kbd>Win</kbd>+<kbd>Alt</kbd>+<kbd>1</kbd> … <kbd>8</kbd> adds the window to the stack in that zone, and <kbd>Win</kbd>+arrow key takes it out again.
+- **Minimum sizes** are respected. If there is no room for one more window, or there are 8 zones already, it waits in a stack and gets its own zone as soon as there is room.
+- **Sizes** change as in other layouts, by dragging an edge or with the keyboard. Master-Stack remembers the width of the main window. In BSP, sizes last as long as the windows do, and <kbd>Win</kbd>+<kbd>Alt</kbd>+<kbd>R</kbd> makes all windows about the same size.
+- The `zone` of a [rule](#configuration) is ignored in these layouts, because the zones depend on what is open.
 
 ### Layout editor
 
@@ -307,6 +320,7 @@ process = "Code.exe"      # process / class / title, case-insensitive
 zone    = 1               # 1-based zone number
 monitor = 1               # 1-based monitor number
 layout  = "main_60_40"    # switch that monitor to this layout first
+                          # (dynamic layouts ignore `zone`)
 
 [[rules]]
 title = "Calculator"
@@ -456,9 +470,11 @@ zig build test-desktops   # config parsing, virtual desktops, moving between mon
 zig build test-features   # zone resizing and IPC
 zig build test-events     # minimizing, hiding, maximizing and dragging another program's windows
 zig build test-border     # selection border
-zig build test-look       # springs and readable colors; opens no windows
+zig build test-look       # springs, readable colors and the arithmetic of dynamic layouts; opens no windows
+zig build test-dynamic    # dynamic layouts, with windows on a desktop that is never shown
 zig build test-recovery   # kills and crashes the real wmstack.exe; its windows must come back
 zig build test-displays   # moves windows between monitors and turns one off for a few seconds
+zig build test-tiling     # dynamic layouts in the real wmstack.exe, with the mouse
 ```
 
 Most tests open real windows and need the keyboard focus. Quit WMStack first, run them one at a time and leave the mouse and keyboard alone meanwhile. Checks that need a second monitor are skipped if there is only one.
@@ -470,6 +486,7 @@ src/
 ├── main.c      Entry point, CLI parsing, message loop, hotkey dispatch, crash-safe restore
 ├── config.c/h  TOML loading, validation, defaults, keybinding parser
 ├── zones.c/h   Monitors, layouts, zone stacks, window placement and navigation
+├── tiles.h     Arithmetic of dynamic layouts
 ├── desktops.c/h Windows virtual desktop identity and window ownership
 ├── hooks.c/h   WinEvent hooks (drag/focus/destroy), low-level keyboard hook, Snap override
 ├── overlay.c/h Drag overlay, layout flash, selection border, stack indicator

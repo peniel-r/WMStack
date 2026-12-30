@@ -277,9 +277,11 @@ static void handle_menu_command(UINT cmd_id) {
             return;
         }
         LayoutId selected = (LayoutId)(cmd_id - IDM_LAYOUT_BASE);
+        hooks_begin_work();
         zones_set_layout(g_menu_monitor, selected);
         overlay_reveal_selection_border();
         overlay_flash_layout(g_menu_monitor);
+        hooks_end_work();
         return;
     }
 
@@ -381,9 +383,11 @@ static LRESULT CALLBACK tray_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM
                     POINT pt = {};
                     GetCursorPos(&pt);
                     HMONITOR hmon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+                    hooks_begin_work();
                     zones_cycle_layout(hmon);
                     overlay_reveal_selection_border();
                     overlay_flash_layout(hmon);
+                    hooks_end_work();
                     return 0;
                 }
 

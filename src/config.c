@@ -17,7 +17,8 @@ static const char *DEFAULT_TOML_TEMPLATE =
     "\n"
     "[general]\n"
     "# Default layout for monitors on startup:\n"
-    "#   \"split_50_50\", \"columns_3\", \"main_60_40\", \"grid_2x2\", \"uniwindow\"\n"
+    "#   \"split_50_50\", \"columns_3\", \"main_60_40\", \"grid_2x2\", \"uniwindow\",\n"
+    "#   \"master_stack\", \"bsp\" (these two make room for each window you open)\n"
     "#   (or the name of any custom [[layouts]] entry below)\n"
     "default_layout = \"split_50_50\"\n"
     "\n"
@@ -1300,7 +1301,7 @@ static void check_fields(WMStackConfig *cfg, const char *what, toml_datum_t entr
 
 static bool known_layout_name(const WMStackConfig *cfg, const char *name) {
     if (in_choices(name, "split_50_50|50/50|50/50 Split|columns_3|3-column|3_column|main_60_40|60/40|"
-                         "60/40 Main + Stacked Side|grid_2x2|2x2|2x2 Grid|uniwindow")) {
+                         "60/40 Main + Stacked Side|grid_2x2|2x2|2x2 Grid|uniwindow|master_stack|Master-Stack|bsp")) {
         return true;
     }
     wchar_t wide[64] = {};

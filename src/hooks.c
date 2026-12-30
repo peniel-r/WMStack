@@ -411,6 +411,9 @@ bool hooks_sync_virtual_desktop(void) {
         return false;
     }
 
+    // Asking Windows for the desktop of a window lets window events in. They must not change the zones
+    // while they are being looked through.
+    hooks_begin_work();
     bool changed = zones_sync_virtual_desktop();
     GUID current = {};
     bool ready = !config_get()->virtual_desktops || desktops_get_current_id(&current);
@@ -421,6 +424,7 @@ bool hooks_sync_virtual_desktop(void) {
         overlay_hide_selection_border();
         overlay_hide_stack_badges();
     }
+    hooks_end_work();
     return ready;
 }
 
@@ -618,7 +622,12 @@ static VOID CALLBACK drag_timer_proc(
     [[maybe_unused]] UINT_PTR timer_id,
     [[maybe_unused]] DWORD tick_ms
 ) {
+    if (g_busy > 0) {
+        return; // The next one is due soon
+    }
+    hooks_begin_work();
     update_drag_overlay();
+    hooks_end_work();
 }
 
 static void handle_movesize_start(HWND hwnd) {
@@ -716,7 +725,7 @@ static void handle_movesize_end(HWND hwnd) {
         bool stacked = zones_drop_window(hmon, zone_idx, target);
         overlay_reveal_selection_border();
         if (stacked) {
-            overlay_show_stack_indicator(hmon, zone_idx);
+            overlay_show_stack_indicator_for_selected(); // Its zone may have got another number
         }
     }
 }

@@ -2,6 +2,7 @@
 #include "desktops.h"
 #include "hooks.h"
 #include "motion.h"
+#include "tiles.h"
 
 #include <ctype.h>
 #include <dwmapi.h>
@@ -51,6 +52,14 @@ typedef struct {
     TitleBarChoice title_bar;
     bool      title_bar_fixed;  // Chosen with the shortcut or by the app, so the config no longer matters
     ULONGLONG maximizing_until; // Told to maximize, which it may not have done yet
+    // For dynamic layouts
+    Zone      last_rect;        // Of the zone it goes back to
+    Zone      last_space;       // What that zone was cut from
+    bool      last_alone;       // It had that zone to itself
+    bool      crowded;          // Stacked only because there was no room for another zone
+    TileSize  least;            // The smallest size its app allows, in inches
+    ULONGLONG least_tick;
+    UINT      least_dpi;
 } WindowState;
 
 static WindowState g_win_states[MAX_WINDOW_STATES] = {};
@@ -166,6 +175,20 @@ static void init_builtin_layouts(LONG uniwindow_pad) {
             { .x = 0.0, .y = 0.0, .w = 1.0, .h = 1.0, .padding_px = uniwindow_pad },
         },
     };
+
+    // Only for their pictures and the share of the main zone: the real zones depend on the windows
+    g_layouts[LAYOUT_MASTER_STACK] = (LayoutPreset){ .name = L"Master-Stack", .zone_count = 4 };
+    tiles_main_stack(g_layouts[LAYOUT_MASTER_STACK].zones, 4, 0.6);
+    g_layouts[LAYOUT_BSP] = (LayoutPreset){
+        .name       = L"BSP",
+        .zone_count = 4,
+        .zones      = {
+            { .x = 0.0,  .y = 0.0, .w = 0.5,  .h = 1.0 },
+            { .x = 0.5,  .y = 0.0, .w = 0.5,  .h = 0.5 },
+            { .x = 0.5,  .y = 0.5, .w = 0.25, .h = 0.5 },
+            { .x = 0.75, .y = 0.5, .w = 0.25, .h = 0.5 },
+        },
+    };
 }
 
 static bool ascii_ieq(const char *a, const char *b) {
@@ -209,11 +232,17 @@ static bool try_resolve_layout_by_name(const char *name, LayoutId *out_layout) {
     MultiByteToWideChar(CP_UTF8, 0, name, -1, wide, 64);
     wide[63] = L'\0';
 
-    for (size_t i = 0; i < g_layout_count; i++) {
+    // Custom layouts first: one may have been called BSP before WMStack had a layout of that name
+    for (size_t n = 0; n < g_layout_count; n++) {
+        size_t i = (n + LAYOUT_BUILTIN_COUNT) % g_layout_count;
         if (_wcsicmp(g_layouts[i].name, wide) == 0) {
             *out_layout = (LayoutId)i;
             return true;
         }
+    }
+    if (ascii_ieq(name, "master_stack")) {
+        *out_layout = LAYOUT_MASTER_STACK;
+        return true;
     }
 
     return false;
@@ -256,6 +285,13 @@ static bool hidden_on_active_desktop(HWND hwnd);
 static bool just_shown_on_active_desktop(HWND hwnd);
 static ZoneStack *find_stack(MonitorZones *monitors, size_t count, HWND hwnd, size_t *out_mon, size_t *out_zone);
 static bool remove_window_from_all_zones_ex(HWND hwnd, bool focus_replacement);
+static void settle_tiles(void);
+static UINT monitor_dpi(HMONITOR hmon);
+static double tiles_aspect(const MonitorZones *mon);
+
+bool zones_layout_is_dynamic(LayoutId layout) {
+    return layout == LAYOUT_MASTER_STACK || layout == LAYOUT_BSP;
+}
 
 static GUID active_desktop_id(void) {
     return g_active_desktop != nullptr ? g_active_desktop->id : (GUID){};
@@ -269,6 +305,15 @@ static void remember_place(WindowState *st, const MonitorZones *mon, size_t zone
     st->has_last_desktop = g_active_desktop != nullptr;
     st->last_desktop_id  = active_desktop_id();
     st->last_workspace   = mon->workspace;
+    st->last_rect        = mon->zones[zone_idx].rect;
+    st->last_alone       = mon->zones[zone_idx].count <= 1;
+    if (mon->layout == LAYOUT_BSP) {
+        Zone rects[MAX_ZONES_PER_LAYOUT] = {};
+        for (size_t i = 0; i < mon->zone_count; i++) {
+            rects[i] = mon->zones[i].rect;
+        }
+        st->last_space = tiles_bounds(rects, tiles_family(rects, mon->zone_count, zone_idx, tiles_aspect(mon)));
+    }
 }
 
 // The monitor of that place, or nullptr if the place is not on screen now
@@ -280,7 +325,8 @@ static MonitorZones *remembered_monitor(const WindowState *st) {
         return nullptr;
     }
     MonitorZones *mon = zones_get_monitor(st->last_hmon);
-    bool there = mon != nullptr && mon->workspace == st->last_workspace && st->last_zone_idx < mon->zone_count;
+    bool there = mon != nullptr && mon->workspace == st->last_workspace &&
+                 (st->last_zone_idx < mon->zone_count || zones_layout_is_dynamic(mon->layout));
     return there ? mon : nullptr;
 }
 
@@ -1393,6 +1439,11 @@ static void apply_layout_geometry(MonitorZones *mon, LayoutId layout) {
     const LayoutPreset *preset = &g_layouts[layout];
     mon->layout     = layout;
     mon->zone_count = preset->zone_count;
+    if (zones_layout_is_dynamic(layout)) {
+        mon->zone_count    = 1; // More come with the windows
+        mon->zones[0].rect = (Zone){ .w = 1.0, .h = 1.0 };
+        return;
+    }
 
     for (size_t i = 0; i < preset->zone_count; i++) {
         if (mon->has_overrides[layout]) {
@@ -1694,6 +1745,10 @@ static void restore_parked_stacks(void) {
                 remove_window_from_all_zones_ex(hwnd, false);
                 forget_away(hwnd); // Of the monitor it was on meanwhile
                 z->windows[z->count++] = hwnd;
+                WindowState *st = find_window_state(hwnd);
+                if (st != nullptr && p >= mon->zone_count) {
+                    st->crowded = true;
+                }
                 if (i == parked->active_idx || active == nullptr) {
                     active        = hwnd;
                     z->active_idx = z->count - 1;
@@ -1715,6 +1770,7 @@ void zones_on_display_changed(void) {
             zones_set_layout_ex(g_monitors[m].handle, g_monitors[m].layout, false);
         }
     }
+    settle_tiles(); // Windows may have left the other monitors
 }
 
 static DesktopState *get_desktop_state(const GUID *id) {
@@ -2617,7 +2673,372 @@ static bool remove_window_from_all_zones_ex(HWND hwnd, bool focus_replacement) {
     return false;
 }
 
-bool zones_add_window(HMONITOR hmon, size_t zone_idx, HWND hwnd) {
+static size_t find_least_populated_zone(MonitorZones *mon) {
+    if (mon == nullptr || mon->zone_count == 0) {
+        return 0;
+    }
+    size_t best_zone = 0;
+    size_t min_count = MAX_STACK + 1;
+    for (size_t z_idx = 0; z_idx < mon->zone_count; z_idx++) {
+        prune_dead_windows(mon, z_idx, false);
+        if (mon->zones[z_idx].count < min_count) {
+            min_count = mon->zones[z_idx].count;
+            best_zone = z_idx;
+        }
+    }
+    return best_zone;
+}
+
+// ---------------------------------------------------------------------------
+// Dynamic layouts
+//
+// Every window gets a zone of its own, so zones come and go with the windows. Closing one renumbers those
+// after it. That is why whatever takes a window out of its zone leaves the zone empty, and calls
+// settle_tiles() once it no longer needs the numbers. tiles.h has the arithmetic.
+// ---------------------------------------------------------------------------
+
+constexpr ULONGLONG LEAST_SIZE_MS = 1000; // How long the answer of an app about its minimum size is used
+
+static double tiles_aspect(const MonitorZones *mon) {
+    RECT area = padded_area(mon->work_area, (Zone){});
+    LONG w = area.right - area.left, h = area.bottom - area.top;
+    return w > 0 && h > 0 ? (double)w / h : 1.0;
+}
+
+static double main_share(const MonitorZones *mon) {
+    double share = mon->has_overrides[LAYOUT_MASTER_STACK] ? mon->layout_overrides[LAYOUT_MASTER_STACK][0].w
+                                                           : g_layouts[LAYOUT_MASTER_STACK].zones[0].w;
+    return fmin(fmax(share, MIN_TILE_DIM), 1.0 - MIN_TILE_DIM);
+}
+
+// The smallest zone a window fits in, as a part of the monitor
+static TileSize window_minimum(const MonitorZones *mon, HWND hwnd) {
+    WindowState *st = find_window_state(hwnd);
+    if (st == nullptr) {
+        return (TileSize){ MIN_TILE_DIM, MIN_TILE_DIM };
+    }
+    ULONGLONG now = GetTickCount64();
+    UINT      dpi = GetDpiForWindow(hwnd);
+    if (dpi > 0 && !IsHungAppWindow(hwnd) && (st->least_dpi != dpi || now - st->least_tick > LEAST_SIZE_MS)) {
+        MINMAXINFO info   = { .ptMinTrackSize = { GetSystemMetrics(SM_CXMINTRACK), GetSystemMetrics(SM_CYMINTRACK) } };
+        DWORD_PTR  result = 0;
+        st->least_tick    = now; // Also without an answer: not to wait for it again right away
+        st->least_dpi     = dpi;
+        if (SendMessageTimeoutW(hwnd, WM_GETMINMAXINFO, 0, (LPARAM)&info, SMTO_ABORTIFHUNG, 100, &result) != 0) {
+            // The answer is in the app's own scaling. Windows enlarges it where the app does not scale.
+            RECT   insets = IsIconic(hwnd) ? (RECT){} : measure_insets(hwnd);
+            double here   = monitor_dpi(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST));
+            st->least     = (TileSize){ (double)info.ptMinTrackSize.x / dpi - (insets.left + insets.right) / here,
+                                        (double)info.ptMinTrackSize.y / dpi - (insets.top + insets.bottom) / here };
+        }
+    }
+    RECT   area  = padded_area(mon->work_area, (Zone){});
+    double scale = monitor_dpi(mon->handle);
+    double gap   = (double)config_get()->spacing.zone_gap_px + 1.0; // And one for rounding
+    double w     = (st->least.w * scale + gap) / fmax(area.right - area.left, 1.0);
+    double h     = (st->least.h * scale + gap) / fmax(area.bottom - area.top, 1.0);
+    return (TileSize){ fmin(fmax(w, MIN_TILE_DIM), 1.0), fmin(fmax(h, MIN_TILE_DIM), 1.0) };
+}
+
+// Any window of a stack can come to the front, so all of them count, except `leaving`
+static void read_tiles(const MonitorZones *mon, HWND leaving, Zone *rects, TileSize *mins) {
+    for (size_t i = 0; i < mon->zone_count; i++) {
+        const ZoneStack *z = &mon->zones[i];
+        rects[i] = z->rect;
+        mins[i]  = (TileSize){ MIN_TILE_DIM, MIN_TILE_DIM };
+        for (size_t k = 0; k < z->count; k++) {
+            if (z->windows[k] != leaving) {
+                TileSize need = window_minimum(mon, z->windows[k]);
+                mins[i] = (TileSize){ fmax(mins[i].w, need.w), fmax(mins[i].h, need.h) };
+            }
+        }
+    }
+}
+
+static void write_tiles(MonitorZones *mon, const Zone *rects) {
+    constexpr double SAME = 1e-7;
+    for (size_t i = 0; i < mon->zone_count; i++) {
+        Zone *z = &mon->zones[i].rect;
+        if (fabs(z->x - rects[i].x) > SAME || fabs(z->y - rects[i].y) > SAME || fabs(z->w - rects[i].w) > SAME ||
+            fabs(z->h - rects[i].h) > SAME) {
+            *z = rects[i];
+            mon->zones[i].misplaced = true;
+        }
+    }
+}
+
+static void close_empty_tiles(MonitorZones *mon) {
+    for (size_t i = mon->zone_count; i-- > 0 && mon->zone_count > 1;) {
+        if (mon->zones[i].count > 0) {
+            continue;
+        }
+        size_t count = mon->zone_count;
+        Zone   rects[MAX_ZONES_PER_LAYOUT] = {};
+        for (size_t k = 0; k < count; k++) {
+            rects[k] = mon->zones[k].rect;
+        }
+        if (mon->layout == LAYOUT_MASTER_STACK) {
+            tiles_main_stack(rects, count - 1, main_share(mon));
+        } else {
+            tiles_remove(rects, count, i, tiles_aspect(mon));
+        }
+        memmove(&mon->zones[i], &mon->zones[i + 1], (count - i - 1) * sizeof(ZoneStack));
+        mon->zones[count - 1] = (ZoneStack){};
+        mon->zone_count       = count - 1;
+        write_tiles(mon, rects);
+        if (g_has_selection && g_selected_hmon == mon->handle &&
+            (g_selected_zone_idx > i || g_selected_zone_idx == count - 1)) {
+            g_selected_zone_idx--;
+        }
+    }
+}
+
+typedef struct {
+    size_t at;         // The zone that gives up some of its space
+    bool   horizontal;
+    bool   after;      // The new zone comes after it, on screen and in the numbering
+    double share;
+} TileCut;
+
+// Adds an empty zone for `hwnd`, number `pos` in `rects`. Returns false and changes nothing if the windows
+// would get too small.
+static bool insert_tile(MonitorZones *mon, HWND hwnd, Zone *rects, size_t pos) {
+    size_t   count = mon->zone_count;
+    Zone     now[MAX_ZONES_PER_LAYOUT]  = {};
+    TileSize mins[MAX_ZONES_PER_LAYOUT] = {};
+    read_tiles(mon, hwnd, now, mins);
+    memmove(&mins[pos + 1], &mins[pos], (count - pos) * sizeof(TileSize));
+    mins[pos] = window_minimum(mon, hwnd);
+    if (!tiles_fit(rects, mins, count + 1, tiles_aspect(mon), false)) {
+        return false;
+    }
+    memmove(&mon->zones[pos + 1], &mon->zones[pos], (count - pos) * sizeof(ZoneStack));
+    mon->zones[pos] = (ZoneStack){};
+    mon->zone_count = count + 1;
+    write_tiles(mon, rects);
+    if (g_has_selection && g_selected_hmon == mon->handle && g_selected_zone_idx >= pos) {
+        g_selected_zone_idx++;
+    }
+    return true;
+}
+
+static bool cut_tile(MonitorZones *mon, HWND hwnd, TileCut cut, size_t *out) {
+    size_t count = mon->zone_count;
+    if (count >= MAX_ZONES_PER_LAYOUT || cut.at >= count) {
+        return false;
+    }
+    Zone rects[MAX_ZONES_PER_LAYOUT] = {};
+    for (size_t i = 0; i < count; i++) {
+        rects[i] = mon->zones[i].rect;
+    }
+    if (mon->layout == LAYOUT_MASTER_STACK) { // Only the position matters
+        tiles_main_stack(rects, count + 1, main_share(mon));
+    } else {
+        tiles_split(rects, count, cut.at, cut.horizontal, cut.after, cut.share);
+    }
+    *out = cut.at + (cut.after ? 1 : 0);
+    return insert_tile(mon, hwnd, rects, *out);
+}
+
+// Opens the zone again that a window has left
+static bool reopen_tile(MonitorZones *mon, HWND hwnd, const WindowState *st, size_t *out) {
+    size_t count = mon->zone_count;
+    if (mon->layout == LAYOUT_MASTER_STACK) {
+        bool last = st->last_zone_idx >= count;
+        return cut_tile(mon, hwnd, (TileCut){ .at = last ? count - 1 : st->last_zone_idx, .after = last }, out);
+    }
+    Zone rects[MAX_ZONES_PER_LAYOUT] = {};
+    for (size_t i = 0; i < count; i++) {
+        rects[i] = mon->zones[i].rect;
+    }
+    return count < MAX_ZONES_PER_LAYOUT &&
+           tiles_put_back(rects, count, st->last_rect, st->last_space, tiles_aspect(mon), out) &&
+           insert_tile(mon, hwnd, rects, *out);
+}
+
+// Finds a place for one more window: beside `beside`, or else in the largest zone that has room for it
+static bool open_tile(MonitorZones *mon, HWND hwnd, size_t beside, size_t *out) {
+    if (mon->zone_count == 1 && mon->zones[0].count == 0) {
+        *out = 0;
+        return true;
+    }
+    if (mon->layout == LAYOUT_MASTER_STACK) {
+        return cut_tile(mon, hwnd, (TileCut){ .at = mon->zone_count - 1, .after = true }, out);
+    }
+    double aspect = tiles_aspect(mon);
+    for (int turned = 0; turned < 2; turned++) { // Across the longer side, or else across the shorter one
+        bool tried[MAX_ZONES_PER_LAYOUT] = {};
+        for (size_t n = 0; n < mon->zone_count; n++) {
+            bool   given = n == 0 && beside < mon->zone_count;
+            size_t at    = given ? beside : NO_ZONE;
+            for (size_t i = 0; !given && i < mon->zone_count; i++) {
+                const Zone *a = &mon->zones[i].rect, *b = at != NO_ZONE ? &mon->zones[at].rect : nullptr;
+                if (!tried[i] && (b == nullptr || a->w * a->h > b->w * b->h + TILE_EPS)) {
+                    at = i;
+                }
+            }
+            tried[at]        = true;
+            const Zone *zone = &mon->zones[at].rect;
+            bool horizontal  = (zone->w * aspect >= zone->h) != (turned == 1);
+            if (cut_tile(mon, hwnd, (TileCut){ .at = at, .horizontal = horizontal, .after = true, .share = 0.5 }, out)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+// Adds a window without placing it. Without room for one more zone it waits in a stack.
+static void join_tiles(MonitorZones *mon, HWND hwnd) {
+    size_t at     = 0;
+    bool   opened = open_tile(mon, hwnd, NO_ZONE, &at);
+    if (!opened) {
+        at = find_least_populated_zone(mon);
+    }
+    ZoneStack *z = &mon->zones[at];
+    if (z->count >= MAX_STACK) {
+        stack_show(hwnd, SW_SHOWNA); // Never strand it hidden
+        return;
+    }
+    HWND front = z->count > 0 ? z->windows[z->active_idx] : nullptr;
+    z->windows[z->count++] = hwnd;
+    z->misplaced           = true;
+    WindowState *st = find_window_state(hwnd);
+    if (st != nullptr) {
+        st->crowded = !opened;
+    }
+    if (front == nullptr || hwnd == GetForegroundWindow()) {
+        z->active_idx = z->count - 1;
+        stack_hide(front);
+    } else {
+        stack_hide(hwnd);
+    }
+}
+
+// The windows of another layout, those in front first
+static void gather_tiles(MonitorZones *mon, LayoutId layout) {
+    static ZoneStack old[MAX_ZONES_PER_LAYOUT];
+    size_t old_count = mon->zone_count;
+    memcpy(old, mon->zones, sizeof(old));
+    memset(mon->zones, 0, sizeof(mon->zones));
+    apply_layout_geometry(mon, layout);
+    for (int behind = 0; behind < 2; behind++) {
+        for (size_t z_idx = 0; z_idx < old_count; z_idx++) {
+            for (size_t i = 0; i < old[z_idx].count; i++) {
+                HWND hwnd = old[z_idx].windows[i];
+                if ((i != old[z_idx].active_idx) == (behind == 1) && IsWindow(hwnd)) {
+                    join_tiles(mon, hwnd);
+                }
+            }
+        }
+    }
+}
+
+// Gives up the last zone, but not the selected one. Returns false if no stack has room for its windows.
+static bool stack_last_tile(MonitorZones *mon) {
+    size_t from = mon->zone_count - 1, to = NO_ZONE;
+    if (g_has_selection && g_selected_hmon == mon->handle && g_selected_zone_idx == from) {
+        from--;
+    }
+    for (size_t i = 0; i < mon->zone_count; i++) {
+        if (i != from && (to == NO_ZONE || mon->zones[i].count < mon->zones[to].count)) {
+            to = i;
+        }
+    }
+    ZoneStack moved = mon->zones[from];
+    if (mon->zones[to].count + moved.count > MAX_STACK) {
+        return false;
+    }
+    mon->zones[from].count = 0;
+    close_empty_tiles(mon);
+    ZoneStack *dest = &mon->zones[to > from ? to - 1 : to];
+    for (size_t i = 0; i < moved.count; i++) {
+        dest->windows[dest->count++] = moved.windows[i];
+        WindowState *st = find_window_state(moved.windows[i]);
+        if (st != nullptr) {
+            st->crowded = true;
+        }
+        stack_hide(moved.windows[i]);
+    }
+    return true;
+}
+
+// Gives a window that waits in a stack its own zone. Returns false if there is none, or still no room.
+static bool unstack_one_tile(MonitorZones *mon) {
+    for (size_t z_idx = 0; z_idx < mon->zone_count; z_idx++) {
+        for (size_t i = 0; i < mon->zones[z_idx].count; i++) {
+            HWND hwnd       = mon->zones[z_idx].windows[i];
+            WindowState *st = find_window_state(hwnd);
+            size_t at       = 0;
+            if (st == nullptr || !st->crowded) {
+                continue;
+            }
+            if (mon->zones[z_idx].count == 1) {
+                st->crowded = false; // The others have gone
+                continue;
+            }
+            if (IsIconic(hwnd) || !open_tile(mon, hwnd, NO_ZONE, &at)) {
+                continue; // A minimized window would leave a hole
+            }
+            ZoneStack *z = &mon->zones[at <= z_idx ? z_idx + 1 : z_idx];
+            memmove(&z->windows[i], &z->windows[i + 1], (z->count - i - 1) * sizeof(HWND));
+            z->count--;
+            z->misplaced |= i == z->active_idx;
+            if (z->active_idx > i || z->active_idx >= z->count) {
+                z->active_idx--;
+            }
+            mon->zones[at].windows[0] = hwnd;
+            mon->zones[at].count      = 1;
+            mon->zones[at].misplaced  = true;
+            st->crowded               = false;
+            return true;
+        }
+    }
+    return false;
+}
+
+// Fits the zones to the windows, without placing them
+static void fit_tiles(MonitorZones *mon) {
+    HWND selected = g_has_selection && g_selected_hmon == mon->handle ? zones_get_selected_window() : nullptr;
+    for (size_t i = 0; i < mon->zone_count; i++) {
+        ZoneStack *z = &mon->zones[i];
+        HWND front   = z->count > 0 ? z->windows[z->active_idx] : nullptr;
+        prune_dead_windows(mon, i, false);
+        z->misplaced |= z->count > 0 && z->windows[z->active_idx] != front;
+    }
+    close_empty_tiles(mon);
+    for (bool done = false; !done;) {
+        Zone     rects[MAX_ZONES_PER_LAYOUT] = {};
+        TileSize mins[MAX_ZONES_PER_LAYOUT]  = {};
+        read_tiles(mon, nullptr, rects, mins);
+        done = tiles_fit(rects, mins, mon->zone_count, tiles_aspect(mon), false) || mon->zone_count == 1 ||
+               !stack_last_tile(mon);
+        if (done) {
+            write_tiles(mon, rects);
+        }
+    }
+    while (unstack_one_tile(mon)) {
+    }
+    find_stack(mon, 1, selected, nullptr, &g_selected_zone_idx);
+}
+
+static void settle_tiles(void) {
+    for (size_t m = 0; g_desktop_ready && m < g_monitor_count; m++) {
+        MonitorZones *mon = &g_monitors[m];
+        if (!mon->connected || mon->has_parked || !zones_layout_is_dynamic(mon->layout)) {
+            continue;
+        }
+        fit_tiles(mon);
+        for (size_t i = 0; i < mon->zone_count; i++) {
+            ZoneStack *z = &mon->zones[i];
+            if (z->misplaced && z->count > 0 && !is_being_dragged(z->windows[z->active_idx])) {
+                z->misplaced = false;
+                resnap_active(mon, i, true);
+            }
+        }
+    }
+}
+static bool place_window(HMONITOR hmon, size_t zone_idx, HWND hwnd, bool crowded) {
     if (!zones_is_manageable_window(hwnd)) {
         return false;
     }
@@ -2678,12 +3099,93 @@ bool zones_add_window(HMONITOR hmon, size_t zone_idx, HWND hwnd) {
         target_zone->active_idx = prev_idx;
         return false;
     }
+    target_zone->misplaced = false;
+    st = find_window_state(hwnd);
+    if (st != nullptr) {
+        st->crowded = crowded;
+    }
     stack_focus(hwnd);
     if (prev != nullptr) {
         stack_hide(prev); // Only now, so the wallpaper never shows through
     }
     zones_set_selected_zone(mon->handle, zone_idx);
     return target_zone->count > 1;
+}
+
+bool zones_add_window(HMONITOR hmon, size_t zone_idx, HWND hwnd) {
+    bool stacked = place_window(hmon, zone_idx, hwnd, false);
+    settle_tiles();
+    return stacked;
+}
+
+// Tiles a window beside a zone, or with NO_ZONE where there is most room. If there is none, it joins the
+// stack of `otherwise`, or with NO_ZONE the smallest one. Fixed layouts only have the latter.
+static bool tile_window(MonitorZones *mon, size_t beside, size_t otherwise, HWND hwnd) {
+    HMONITOR at     = nullptr;
+    size_t zone_idx = 0;
+    bool opened     = true;
+    if (!zones_layout_is_dynamic(mon->layout)) {
+        zone_idx = otherwise != NO_ZONE ? otherwise : find_least_populated_zone(mon);
+    } else if (!zones_find_window(hwnd, &at, &zone_idx, nullptr) || at != mon->handle ||
+               mon->zones[zone_idx].count > 1) {
+        if (!zones_is_manageable_window(hwnd)) {
+            return false;
+        }
+        remember_original_rect(hwnd);
+        opened = open_tile(mon, hwnd, beside, &zone_idx);
+        if (!opened) {
+            zone_idx = otherwise < mon->zone_count ? otherwise : find_least_populated_zone(mon);
+        }
+    }
+    bool stacked = place_window(mon->handle, zone_idx, hwnd, !opened);
+    settle_tiles();
+    return stacked;
+}
+
+static bool tile_new_window(MonitorZones *mon, HWND hwnd) {
+    bool working_here = g_has_selection && g_selected_hmon == mon->handle;
+    return tile_window(mon, working_here ? g_selected_zone_idx : NO_ZONE, NO_ZONE, hwnd);
+}
+
+// Back to the place it left. In a dynamic layout that zone may have been closed meanwhile.
+static bool tile_returning_window(MonitorZones *mon, HWND hwnd) {
+    const WindowState *st = find_window_state(hwnd);
+    size_t zone_idx       = st->last_zone_idx;
+    if (!zones_layout_is_dynamic(mon->layout) ||
+        (!st->last_alone && !st->crowded && zone_idx < mon->zone_count)) {
+        return zones_add_window(mon->handle, zone_idx, hwnd);
+    }
+    if (zones_find_window(hwnd, nullptr, nullptr, nullptr) || (mon->zone_count == 1 && mon->zones[0].count == 0)) {
+        return tile_new_window(mon, hwnd);
+    }
+    remember_original_rect(hwnd);
+    if (!reopen_tile(mon, hwnd, find_window_state(hwnd), &zone_idx)) {
+        return tile_new_window(mon, hwnd);
+    }
+    bool stacked = place_window(mon->handle, zone_idx, hwnd, false);
+    settle_tiles();
+    return stacked;
+}
+
+// Only the windows trade places
+static void swap_zones(MonitorZones *from, size_t zone_idx, MonitorZones *to, size_t to_idx) {
+    ZoneStack *a = &from->zones[zone_idx], *b = &to->zones[to_idx];
+    ZoneStack kept = *a;
+    Zone a_rect = a->rect, b_rect = b->rect;
+    *a      = *b;
+    *b      = kept;
+    a->rect = a_rect;
+    b->rect = b_rect;
+
+    resnap_active(to, to_idx, true);
+    resnap_active(from, zone_idx, true);
+    zones_set_selected_zone(to->handle, to_idx);
+    settle_tiles();
+}
+
+static bool selection_is_stacked(void) {
+    const MonitorZones *mon = g_has_selection ? zones_get_monitor(g_selected_hmon) : nullptr;
+    return mon != nullptr && g_selected_zone_idx < mon->zone_count && mon->zones[g_selected_zone_idx].count > 1;
 }
 
 bool zones_is_floating(HWND hwnd) {
@@ -2701,16 +3203,37 @@ void zones_float_in_place(HWND hwnd) {
     st->is_floating   = true;
     st->is_fullscreen = false;
     remove_window_from_all_zones_ex(hwnd, false);
+    settle_tiles();
+}
+
+// In a dynamic layout, a window trades places with the one it is dropped on, or shares its space if it
+// comes from elsewhere
+static bool drop_on_tile(MonitorZones *mon, size_t zone_idx, HWND hwnd) {
+    HMONITOR at = nullptr;
+    size_t from = 0;
+    if (zone_idx < mon->zone_count && zones_find_window(hwnd, &at, &from, nullptr) && at == mon->handle) {
+        if (from == zone_idx) {
+            return zones_add_window(mon->handle, zone_idx, hwnd);
+        }
+        if (mon->zones[from].count == 1) {
+            swap_zones(mon, from, mon, zone_idx);
+            return selection_is_stacked();
+        }
+    }
+    return tile_window(mon, zone_idx, zone_idx, hwnd);
 }
 
 bool zones_drop_window(HMONITOR hmon, size_t zone_idx, HWND hwnd) {
     WindowState *st = find_window_state(hwnd);
-    if (st == nullptr || !st->is_floating) {
-        return zones_add_window(hmon, zone_idx, hwnd);
+    bool floating   = st != nullptr && st->is_floating;
+    if (floating) {
+        st->is_floating = false;
     }
-    st->is_floating = false;
-    bool stacked    = zones_add_window(hmon, zone_idx, hwnd);
-    if (!zones_find_window(hwnd, nullptr, nullptr, nullptr)) {
+    MonitorZones *mon = zones_get_monitor(hmon);
+    bool stacked = mon != nullptr && zones_layout_is_dynamic(mon->layout) ? drop_on_tile(mon, zone_idx, hwnd)
+                                                                          : zones_add_window(hmon, zone_idx, hwnd);
+    st = floating && !zones_find_window(hwnd, nullptr, nullptr, nullptr) ? find_window_state(hwnd) : nullptr;
+    if (st != nullptr) {
         st->is_floating = true; // The zone was full, or it cannot be tiled
     }
     return stacked;
@@ -2733,11 +3256,14 @@ void zones_toggle_float(HWND hwnd) {
         st->is_floating   = false;
         st->is_fullscreen = false;
 
-        const MonitorZones *last = remembered_monitor(st);
+        MonitorZones *last = remembered_monitor(st);
+        MonitorZones *mon  = last != nullptr ? last : zones_get_monitor(zones_get_target_monitor(hwnd));
         if (last != nullptr) {
-            zones_add_window(last->handle, st->last_zone_idx, hwnd);
-        } else {
-            zones_add_window(zones_get_target_monitor(hwnd), 0, hwnd);
+            tile_returning_window(last, hwnd);
+        } else if (mon != nullptr && zones_layout_is_dynamic(mon->layout)) {
+            tile_new_window(mon, hwnd);
+        } else if (mon != nullptr) {
+            zones_add_window(mon->handle, 0, hwnd);
         }
         return;
     }
@@ -2781,6 +3307,7 @@ void zones_toggle_float(HWND hwnd) {
         }
         stack_focus(hwnd);
     }
+    settle_tiles();
 }
 
 void zones_toggle_fullscreen(HWND hwnd) {
@@ -3133,7 +3660,21 @@ bool zones_move_window_direction(HWND hwnd, int dx, int dy) {
     if (zones_find_window(hwnd, &cur_mon, &cur_zone, nullptr)) {
         MonitorZones *mon = zones_get_monitor(cur_mon);
         if (mon != nullptr && mon->zone_count > 0) {
+            MonitorZones *from = mon;
+            bool alone         = mon->zones[cur_zone].count == 1;
+            TileCut cut        = { .at = cur_zone, .horizontal = dx != 0, .after = dx + dy > 0, .share = 0.5 };
+            size_t opened      = 0;
+            if (zones_layout_is_dynamic(from->layout) && !alone && cut_tile(from, hwnd, cut, &opened)) {
+                return zones_add_window(from->handle, opened, hwnd); // Out of its stack, to that side
+            }
             size_t next_zone = find_neighbor_zone(mon, cur_zone, dx, dy, &mon);
+            if (mon != from) {
+                return tile_window(mon, next_zone, next_zone, hwnd);
+            }
+            if (zones_layout_is_dynamic(mon->layout) && alone && next_zone != cur_zone) {
+                swap_zones(mon, cur_zone, mon, next_zone); // Stacking them would close a zone
+                return selection_is_stacked();
+            }
             return zones_add_window(mon->handle, next_zone, hwnd);
         }
     }
@@ -3145,7 +3686,7 @@ bool zones_move_window_direction(HWND hwnd, int dx, int dy) {
     }
 
     size_t target_zone = find_edge_zone(mon, dx, dy);
-    return zones_add_window(mon->handle, target_zone, hwnd);
+    return tile_window(mon, target_zone, target_zone, hwnd);
 }
 
 void zones_select_direction(int dx, int dy) {
@@ -3328,17 +3869,7 @@ bool zones_swap_direction(int dx, int dy) {
 
     prune_dead_windows(from, zone_idx, false);
     prune_dead_windows(to, to_idx, false);
-    ZoneStack *a = &from->zones[zone_idx], *b = &to->zones[to_idx];
-    ZoneStack kept = *a;
-    Zone a_rect = a->rect, b_rect = b->rect;
-    *a      = *b;
-    *b      = kept;
-    a->rect = a_rect; // Only the windows trade places
-    b->rect = b_rect;
-
-    resnap_active(to, to_idx, true);
-    resnap_active(from, zone_idx, true);
-    zones_set_selected_zone(to->handle, to_idx);
+    swap_zones(from, zone_idx, to, to_idx);
     return true;
 }
 
@@ -3421,22 +3952,6 @@ static BOOL CALLBACK enum_arrange_windows_proc(HWND hwnd, LPARAM lparam) {
 
     ctx->windows[ctx->count++] = hwnd;
     return TRUE;
-}
-
-static size_t find_least_populated_zone(MonitorZones *mon) {
-    if (mon == nullptr || mon->zone_count == 0) {
-        return 0;
-    }
-    size_t best_zone = 0;
-    size_t min_count = MAX_STACK + 1;
-    for (size_t z_idx = 0; z_idx < mon->zone_count; z_idx++) {
-        prune_dead_windows(mon, z_idx, false);
-        if (mon->zones[z_idx].count < min_count) {
-            min_count = mon->zones[z_idx].count;
-            best_zone = z_idx;
-        }
-    }
-    return best_zone;
 }
 
 static MonitorZones *get_monitor_by_index_1based(int monitor_1based) {
@@ -3524,6 +4039,7 @@ static const ConfigRule *find_matching_rule(HWND hwnd, const WMStackConfig *cfg,
 
 void zones_arrange_existing_windows(HMONITOR target_hmon) {
     if (!config_get()->auto_arrange) {
+        settle_tiles();
         return;
     }
 
@@ -3560,6 +4076,14 @@ void zones_arrange_existing_windows(HMONITOR target_hmon) {
             }
         }
 
+        if (zones_layout_is_dynamic(mon->layout)) {
+            join_tiles(mon, hwnd);
+            if (st != nullptr) {
+                st->detached = false;
+            }
+            continue;
+        }
+
         // Pick the least-populated zone so empty zones fill first (top-to-bottom Z-order).
         // A rule's `layout` is not applied here: it would undo the layout being arranged.
         size_t best_zone = find_least_populated_zone(mon);
@@ -3589,6 +4113,7 @@ void zones_arrange_existing_windows(HMONITOR target_hmon) {
             stack_hide(hwnd);
         }
     }
+    settle_tiles();
     release_held_hides();
 
     if (orig_fg != nullptr && IsWindow(orig_fg) && IsWindowVisible(orig_fg)) {
@@ -3612,7 +4137,20 @@ static LayoutId apply_layout(MonitorZones *mon, LayoutId next_layout, bool keep_
 
     g_hide_held = true;
     size_t old_zone_count = mon->zone_count;
-    apply_layout_geometry(mon, next_layout);
+    if (zones_layout_is_dynamic(next_layout)) {
+        if (mon->layout != next_layout || old_zone_count == 0) {
+            bool selected_here = g_has_selection && g_selected_hmon == mon->handle;
+            HWND selected      = selected_here ? zones_get_selected_window() : nullptr;
+            gather_tiles(mon, next_layout);
+            size_t zone_idx = 0;
+            find_stack(mon, 1, selected, nullptr, &zone_idx);
+            g_selected_zone_idx = selected_here ? zone_idx : g_selected_zone_idx;
+        }
+        fit_tiles(mon);
+        old_zone_count = mon->zone_count;
+    } else {
+        apply_layout_geometry(mon, next_layout);
+    }
     size_t new_zone_count = mon->zone_count;
 
     // If the new layout has fewer zones (e.g. switching to Uniwindow), merge overflow
@@ -3700,6 +4238,7 @@ static LayoutId apply_layout(MonitorZones *mon, LayoutId next_layout, bool keep_
             }
         }
 
+        z->misplaced = false;
         resnap_active(mon, z_idx, keep_expanded);
     }
     release_held_hides();
@@ -3769,9 +4308,9 @@ bool zones_on_window_shown(HWND hwnd) {
     WindowState *returning = find_window_state(hwnd);
     if (returning != nullptr && returning->detached) {
         returning->detached = false;
-        const MonitorZones *last = remembered_monitor(returning);
+        MonitorZones *last = remembered_monitor(returning);
         if (last != nullptr) {
-            return zones_add_window(last->handle, returning->last_zone_idx, hwnd);
+            return tile_returning_window(last, hwnd);
         }
     }
 
@@ -3810,16 +4349,13 @@ bool zones_on_window_shown(HWND hwnd) {
         }
     }
 
-    size_t target_zone = 0;
-    if (rule != nullptr && rule->zone > 0) {
-        target_zone = (size_t)(rule->zone - 1);
-        if (target_zone >= mon->zone_count) {
-            target_zone = mon->zone_count - 1;
-        }
-    } else {
-        target_zone = find_least_populated_zone(mon);
+    if (rule == nullptr || rule->zone <= 0 || zones_layout_is_dynamic(mon->layout)) {
+        return tile_new_window(mon, hwnd);
     }
-
+    size_t target_zone = (size_t)(rule->zone - 1);
+    if (target_zone >= mon->zone_count) {
+        target_zone = mon->zone_count - 1;
+    }
     return zones_add_window(mon->handle, target_zone, hwnd);
 }
 
@@ -3861,6 +4397,7 @@ static void detach_window(HWND hwnd, size_t mon_idx, size_t zone_idx) {
         st->detached = true;
     }
     remove_window_from_all_zones_ex(hwnd, false);
+    settle_tiles();
 }
 
 bool zones_on_window_hidden(HWND hwnd) {
@@ -3959,6 +4496,7 @@ void zones_on_window_destroyed(HWND hwnd) {
     reconcile_desktop_windows(hwnd);
     hidden_untrack(hwnd);
     remove_window_state(hwnd);
+    settle_tiles();
 }
 
 constexpr ULONGLONG AWAY_SETTLE_MS = 500;
@@ -4086,9 +4624,9 @@ static void record_saved_override(const MonitorZones *mon, LayoutId layout, bool
                 g_saved_override_count--;
                 state_save_layouts();
             } else {
-                g_saved_overrides[i].zone_count = mon->zone_count;
-                for (size_t z = 0; z < mon->zone_count; z++) {
-                    g_saved_overrides[i].zones[z] = mon->zones[z].rect;
+                g_saved_overrides[i].zone_count = g_layouts[layout].zone_count;
+                for (size_t z = 0; z < g_layouts[layout].zone_count; z++) {
+                    g_saved_overrides[i].zones[z] = mon->layout_overrides[layout][z];
                 }
                 state_save_layouts();
             }
@@ -4101,17 +4639,23 @@ static void record_saved_override(const MonitorZones *mon, LayoutId layout, bool
         wcsncpy(entry->monitor_id, key, 255);
         entry->monitor_id[255] = L'\0';
         snprintf(entry->layout_name, sizeof(entry->layout_name), "%s", utf8_name);
-        entry->zone_count = mon->zone_count;
-        for (size_t z = 0; z < mon->zone_count; z++) {
-            entry->zones[z] = mon->zones[z].rect;
+        entry->zone_count = g_layouts[layout].zone_count;
+        for (size_t z = 0; z < entry->zone_count; z++) {
+            entry->zones[z] = mon->layout_overrides[layout][z];
         }
         state_save_layouts();
     }
 }
 
 static void remember_zone_sizes(MonitorZones *mon) {
+    if (mon->layout == LAYOUT_BSP) {
+        return; // Its zones only last as long as their windows
+    }
+    if (mon->layout == LAYOUT_MASTER_STACK) { // The other zones depend on the number of windows
+        tiles_main_stack(mon->layout_overrides[mon->layout], g_layouts[mon->layout].zone_count, mon->zones[0].rect.w);
+    }
     mon->has_overrides[mon->layout] = true;
-    for (size_t i = 0; i < mon->zone_count; i++) {
+    for (size_t i = 0; mon->layout != LAYOUT_MASTER_STACK && i < mon->zone_count; i++) {
         mon->layout_overrides[mon->layout][i] = mon->zones[i].rect;
     }
     if (config_get()->remember_layouts) {
@@ -4120,51 +4664,20 @@ static void remember_zone_sizes(MonitorZones *mon) {
 }
 
 bool zones_move_split(Zone *zones, size_t count, bool horizontal, double line, double delta, bool *changed) {
-    constexpr double EPS          = 1e-4;
-    constexpr double MIN_ZONE_DIM = 0.10;
-    if (line <= EPS || line >= 1.0 - EPS) {
-        return false; // The edge of the screen
-    }
-
-    bool has_before = false;
-    bool has_after  = false;
-    for (size_t i = 0; i < count; i++) {
-        double pos  = horizontal ? zones[i].x : zones[i].y;
-        double size = horizontal ? zones[i].w : zones[i].h;
-        double room = fmax(size - MIN_ZONE_DIM, 0.0);
-        if (fabs(pos + size - line) < EPS) {
-            has_before = true;
-            delta      = fmax(delta, -room);
-        } else if (fabs(pos - line) < EPS) {
-            has_after = true;
-            delta     = fmin(delta, room);
-        }
-    }
-    if (!has_before || !has_after || fabs(delta) < 1e-5) {
-        return false;
-    }
-
-    for (size_t i = 0; i < count; i++) {
-        double *pos  = horizontal ? &zones[i].x : &zones[i].y;
-        double *size = horizontal ? &zones[i].w : &zones[i].h;
-        if (fabs(*pos + *size - line) < EPS) {
-            *size += delta;
-            changed[i] = true;
-        } else if (fabs(*pos - line) < EPS) {
-            *pos  += delta;
-            *size -= delta;
-            changed[i] = true;
-        }
-    }
-    return true;
+    return tiles_move_line(zones, nullptr, count, horizontal, line, delta, changed);
 }
 
 static bool move_monitor_split(MonitorZones *mon, bool horizontal, double line, double delta, bool *changed) {
-    Zone rects[MAX_ZONES_PER_LAYOUT] = {};
+    Zone     rects[MAX_ZONES_PER_LAYOUT] = {};
+    TileSize mins[MAX_ZONES_PER_LAYOUT]  = {};
+    bool     dynamic = zones_layout_is_dynamic(mon->layout);
     for (size_t i = 0; i < mon->zone_count; i++) {
         rects[i] = mon->zones[i].rect;
     }
-    if (!zones_move_split(rects, mon->zone_count, horizontal, line, delta, changed)) {
+    if (dynamic) {
+        read_tiles(mon, nullptr, rects, mins);
+    }
+    if (!tiles_move_line(rects, dynamic ? mins : nullptr, mon->zone_count, horizontal, line, delta, changed)) {
         return false;
     }
     for (size_t i = 0; i < mon->zone_count; i++) {
@@ -4263,6 +4776,11 @@ bool zones_drag_edges(HWND hwnd, unsigned edges, RECT frame) {
 
 void zones_finish_edge_drag(HWND hwnd) {
     MonitorZones *mon = edge_drag_monitor(hwnd);
+    HMONITOR hmon     = nullptr;
+    size_t zone_idx   = 0;
+    if (mon == nullptr && hwnd == g_edge_drag.hwnd && zones_find_window(hwnd, &hmon, &zone_idx, nullptr)) {
+        resnap_active(zones_get_monitor(hmon), zone_idx, true); // Its zone got another number meanwhile
+    }
     if (mon != nullptr) {
         bool any = false;
         for (size_t i = 0; i < mon->zone_count; i++) {
@@ -4278,6 +4796,7 @@ void zones_finish_edge_drag(HWND hwnd) {
         }
     }
     g_edge_drag = (typeof(g_edge_drag)){};
+    settle_tiles();
 }
 
 bool zones_resize_zone(HMONITOR hmon, int dx, int dy, bool grow) {
@@ -4340,7 +4859,18 @@ void zones_reset_layout(HMONITOR hmon) {
         return;
     }
     mon->has_overrides[mon->layout] = false;
-    apply_layout_geometry(mon, mon->layout);
+    if (zones_layout_is_dynamic(mon->layout)) {
+        Zone     rects[MAX_ZONES_PER_LAYOUT] = {};
+        TileSize mins[MAX_ZONES_PER_LAYOUT]  = {};
+        read_tiles(mon, nullptr, rects, mins);
+        if (mon->layout == LAYOUT_MASTER_STACK) {
+            tiles_main_stack(rects, mon->zone_count, main_share(mon));
+        }
+        tiles_fit(rects, mins, mon->zone_count, tiles_aspect(mon), mon->layout == LAYOUT_BSP);
+        write_tiles(mon, rects);
+    } else {
+        apply_layout_geometry(mon, mon->layout);
+    }
 
     for (size_t i = 0; i < mon->zone_count; i++) {
         prune_dead_windows(mon, i, false);
@@ -4628,7 +5158,7 @@ const char *zones_send_to_monitor(HWND hwnd, HMONITOR hmon) {
         const MonitorZones *from = zones_get_monitor(at);
         return from != nullptr ? carry_window(hwnd, from, to) : "unknown monitor";
     }
-    zones_add_window(to->handle, find_least_populated_zone(to), hwnd);
+    tile_new_window(to, hwnd);
     return zones_find_window(hwnd, &at, nullptr, nullptr) && at == to->handle ? nullptr
                                                                               : "the window could not be placed there";
 }
@@ -4760,6 +5290,37 @@ static void prepare_workspace(MonitorZones *mon, size_t index) {
         layout = g_default_layout;
     }
     *w = (Workspace){ .used = true, .layout = layout, .zone_count = g_layouts[layout].zone_count };
+    if (zones_layout_is_dynamic(layout)) {
+        w->zone_count = 1;
+        w->rects[0]   = (Zone){ .w = 1.0, .h = 1.0 };
+    }
+}
+
+// Makes a zone for one more window in a dynamic layout that is not shown. What the windows need is looked
+// at when it is. Returns NO_ZONE if it has all the zones it can have.
+static size_t open_away_tile(MonitorZones *mon, size_t index) {
+    Workspace *w = &mon->workspaces[index];
+    if (w->zone_count >= MAX_ZONES_PER_LAYOUT) {
+        return NO_ZONE;
+    }
+    size_t at = 0;
+    for (size_t i = 1; i < w->zone_count; i++) {
+        at = w->rects[i].w * w->rects[i].h > w->rects[at].w * w->rects[at].h + TILE_EPS ? i : at;
+    }
+    if (w->layout == LAYOUT_MASTER_STACK) {
+        at = w->zone_count - 1;
+        tiles_main_stack(w->rects, w->zone_count + 1, main_share(mon));
+    } else {
+        tiles_split(w->rects, w->zone_count, at, w->rects[at].w * tiles_aspect(mon) >= w->rects[at].h, true, 0.5);
+    }
+    w->zone_count++;
+    for (size_t i = 0; i < g_away_count; i++) {
+        AwayWindow *a = &g_away[i];
+        if (!a->parked && a->workspace == index && a->zone != NO_ZONE && a->zone > at && is_away_from(a, mon)) {
+            a->zone++;
+        }
+    }
+    return at + 1;
 }
 
 // Shows a workspace and gives `focus`, one of its windows, the focus. With nullptr that is the one that
@@ -4780,6 +5341,9 @@ static void switch_workspace(MonitorZones *mon, size_t index, HWND focus) {
     from->used       = true;
     from->layout     = mon->layout;
     from->zone_count = mon->zone_count;
+    for (size_t z_idx = 0; z_idx < MAX_ZONES_PER_LAYOUT; z_idx++) {
+        from->rects[z_idx] = mon->zones[z_idx].rect;
+    }
     if (g_has_selection && g_selected_hmon == mon->handle) {
         from->selected_zone = g_selected_zone_idx;
     }
@@ -4832,9 +5396,10 @@ static void switch_workspace(MonitorZones *mon, size_t index, HWND focus) {
 
     mon->last_workspace = leaving;
     mon->workspace      = index;
+    mon->layout         = to->layout;
     mon->zone_count     = to->zone_count;
     for (size_t z_idx = 0; z_idx < MAX_ZONES_PER_LAYOUT; z_idx++) {
-        stacks[z_idx].rect = mon->zones[z_idx].rect;
+        stacks[z_idx].rect = to->rects[z_idx];
         mon->zones[z_idx]  = stacks[z_idx];
     }
     apply_layout(mon, to->layout, true);
@@ -4934,7 +5499,7 @@ const char *zones_send_to_workspace(HWND hwnd, size_t index) {
             forget_away(group[i]);
         }
         if (tiled) {
-            zones_add_window(mon->handle, find_least_populated_zone(mon), hwnd);
+            tile_new_window(mon, hwnd);
         }
         for (size_t i = 0; i < group_count; i++) {
             if (!IsWindowVisible(group[i])) {
@@ -4963,6 +5528,14 @@ const char *zones_send_to_workspace(HWND hwnd, size_t index) {
         if (counts[target] >= MAX_STACK) {
             return "that workspace is full";
         }
+        if (counts[target] > 0 && zones_layout_is_dynamic(mon->workspaces[index].layout)) {
+            size_t opened   = open_away_tile(mon, index);
+            WindowState *st = find_window_state(hwnd);
+            target          = opened != NO_ZONE ? opened : target;
+            if (st != nullptr) {
+                st->crowded = opened == NO_ZONE;
+            }
+        }
         for (size_t i = 0; i < g_away_count; i++) {
             if (!g_away[i].parked && g_away[i].workspace == index && g_away[i].zone == target &&
                 is_away_from(&g_away[i], mon)) {
@@ -4975,6 +5548,7 @@ const char *zones_send_to_workspace(HWND hwnd, size_t index) {
     bool had_focus = fg != nullptr && (GetAncestor(fg, GA_ROOT) == hwnd || is_owned_by(fg, hwnd));
     if (away == nullptr && tiled) {
         remove_window_from_all_zones_ex(hwnd, false);
+        settle_tiles();
     }
     for (size_t i = 0; i < group_count; i++) {
         forget_away(group[i]);

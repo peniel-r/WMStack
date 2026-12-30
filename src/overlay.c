@@ -51,6 +51,8 @@ static HMONITOR  g_cached_hmon   = nullptr;
 static LayoutId  g_cached_layout = LAYOUT_SPLIT_50_50;
 static int       g_cached_hover  = -2;
 static RECT      g_cached_work   = {};
+static size_t    g_cached_count  = 0;
+static Zone      g_cached_zones[MAX_ZONES_PER_LAYOUT] = {};
 
 static HDC       g_mem_dc        = nullptr;
 static HBITMAP   g_dib_bmp       = nullptr;
@@ -1048,13 +1050,10 @@ static void on_sync_tick(void) {
     sync_border_with_foreground();
 }
 
-static void sync_border_with_foreground(void) {
-    ipc_notify_change();
+static void follow_foreground(void) {
     if (!hooks_sync_virtual_desktop()) {
         return;
     }
-    hooks_begin_work(); // An app that maximized itself gets its title bar back
-    hooks_end_work();
     HWND fg = get_foreground_root();
 
     if (fg == g_last_observed_fg) {
@@ -1078,6 +1077,13 @@ static void sync_border_with_foreground(void) {
         zones_on_window_foreground(fg);
     }
     overlay_on_focus_changed(fg);
+}
+
+static void sync_border_with_foreground(void) {
+    ipc_notify_change();
+    hooks_begin_work();
+    follow_foreground();
+    hooks_end_work(); // An app that maximized itself gets its title bar back
 }
 
 void overlay_request_sync(void) {
@@ -1289,11 +1295,13 @@ static LRESULT CALLBACK badge_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARA
             HWND     target   = badge_tab_at((short)LOWORD(lparam));
             HMONITOR hmon     = nullptr;
             size_t   zone_idx = 0;
+            hooks_begin_work();
             if (hooks_sync_virtual_desktop() && target != nullptr && zones_activate_window(target) &&
                 zones_find_window(target, &hmon, &zone_idx, nullptr)) {
                 overlay_reveal_selection_border();
                 overlay_show_stack_indicator(hmon, zone_idx);
             }
+            hooks_end_work();
             return 0;
         }
 
@@ -1466,6 +1474,16 @@ bool overlay_is_visible(void) {
     return g_visible;
 }
 
+// Dynamic layouts change their zones without becoming another layout
+static bool zones_are_cached(const MonitorZones *mon) {
+    bool same = g_cached_count == mon->zone_count;
+    for (size_t i = 0; same && i < mon->zone_count; i++) {
+        const Zone *a = &g_cached_zones[i], *b = &mon->zones[i].rect;
+        same = a->x == b->x && a->y == b->y && a->w == b->w && a->h == b->h;
+    }
+    return same;
+}
+
 void overlay_show_zones(HMONITOR hmon, int hovered_zone_idx) {
     if (!hooks_sync_virtual_desktop() || g_overlay_hwnd == nullptr || hmon == nullptr) {
         return;
@@ -1481,7 +1499,8 @@ void overlay_show_zones(HMONITOR hmon, int hovered_zone_idx) {
         return;
     }
 
-    if (g_visible &&
+    bool same_zones = zones_are_cached(mon);
+    if (g_visible && same_zones &&
         g_cached_hmon == hmon &&
         g_cached_layout == mon->layout &&
         g_cached_hover == hovered_zone_idx &&
@@ -1496,7 +1515,7 @@ void overlay_show_zones(HMONITOR hmon, int hovered_zone_idx) {
 
     // Anything but a plain change of the hovered zone needs a full repaint
     int  old_hover  = g_cached_hover;
-    bool hover_only = g_visible && g_dib_pixels != nullptr && old_hover >= -1 &&
+    bool hover_only = g_visible && same_zones && g_dib_pixels != nullptr && old_hover >= -1 &&
                       g_cached_hmon == hmon && g_cached_layout == mon->layout &&
                       EqualRect(&g_cached_work, &mon->work_area);
 
@@ -1504,6 +1523,10 @@ void overlay_show_zones(HMONITOR hmon, int hovered_zone_idx) {
     g_cached_layout = mon->layout;
     g_cached_hover  = hovered_zone_idx;
     g_cached_work   = mon->work_area;
+    g_cached_count  = mon->zone_count;
+    for (size_t i = 0; i < mon->zone_count; i++) {
+        g_cached_zones[i] = mon->zones[i].rect;
+    }
 
     if (hover_only) {
         update_hovered_card(mon, old_hover, hovered_zone_idx);

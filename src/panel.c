@@ -290,21 +290,25 @@ static void choose(size_t index) {
     size_t   zone_idx = 0;
     if (g_panel.kind == PANEL_LAYOUTS) {
         destroy_panel(true);
+        hooks_begin_work();
         if (hooks_sync_virtual_desktop()) {
             zones_set_layout(hmon, (LayoutId)index);
             overlay_reveal_selection_border();
             overlay_flash_layout(hmon);
         }
+        hooks_end_work();
         return;
     }
     // Activate first: only the process with the focus may pass it on
     HWND target    = g_panel.windows[index];
+    hooks_begin_work();
     bool activated = hooks_sync_virtual_desktop() && zones_activate_window(target);
     destroy_panel(!activated);
     if (activated && zones_find_window(target, &hmon, &zone_idx, nullptr)) {
         overlay_reveal_selection_border();
         overlay_show_stack_indicator(hmon, zone_idx);
     }
+    hooks_end_work();
 }
 
 // Windows 11 draws the edge over the picture, Windows 10 leaves it to paint()

@@ -3,6 +3,7 @@
 //
 //   live_app <wmstack.exe> recovery
 //   live_app <wmstack.exe> displays     Turns one monitor off for a few seconds and moves the mouse
+//   live_app <wmstack.exe> tiling       Moves the mouse
 //
 // WMStack runs with its own config and %APPDATA% and only tiles the windows of this test.
 #include "../src/ipc.h"
@@ -16,6 +17,7 @@
 
 static const wchar_t *OWNER_CLASS = L"WMStackLiveTestOwner";
 constexpr UINT  WM_TEST_HANG = WM_APP + 1; // wparam: milliseconds without answering messages
+constexpr UINT  WM_TEST_LEAST = WM_APP + 2; // wparam: smallest width that the windows allow from now on
 constexpr DWORD HANG_MS      = 9000;
 constexpr size_t MAX_OWNERS  = 8;
 
@@ -108,6 +110,15 @@ static void settle(DWORD ms) {
 static LRESULT CALLBACK owner_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
     if (msg == WM_TEST_HANG) {
         Sleep((DWORD)wparam);
+        return 0;
+    }
+    static LONG least = 0;
+    if (msg == WM_TEST_LEAST) {
+        least = (LONG)wparam;
+        return 0;
+    }
+    if (msg == WM_GETMINMAXINFO && least > 0) {
+        ((MINMAXINFO *)lparam)->ptMinTrackSize.x = least;
         return 0;
     }
     if (msg == WM_DPICHANGED) { // As Windows asks of every per-monitor DPI aware app
@@ -878,6 +889,112 @@ static void test_displays(void) {
     stop_owners();
 }
 
+// ---------------------------------------------------------------- Dynamic layouts
+
+static bool fills(HWND hwnd, const Screen *m, double x, double y, double w, double h) {
+    RECT   rc = {};
+    double all_w = m->work.right - m->work.left, all_h = m->work.bottom - m->work.top;
+    return IsWindowVisible(hwnd) &&
+           SUCCEEDED(DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, &rc, sizeof(rc))) &&
+           fabs(rc.left - m->work.left - all_w * x) <= 2.0 && fabs(rc.right - m->work.left - all_w * (x + w)) <= 2.0 &&
+           fabs(rc.top - m->work.top - all_h * y) <= 2.0 && fabs(rc.bottom - m->work.top - all_h * (y + h)) <= 2.0;
+}
+
+static bool check_fill(HWND hwnd, const Screen *m, double x, double y, double w, double h, const char *what) {
+    bool ok = report(WAIT(fills(hwnd, m, x, y, w, h)), what);
+    if (!ok) {
+        show_misfit(hwnd, m);
+    }
+    return ok;
+}
+
+static void drag_edge(LONG x, LONG y, LONG to_x) {
+    move_mouse(x, y);
+    settle(80);
+    button(true);
+    settle(80);
+    for (int i = 1; i <= 20; i++) {
+        move_mouse(x + (to_x - x) * i / 20, y);
+        settle(15);
+    }
+    settle(100);
+    button(false);
+    settle(200);
+}
+
+static void test_dynamic_on(const Screen *m, const char *name) {
+    printf("INFO %s at %u DPI\n", m->device, m->dpi);
+    Owner *o = start_owner(name, 1, m->work.left + 100, m->work.top + 100);
+    HWND   a = o->hwnd[0];
+    REQUIRE(WAIT(fits_any(a, m)) && focus(a) && command("layout", "bsp"));
+    check_fill(a, m, 0, 0, 1, 1, "bsp: one window has the whole monitor");
+    char more[32] = {};
+    snprintf(more, sizeof(more), "%s-more", name);
+    Owner *two = start_owner(more, 2, m->work.left + 200, m->work.top + 200);
+    HWND   b = two->hwnd[0], c = two->hwnd[1];
+    check_fill(a, m, 0, 0, 0.5, 1, "a second one gets half of it");
+    check_fill(b, m, 0.5, 0, 0.5, 0.5, "a third one half of the second");
+    check_fill(c, m, 0.5, 0.5, 0.5, 0.5, "and fits as well");
+
+    PostMessageW(b, WM_SYSCOMMAND, SC_MINIMIZE, 0);
+    check_fill(c, m, 0.5, 0, 0.5, 1, "the neighbor fills the space of a minimized window");
+    PostMessageW(b, WM_SYSCOMMAND, SC_RESTORE, 0);
+    check_fill(b, m, 0.5, 0, 0.5, 0.5, "which returns to its place");
+    check_fill(c, m, 0.5, 0.5, 0.5, 0.5, "and the neighbor makes room again");
+    PostMessageW(b, WM_CLOSE, 0, 0);
+    check_fill(c, m, 0.5, 0, 0.5, 1, "the neighbor fills the space of a closed window");
+
+    REQUIRE(focus(a));
+    LONG w = m->work.right - m->work.left, middle = (m->work.top + m->work.bottom) / 2;
+    LONG edge = frame_of(a).right;
+    LONG grip = edge - 2; // Where it can be grabbed depends on the scaling
+    while (grip < edge + 12 && SendMessageW(a, WM_NCHITTEST, 0, MAKELPARAM(grip, middle)) != HTRIGHT) {
+        grip++;
+    }
+    drag_edge(grip, middle, grip + w / 5);
+    report(WAIT(labs(frame_of(a).right - edge - w / 5) <= 12 && labs(frame_of(c).left - frame_of(a).right) <= 3),
+           "dragging an edge resizes both windows");
+    double at = (double)(frame_of(a).right - m->work.left) / w;
+    modifier_drag(a, (POINT){ m->work.left + w * 9 / 10, middle });
+    check_fill(a, m, at, 0, 1 - at, 1, "a window dropped on another one takes its place");
+    check_fill(c, m, 0, 0, at, 1, "and the other one goes where it was");
+
+    REQUIRE(focus(c) && command("layout", "master_stack"));
+    report(WAIT((fills(a, m, 0, 0, 0.6, 1) && fills(c, m, 0.6, 0, 0.4, 1)) ||
+                (fills(c, m, 0, 0, 0.6, 1) && fills(a, m, 0.6, 0, 0.4, 1))), "master-stack: a main window and one beside it");
+    HWND side = frame_of(a).left > frame_of(c).left ? a : c, front = side == a ? c : a;
+    SendMessageW(side, WM_TEST_LEAST, (WPARAM)(w * 6 / 10), 0);
+    settle(1200); // The last answer is used for a second
+    PostMessageW(front, WM_SYSCOMMAND, SC_MINIMIZE, 0);
+    check_fill(side, m, 0, 0, 1, 1, "the last window has the whole monitor");
+    PostMessageW(front, WM_SYSCOMMAND, SC_RESTORE, 0);
+    report(WAIT(frame_of(side).right >= m->work.right - 2 && frame_of(side).right <= m->work.right + 2 &&
+                labs(frame_of(front).right - frame_of(side).left) <= 3 && frame_of(front).right - frame_of(front).left > w / 4),
+           "the minimum size of a window is respected, without overlap");
+    SendMessageW(side, WM_TEST_LEAST, 0, 0);
+    command("layout", "split_50_50");
+    report(WAIT(fits_any(a, m) && fits_any(c, m)), "and back to a fixed layout");
+    stop_owners();
+    settle(300);
+}
+
+static void test_dynamic(void) {
+    start_app();
+    REQUIRE(WAIT(answers()));
+    Screen p = {}, s = {};
+    bool two = find_screens(&p, &s);
+    if (!two) {
+        p = get_screens().at[0];
+    }
+    test_dynamic_on(&p, "p");
+    if (two) {
+        test_dynamic_on(&s, "s");
+    } else {
+        puts("SKIP the second monitor: there is only one");
+    }
+    report(command("quit", "") && app_exited(5000), "WMStack quits");
+}
+
 // ----------------------------------------------------------------
 
 static void cleanup(void) {
@@ -930,8 +1047,9 @@ int main(int argc, char *argv[]) {
     if (argc == 6 && strcmp(argv[1], "owner") == 0) {
         return owner_main(argv);
     }
-    if (argc != 3 || (strcmp(argv[2], "recovery") != 0 && strcmp(argv[2], "displays") != 0)) {
-        fputs("Usage: live_app <wmstack.exe> recovery|displays\n", stderr);
+    if (argc != 3 || (strcmp(argv[2], "recovery") != 0 && strcmp(argv[2], "displays") != 0 &&
+                      strcmp(argv[2], "tiling") != 0)) {
+        fputs("Usage: live_app <wmstack.exe> recovery|displays|tiling\n", stderr);
         return 2;
     }
     if (wmstack_running()) {
@@ -945,6 +1063,8 @@ int main(int argc, char *argv[]) {
         test_crash();
         test_killed_with_hung_app();
         test_workspaces_recover();
+    } else if (strcmp(argv[2], "tiling") == 0) {
+        test_dynamic();
     } else {
         test_displays();
     }

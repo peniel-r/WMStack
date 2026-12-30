@@ -357,7 +357,9 @@ static void reload_config_live_ex(bool from_watcher) {
     }
     config_set_current(&next_cfg);
     config_watcher_sync(&next_cfg);
+    hooks_begin_work();
     zones_apply_config(&next_cfg, false);
+    hooks_end_work();
     if (!next_cfg.virtual_desktops) {
         desktops_shutdown();
     }
@@ -389,10 +391,12 @@ static void on_layout_saved(HMONITOR hmon, const wchar_t *name) {
     reload_config_live_ex(true);
     char utf8[256] = {};
     WideCharToMultiByte(CP_UTF8, 0, name, -1, utf8, sizeof(utf8) - 1, nullptr, nullptr);
+    hooks_begin_work();
     if (hooks_sync_virtual_desktop() && zones_set_layout_by_name(hmon, utf8)) {
         overlay_reveal_selection_border();
         overlay_flash_layout(hmon);
     }
+    hooks_end_work();
 }
 
 static void show_workspace(HMONITOR hmon, size_t index) {
@@ -504,7 +508,7 @@ static void handle_hotkey(WPARAM action_id) {
             bool stacked  = zones_add_window(hmon, idx, active);
             overlay_update_selection_border();
             if (stacked) {
-                overlay_show_stack_indicator(hmon, idx);
+                overlay_show_stack_indicator_for_selected(); // Its zone may have got another number
             }
             break;
         }

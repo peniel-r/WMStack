@@ -19,7 +19,7 @@
 constexpr size_t MAX_MONITORS         = 16;
 constexpr size_t MAX_ZONES_PER_LAYOUT = 8;
 constexpr size_t MAX_STACK            = 32;
-constexpr size_t MAX_LAYOUTS          = 16;
+constexpr size_t MAX_LAYOUTS          = 18;
 constexpr size_t MAX_WORKSPACES       = CONFIG_MAX_WORKSPACES;
 constexpr LONG   UNIWINDOW_PADDING_PX = 20;
 
@@ -29,7 +29,9 @@ typedef enum LayoutId : int {
     LAYOUT_MAIN_60_40_STACK = 2,
     LAYOUT_GRID_2X2         = 3,
     LAYOUT_UNIWINDOW        = 4,
-    LAYOUT_BUILTIN_COUNT    = 5
+    LAYOUT_MASTER_STACK     = 5,
+    LAYOUT_BSP              = 6,
+    LAYOUT_BUILTIN_COUNT    = 7
 } LayoutId;
 
 typedef struct {
@@ -45,6 +47,7 @@ typedef struct {
     HWND   windows[MAX_STACK];
     size_t count;
     size_t active_idx;
+    bool   misplaced; // Dynamic layouts: the zone has changed since its window was placed
 } ZoneStack;
 
 // What a monitor remembers of a workspace while another one is shown. The windows are kept separately.
@@ -54,6 +57,7 @@ typedef struct {
     size_t   zone_count;
     size_t   selected_zone;
     HWND     focused;
+    Zone     rects[MAX_ZONES_PER_LAYOUT]; // For dynamic layouts, which have no fixed zones
 } Workspace;
 
 typedef struct {
@@ -99,6 +103,7 @@ size_t zones_get_layout_count(void);
 size_t zones_get_layout_zones(LayoutId layout, Zone out[MAX_ZONES_PER_LAYOUT]); // As defined, without resizing
 
 const wchar_t *zones_layout_name(LayoutId layout);
+bool zones_layout_is_dynamic(LayoutId layout); // Its zones, and their numbers, change with the windows
 LayoutId zones_get_layout(HMONITOR hmon);
 LayoutId zones_set_layout(HMONITOR hmon, LayoutId layout);
 RECT zones_compute_pixel_rect(RECT work_area, Zone zone);
@@ -138,7 +143,7 @@ const char *zones_minimize_window(HWND hwnd);
 const char *zones_toggle_maximize(HWND hwnd);
 const char *zones_toggle_always_on_top(HWND hwnd); // Undone when WMStack quits
 const char *zones_toggle_title_bar(HWND hwnd);     // Hidden only while the window is tiled
-const char *zones_send_to_monitor(HWND hwnd, HMONITOR hmon); // Tiled windows go to its emptiest zone
+const char *zones_send_to_monitor(HWND hwnd, HMONITOR hmon); // Tiled windows go to where there is most room
 HMONITOR    zones_neighbor_monitor(HMONITOR hmon, int delta); // The next (1) or previous (-1) one, by number
 
 // Workspaces: each monitor has its own, numbered from 0 here and from 1 for the user. Tiled and floating

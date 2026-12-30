@@ -335,6 +335,8 @@ static void yasb_layout_short_name(LayoutId layout, const char *full_utf8, bool 
         case LAYOUT_MAIN_60_40_STACK: base = "60/40";      break;
         case LAYOUT_GRID_2X2:         base = "2\xc3\x97" "2"; break;
         case LAYOUT_UNIWINDOW:        base = "Uni";        break;
+        case LAYOUT_MASTER_STACK:     base = "Master";     break;
+        case LAYOUT_BSP:              base = "BSP";        break;
         default:                      break;
     }
     char short_buf[64] = {};
@@ -649,6 +651,9 @@ static const char *snap_window(HWND hwnd, HMONITOR hmon, int zone, bool *moved) 
     zones_add_window(wanted.hmon, wanted.zone, hwnd);
     Place after = place_of(hwnd);
     *moved = !same_place(before, after);
+    if (after.tiled && after.hmon == wanted.hmon && zones_layout_is_dynamic(mon->layout)) {
+        return nullptr; // Closing the zone it left may have changed the number
+    }
     return same_place(after, wanted) ? nullptr
          : after.tiled               ? "the window could not be placed there"
                                      : not_tiled_reason(hwnd);

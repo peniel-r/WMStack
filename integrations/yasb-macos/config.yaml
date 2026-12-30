@@ -162,6 +162,8 @@ widgets:
         - { title: "Layout · 60/40 Main + Stack", command: "wmstackc.exe layout main_60_40", show_window: false }
         - { title: "Layout · 2×2 Grid", command: "wmstackc.exe layout grid_2x2", show_window: false }
         - { title: "Layout · Uniwindow", command: "wmstackc.exe layout uniwindow", show_window: false }
+        - { title: "Layout · Master-Stack", command: "wmstackc.exe layout master_stack", show_window: false }
+        - { title: "Layout · BSP", command: "wmstackc.exe layout bsp", show_window: false }
         - { separator: true }
         - { title: "Toggle Float Window", command: "wmstackc.exe float", show_window: false }
         - { title: "Toggle Fullscreen", command: "wmstackc.exe fullscreen", show_window: false }

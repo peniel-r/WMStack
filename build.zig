@@ -149,7 +149,46 @@ pub fn build(b: *std.Build) !void {
         look_test.root_module.linkSystemLibrary(name, .{});
     }
     compile_step.dependOn(&look_test.step);
-    b.step("test-look", "Check springs, durations and readable colors; opens no windows").dependOn(&b.addRunArtifact(look_test).step);
+    const look_step = b.step("test-look", "Check springs, durations, readable colors and dynamic layouts; opens no windows");
+    look_step.dependOn(&b.addRunArtifact(look_test).step);
+
+    const tiles_test = b.addExecutable(.{
+        .name = "tiles",
+        .root_module = b.createModule(.{
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+            .sanitize_c = if (sanitize) .full else .off,
+        }),
+    });
+    tiles_test.subsystem = .console;
+    tiles_test.root_module.addCSourceFile(.{
+        .file = b.path("tests/tiles.c"),
+        .flags = &.{ "-std=c23", "-Wall", "-Wextra", "-pedantic" },
+    });
+    compile_step.dependOn(&tiles_test.step);
+    look_step.dependOn(&b.addRunArtifact(tiles_test).step);
+
+    // Its windows are on a desktop that is never shown
+    const dynamic_test = b.addExecutable(.{
+        .name = "dynamic_layouts",
+        .root_module = b.createModule(.{
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+            .sanitize_c = if (sanitize) .full else .off,
+        }),
+    });
+    dynamic_test.subsystem = .console;
+    dynamic_test.root_module.addCSourceFiles(.{
+        .files = &.{ "tests/dynamic_layouts.c", "src/desktops.c", "src/motion.c" },
+        .flags = &.{ "-std=c23", "-Wall", "-Wextra", "-pedantic" },
+    });
+    for ([_][]const u8{ "user32", "gdi32", "dwmapi", "shell32", "advapi32", "ole32", "uuid", "shcore" }) |name| {
+        dynamic_test.root_module.linkSystemLibrary(name, .{});
+    }
+    compile_step.dependOn(&dynamic_test.step);
+    b.step("test-dynamic", "Check dynamic layouts with windows on an invisible desktop").dependOn(&b.addRunArtifact(dynamic_test).step);
 
     const feature_tests = [_]struct {
         name: []const u8,
@@ -226,6 +265,7 @@ pub fn build(b: *std.Build) !void {
     for ([_][2][]const u8{
         .{ "recovery", "Kill and crash the real wmstack.exe and check that its windows come back" },
         .{ "displays", "Move windows between monitors and turn one off for a few seconds" },
+        .{ "tiling", "Open, close, resize and swap windows in dynamic layouts" },
     }) |live| {
         const live_run = b.addRunArtifact(live_test);
         live_run.addArtifactArg(exe);
