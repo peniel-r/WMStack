@@ -24,7 +24,7 @@
 #include "zones.h"
 
 #ifndef WMSTACK_VERSION
-#define WMSTACK_VERSION "0.1.2"
+#define WMSTACK_VERSION "0.3.0"
 #endif
 
 static DWORD   g_main_thread_id         = 0;
