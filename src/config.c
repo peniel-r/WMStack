@@ -63,6 +63,9 @@ static const char *DEFAULT_TOML_TEMPLATE =
     "# Alt+Tab and on the taskbar\n"
     "stacked_windows = \"hidden\"\n"
     "\n"
+    "# Hide the title bars of tiled windows. Apps that draw their own title bar keep it\n"
+    "hide_title_bars = false\n"
+    "\n"
     "# Focus the window under the mouse (and select its zone) after resting on it this long\n"
     "focus_follows_mouse = false\n"
     "focus_follows_mouse_delay_ms = 150\n"
@@ -136,6 +139,7 @@ static const char *DEFAULT_TOML_TEMPLATE =
     "minimize_window      = \"none\"\n"
     "toggle_maximize      = \"none\"\n"
     "toggle_always_on_top = \"none\"\n"
+    "toggle_title_bar     = \"none\"\n"
     "send_to_next_monitor = \"none\"\n"
     "send_to_prev_monitor = \"none\"\n"
     "\n"
@@ -177,7 +181,8 @@ static const char *DEFAULT_TOML_TEMPLATE =
     "# zone    = 1               # 1-based zone index, optional\n"
     "# monitor = 1               # 1-based monitor index, optional\n"
     "# layout  = \"main_60_40\"    # switch that monitor to this layout first, optional\n"
-    "# float   = false           # true = never tile, optional\n";
+    "# float   = false           # true = never tile, optional\n"
+    "# hide_title_bar = true     # while tiled; overrides hide_title_bars for this app, optional\n";
 
 static void set_error(char *buf, size_t cap, const char *msg) {
     if (buf == nullptr || cap == 0) {
@@ -644,6 +649,11 @@ static void parse_general_section(toml_datum_t root, WMStackConfig *cfg) {
         cfg->resize_step = d.u.fp64;
     }
 
+    d = toml_seek(root, "general.hide_title_bars");
+    if (d.type == TOML_BOOLEAN) {
+        cfg->hide_title_bars = d.u.boolean;
+    }
+
     d = toml_seek(root, "general.focus_follows_mouse");
     if (d.type == TOML_BOOLEAN) {
         cfg->focus_follows_mouse = d.u.boolean;
@@ -938,6 +948,7 @@ static const KeybindingEntry g_keybinding_map[] = {
     { "keybindings.minimize_window",      ACTION_MINIMIZE_WINDOW      },
     { "keybindings.toggle_maximize",      ACTION_TOGGLE_MAXIMIZE      },
     { "keybindings.toggle_always_on_top", ACTION_TOGGLE_ALWAYS_ON_TOP },
+    { "keybindings.toggle_title_bar",     ACTION_TOGGLE_TITLE_BAR     },
     { "keybindings.send_to_next_monitor", ACTION_SEND_TO_NEXT_MONITOR },
     { "keybindings.send_to_prev_monitor", ACTION_SEND_TO_PREV_MONITOR },
 };
@@ -1136,6 +1147,7 @@ static const KnownKey g_known_keys[] = {
     { "general.drag_modifier",                KEY_CHOICE, 0, 0, "shift|ctrl|control|alt|menu" },
     { "general.drag_without_modifier",        KEY_CHOICE, 0, 0, "snap_back|float|ignore" },
     { "general.stacked_windows",              KEY_CHOICE, 0, 0, "hidden|behind" },
+    { "general.hide_title_bars",              KEY_BOOL,   0, 0, nullptr },
     { "spacing.zone_gap_px",                  KEY_INT,    0, 200, nullptr },
     { "spacing.edge_padding",                 KEY_PADDING, 0, 0, nullptr },
     { "selection_border.enabled",             KEY_BOOL,   0, 0, nullptr },
@@ -1270,7 +1282,7 @@ static void check_config(toml_datum_t root, WMStackConfig *cfg) {
             }
             for (int32_t e = 0; e < value.u.arr.size; e++) {
                 toml_datum_t entry = value.u.arr.elem[e];
-                check_fields(cfg, name, entry, layouts ? "name|zones" : "process|class|title|zone|monitor|layout|float");
+                check_fields(cfg, name, entry, layouts ? "name|zones" : "process|class|title|zone|monitor|layout|float|hide_title_bar");
                 toml_datum_t zones = layouts ? toml_get(entry, "zones") : (toml_datum_t){};
                 for (int32_t z = 0; zones.type == TOML_ARRAY && z < zones.u.arr.size; z++) {
                     check_fields(cfg, "zones", zones.u.arr.elem[z], "x|y|w|h|padding_px");
@@ -1426,6 +1438,12 @@ static void parse_rules_section(toml_datum_t root, WMStackConfig *cfg) {
         if (float_d.type == TOML_BOOLEAN) {
             rule.float_window = float_d.u.boolean;
             rule.has_float    = true;
+        }
+
+        toml_datum_t bar_d = toml_get(entry, "hide_title_bar");
+        if (bar_d.type == TOML_BOOLEAN) {
+            rule.hide_title_bar     = bar_d.u.boolean;
+            rule.has_hide_title_bar = true;
         }
 
         cfg->rules[cfg->rule_count++] = rule;

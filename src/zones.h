@@ -123,6 +123,7 @@ const char *zones_close_window(HWND hwnd);
 const char *zones_minimize_window(HWND hwnd);
 const char *zones_toggle_maximize(HWND hwnd);
 const char *zones_toggle_always_on_top(HWND hwnd); // Undone when WMStack quits
+const char *zones_toggle_title_bar(HWND hwnd);     // Hidden only while the window is tiled
 const char *zones_send_to_monitor(HWND hwnd, HMONITOR hmon); // Tiled windows go to its emptiest zone
 HMONITOR    zones_neighbor_monitor(HMONITOR hmon, int delta); // The next (1) or previous (-1) one, by number
 
@@ -133,11 +134,15 @@ typedef struct {
     bool     tiled;
     bool     floating;
     bool     fullscreen;
+    bool     title_bar_hidden;
 } WindowInfo;
 
 // The app windows on the current desktop, including those hidden in stacks, from top to bottom
 size_t zones_list_windows(WindowInfo *out, size_t cap);
 bool   zones_get_process_name(HWND hwnd, wchar_t *out_name, size_t out_cap); // Such as notepad.exe
+
+// Hides and shows title bars after windows were tiled, floated or maximized. Returns true if any changed.
+bool zones_sync_title_bars(void);
 
 bool zones_get_selected_zone(HMONITOR *out_hmon, size_t *out_zone_idx, RECT *out_rect);
 HWND zones_get_selected_window(void);

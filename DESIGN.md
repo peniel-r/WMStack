@@ -15,7 +15,7 @@ These win over all rules below.
 - **W5 Cost.** What does not move costs nothing: no timer and no frames once everything rests. Do not load a GPU driver only for looks.
 - **W6 Scaling.** Calculate in device-independent pixels for each monitor, then round lines and edges to whole physical pixels.
 - **W7 Fallback.** The plain version is complete. Effects are added to it and may be missing, for example rounded corners on Windows 10.
-- **W8 Windows' own parts.** Menus, message boxes and title bars stay those of Windows.
+- **W8 Windows' own parts.** Menus, message boxes and title bars stay those of Windows. The one exception: `hide_title_bars`, `hide_title_bar` and `toggle_title_bar` hide the title bars of tiled windows. That is off until the user asks for it, and WMStack never draws a title bar of its own instead.
 
 ## Surfaces
 

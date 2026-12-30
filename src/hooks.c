@@ -857,9 +857,12 @@ void hooks_begin_work(void) {
 
 void hooks_end_work(void) {
     // Still busy meanwhile, so what these lead to is added to the end of the list
-    for (size_t i = 0; g_busy == 1 && i < g_deferred_count; i++) {
-        handle_window_event(g_deferred[i].event, g_deferred[i].hwnd);
-    }
+    size_t i = 0;
+    do {
+        for (; g_busy == 1 && i < g_deferred_count; i++) {
+            handle_window_event(g_deferred[i].event, g_deferred[i].hwnd);
+        }
+    } while (g_busy == 1 && zones_sync_title_bars());
     if (--g_busy == 0) {
         g_deferred_count = 0;
     }

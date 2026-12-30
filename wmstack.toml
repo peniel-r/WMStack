@@ -60,6 +60,11 @@ drag_without_modifier = "snap_back"
 #            window, or around one that refuses to fill its zone
 stacked_windows = "hidden"
 
+# Hide the title bars of tiled windows; a thin strip stays at the top. A window gets its title bar
+# back when it floats or is maximized, and when WMStack quits. Apps that draw their own title bar,
+# such as browsers and File Explorer, keep it. For single apps, use hide_title_bar in [[rules]].
+hide_title_bars = false
+
 # Focus the window under the mouse, without raising it, and select its zone.
 # Applies to every window, including floating and excluded ones.
 focus_follows_mouse = false
@@ -149,6 +154,7 @@ close_window         = "none"
 minimize_window      = "none"
 toggle_maximize      = "none"      # A tiled window goes back to its zone
 toggle_always_on_top = "none"      # Until WMStack quits
+toggle_title_bar     = "none"      # Of a tiled window
 send_to_next_monitor = "none"
 send_to_prev_monitor = "none"
 
@@ -204,3 +210,4 @@ active_border   = "accent"
 # monitor = 1               # 1-based monitor index, optional
 # layout  = "main_60_40"    # switch that monitor to this layout first, optional
 # float   = false           # true = never tile, optional
+# hide_title_bar = true     # while tiled; overrides hide_title_bars for this app, optional

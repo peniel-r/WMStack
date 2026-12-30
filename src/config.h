@@ -67,7 +67,8 @@ typedef enum HotkeyAction : int {
     ACTION_TOGGLE_ALWAYS_ON_TOP = 42,
     ACTION_SEND_TO_NEXT_MONITOR = 43,
     ACTION_SEND_TO_PREV_MONITOR = 44,
-    ACTION_COUNT                = 45
+    ACTION_TOGGLE_TITLE_BAR     = 45,
+    ACTION_COUNT                = 46
 } HotkeyAction;
 
 static_assert(ACTION_SNAP_ZONE_8 - ACTION_SNAP_ZONE_1 + 1 == CONFIG_MAX_ZONES,
@@ -163,6 +164,8 @@ typedef struct {
     char    layout[64];
     bool    float_window;
     bool    has_float;
+    bool    hide_title_bar;
+    bool    has_hide_title_bar;
 } ConfigRule;
 
 typedef struct {
@@ -186,6 +189,7 @@ typedef struct {
     UINT                  drag_modifier_vk;
     DragRelease           drag_release;
     bool                  stack_behind; // Keep stacked windows behind the active one instead of hiding them
+    bool                  hide_title_bars; // Of tiled windows; a rule can say otherwise for an app
     bool                  focus_follows_mouse;
     UINT                  focus_follows_mouse_delay_ms;
     UINT                  overlay_flash_ms;

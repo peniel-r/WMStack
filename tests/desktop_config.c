@@ -219,7 +219,7 @@ int main(void) {
         "[stack_indicator]\nautohide = false\n[keybindings]\nswap_left = \"Ctrl+Alt+J\"\n", true);
     CHECK(fresh.stack_behind && fresh.drag_release == DRAG_RELEASE_FLOAT && !fresh.stack_indicator.autohide);
     CHECK(fresh.keybindings[ACTION_SWAP_LEFT].vk == 'J' && fresh.diagnostic_count == 0);
-    for (int i = ACTION_CLOSE_WINDOW; i <= ACTION_SEND_TO_PREV_MONITOR; i++) {
+    for (int i = ACTION_CLOSE_WINDOW; i <= ACTION_TOGGLE_TITLE_BAR; i++) {
         CHECK(!fresh.keybindings[i].bound); // Unknown to anyone who updates, so they must not take a shortcut
     }
     WMStackConfig keys = expect_config("window actions can be given a shortcut",
@@ -228,6 +228,14 @@ int main(void) {
     CHECK(keys.keybindings[ACTION_CLOSE_WINDOW].vk == 'W' && keys.keybindings[ACTION_CLOSE_WINDOW].bound);
     CHECK(!keys.keybindings[ACTION_MINIMIZE_WINDOW].bound && keys.keybindings[ACTION_TOGGLE_ALWAYS_ON_TOP].vk == 'T');
     CHECK(keys.keybindings[ACTION_SEND_TO_NEXT_MONITOR].vk == 'O' && keys.diagnostic_count == 0);
+    WMStackConfig bars = expect_config("title bars stay unless asked for", "[[rules]]\nprocess = \"a.exe\"\nzone = 1\n", true);
+    CHECK(!bars.hide_title_bars && !bars.rules[0].hide_title_bar && !bars.rules[0].has_hide_title_bar);
+    bars = expect_config("title bars can be hidden, for all or per app",
+        "[general]\nhide_title_bars = true\n[[rules]]\nprocess = \"a.exe\"\nhide_title_bar = false\n"
+        "[[rules]]\nprocess = \"b.exe\"\nhide_title_bar = true\n[keybindings]\ntoggle_title_bar = \"Win+Alt+T\"\n", true);
+    CHECK(bars.hide_title_bars && bars.rule_count == 2 && bars.diagnostic_count == 0);
+    CHECK(!bars.rules[0].hide_title_bar && bars.rules[0].has_hide_title_bar && bars.rules[1].hide_title_bar);
+    CHECK(bars.keybindings[ACTION_TOGGLE_TITLE_BAR].vk == 'T');
     test_diagnostics();
     test_shortcut_conflicts();
     test_conflicts_are_reported_once();

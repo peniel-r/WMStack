@@ -189,7 +189,7 @@ static size_t append_windows(char *reply, size_t cap, size_t pos, HWND fg) {
         pos = json_append_wide(reply, cap, pos, mon != nullptr ? mon->device_name : L"");
         pos = json_appendf(reply, cap, pos,
                            ",\"zone\":%zu,\"focused\":%s,\"hidden\":%s,\"floating\":%s,\"minimized\":%s,"
-                           "\"maximized\":%s,\"fullscreen\":%s,\"always_on_top\":%s}",
+                           "\"maximized\":%s,\"fullscreen\":%s,\"always_on_top\":%s,\"title_bar_hidden\":%s}",
                            w->tiled ? w->zone_idx + 1 : 0,
                            w->hwnd == fg ? "true" : "false",
                            IsWindowVisible(w->hwnd) ? "false" : "true",
@@ -197,7 +197,8 @@ static size_t append_windows(char *reply, size_t cap, size_t pos, HWND fg) {
                            minimized ? "true" : "false",
                            maximized ? "true" : "false",
                            fullscreen ? "true" : "false",
-                           on_top ? "true" : "false");
+                           on_top ? "true" : "false",
+                           w->title_bar_hidden ? "true" : "false");
     }
     return json_appendf(reply, cap, pos, "]");
 }
@@ -680,6 +681,7 @@ static bool takes_window(const char *cmd) {
         "snap", "move", "move_left", "move_right", "move_up", "move_down", "float", "toggle_float", "fullscreen",
         "toggle_fullscreen", "close", "close_window", "minimize", "minimize_window", "maximize", "toggle_maximize",
         "always_on_top", "toggle_always_on_top", "send_to_monitor", "send_to_next_monitor", "send_to_prev_monitor",
+        "title_bar", "toggle_title_bar",
     };
     for (size_t i = 0; i < sizeof(NAMES) / sizeof(NAMES[0]); i++) {
         if (_stricmp(cmd, NAMES[i]) == 0) {
@@ -806,6 +808,9 @@ static void dispatch_request(IpcRequest *req, void (*on_reload)(void)) {
         overlay_update_selection_border();
     } else if (_stricmp(cmd, "always_on_top") == 0 || _stricmp(cmd, "toggle_always_on_top") == 0) {
         err = zones_toggle_always_on_top(active);
+        ok  = err == nullptr;
+    } else if (_stricmp(cmd, "title_bar") == 0 || _stricmp(cmd, "toggle_title_bar") == 0) {
+        err = zones_toggle_title_bar(active);
         ok  = err == nullptr;
     } else if (_stricmp(cmd, "select") == 0) {
         int dx = 0, dy = 0;

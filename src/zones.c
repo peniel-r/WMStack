@@ -24,6 +24,12 @@ static LayoutId     g_default_layout       = LAYOUT_SPLIT_50_50;
 
 constexpr size_t MAX_WINDOW_STATES = 256;
 
+typedef enum : int {
+    TITLE_BAR_UNDECIDED, // The config has not been asked yet
+    TITLE_BAR_SHOW,
+    TITLE_BAR_HIDE,      // While the window is tiled
+} TitleBarChoice;
+
 typedef struct {
     HWND     hwnd;
     RECT     original_rect;
@@ -40,6 +46,9 @@ typedef struct {
     bool     detached;          // Left its zone by being minimized or hidden; returns there when shown
     bool     minimized_in_zone; // Minimized together with others (Show Desktop); still in its stack
     bool     made_topmost;      // By zones_toggle_always_on_top
+    TitleBarChoice title_bar;
+    bool      title_bar_fixed;  // Chosen with the shortcut or by the app, so the config no longer matters
+    ULONGLONG maximizing_until; // Told to maximize, which it may not have done yet
 } WindowState;
 
 static WindowState g_win_states[MAX_WINDOW_STATES] = {};
@@ -305,6 +314,13 @@ static JournalEntry g_hidden[MAX_HIDDEN] = {};
 static size_t       g_hidden_count       = 0;
 static GUID         g_hidden_desktops[MAX_HIDDEN] = {};
 
+// Windows without their title bar have a journal of their own, title-bars.bin, because the one above
+// is only about windows that are not visible
+static JournalEntry g_bare[MAX_HIDDEN] = {};
+static size_t       g_bare_count       = 0;
+
+static bool update_title_bar(HWND hwnd);
+
 // Windows WMStack has just shown again. The shell may still answer from their old desktop view
 // for a moment, then know nothing until it has built the new one.
 constexpr size_t    MAX_JUST_SHOWN      = 16;
@@ -376,9 +392,8 @@ static bool appdata_wmstack_path(const wchar_t *filename, wchar_t *out, size_t c
     return swprintf(out, cap, L"%ls\\wmstack\\%ls", appdata, filename) > 0;
 }
 
-static bool journal_path(wchar_t *out, size_t cap, bool create_dir) {
-    return appdata_wmstack_path(L"hidden-windows.bin", out, cap, create_dir);
-}
+static const wchar_t *const HIDDEN_JOURNAL = L"hidden-windows.bin";
+static const wchar_t *const BARE_JOURNAL   = L"title-bars.bin";
 
 constexpr size_t MAX_SAVED_MONITOR_LAYOUTS = 32;
 
@@ -734,28 +749,55 @@ constexpr UINT  JOURNAL_DELAY_MS = 400;
 static bool     g_journal_dirty  = false;
 static UINT_PTR g_journal_timer  = 0;
 
-static void journal_save(void) {
-    g_journal_dirty = false;
-    if (g_journal_timer != 0) {
-        KillTimer(nullptr, g_journal_timer);
-        g_journal_timer = 0;
-    }
-    wchar_t path[MAX_PATH] = {};
-    if (!journal_path(path, MAX_PATH, g_hidden_count > 0)) {
-        return;
-    }
+static JournalEntry journal_entry(HWND hwnd) {
+    JournalEntry e = { .hwnd = (uint64_t)(uintptr_t)hwnd };
+    DWORD pid = 0;
+    GetWindowThreadProcessId(hwnd, &pid);
+    e.pid = pid;
+    GetClassNameW(hwnd, e.class_name, (int)JOURNAL_CLASS_LEN);
+    return e;
+}
 
-    // Drop entries for windows that no longer exist
-    size_t write = 0;
-    for (size_t i = 0; i < g_hidden_count; i++) {
-        if (IsWindow((HWND)(uintptr_t)g_hidden[i].hwnd)) {
-            g_hidden_desktops[write] = g_hidden_desktops[i]; // Parallel array
-            g_hidden[write++]        = g_hidden[i];
+// Window handles are recycled: only touch the window if it is still the same one
+static bool journal_entry_is_current(const JournalEntry *e) {
+    HWND hwnd = (HWND)(uintptr_t)e->hwnd;
+    if (!IsWindow(hwnd)) {
+        return false;
+    }
+    JournalEntry now = journal_entry(hwnd);
+    return now.pid == e->pid && wcscmp(now.class_name, e->class_name) == 0;
+}
+
+static size_t journal_read(const wchar_t *filename, JournalEntry out[static MAX_HIDDEN]) {
+    wchar_t path[MAX_PATH] = {};
+    if (!appdata_wmstack_path(filename, path, MAX_PATH, false)) {
+        return 0;
+    }
+    HANDLE f = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                           FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (f == INVALID_HANDLE_VALUE) {
+        return 0;
+    }
+    size_t count      = 0;
+    JournalHeader hdr = {};
+    DWORD bytes       = 0;
+    if (ReadFile(f, &hdr, sizeof(hdr), &bytes, nullptr) && bytes == sizeof(hdr) &&
+        hdr.magic == JOURNAL_MAGIC && hdr.version == JOURNAL_VERSION && hdr.count <= MAX_HIDDEN) {
+        while (count < hdr.count && ReadFile(f, &out[count], sizeof(out[count]), &bytes, nullptr) &&
+               bytes == sizeof(out[count])) {
+            out[count++].class_name[JOURNAL_CLASS_LEN - 1] = L'\0';
         }
     }
-    g_hidden_count = write;
+    CloseHandle(f);
+    return count;
+}
 
-    if (g_hidden_count == 0) {
+static void journal_write(const wchar_t *filename, const JournalEntry *entries, size_t count) {
+    wchar_t path[MAX_PATH] = {};
+    if (!appdata_wmstack_path(filename, path, MAX_PATH, count > 0)) {
+        return;
+    }
+    if (count == 0) {
         DeleteFileW(path);
         return;
     }
@@ -774,18 +816,37 @@ static void journal_save(void) {
     JournalHeader hdr = {
         .magic   = JOURNAL_MAGIC,
         .version = JOURNAL_VERSION,
-        .count   = (uint32_t)g_hidden_count,
+        .count   = (uint32_t)count,
     };
     DWORD bytes = 0;
-    DWORD body  = (DWORD)(g_hidden_count * sizeof(JournalEntry));
+    DWORD body  = (DWORD)(count * sizeof(JournalEntry));
     bool ok = WriteFile(f, &hdr, sizeof(hdr), &bytes, nullptr) && bytes == sizeof(hdr) &&
-              WriteFile(f, g_hidden, body, &bytes, nullptr) && bytes == body;
+              WriteFile(f, entries, body, &bytes, nullptr) && bytes == body;
     CloseHandle(f);
 
     // No write-through: window handles do not outlive Windows, only this process
     if (!ok || !MoveFileExW(tmp, path, MOVEFILE_REPLACE_EXISTING)) {
         DeleteFileW(tmp);
     }
+}
+
+static void journal_save(void) {
+    g_journal_dirty = false;
+    if (g_journal_timer != 0) {
+        KillTimer(nullptr, g_journal_timer);
+        g_journal_timer = 0;
+    }
+
+    // Drop entries for windows that no longer exist
+    size_t write = 0;
+    for (size_t i = 0; i < g_hidden_count; i++) {
+        if (IsWindow((HWND)(uintptr_t)g_hidden[i].hwnd)) {
+            g_hidden_desktops[write] = g_hidden_desktops[i]; // Parallel array
+            g_hidden[write++]        = g_hidden[i];
+        }
+    }
+    g_hidden_count = write;
+    journal_write(HIDDEN_JOURNAL, g_hidden, g_hidden_count);
 }
 
 static VOID CALLBACK journal_timer_proc(
@@ -823,12 +884,7 @@ static void hidden_track(HWND hwnd) {
     }
 
     g_hidden_desktops[g_hidden_count] = g_active_desktop != nullptr ? g_active_desktop->id : (GUID){};
-    JournalEntry *e = &g_hidden[g_hidden_count++];
-    *e = (JournalEntry){ .hwnd = key };
-    DWORD pid = 0;
-    GetWindowThreadProcessId(hwnd, &pid);
-    e->pid = pid;
-    GetClassNameW(hwnd, e->class_name, (int)JOURNAL_CLASS_LEN);
+    g_hidden[g_hidden_count++] = journal_entry(hwnd);
     g_journal_dirty = true;
 }
 
@@ -899,6 +955,7 @@ static void tuck_behind_active(HWND hwnd) {
         ShowWindow(hwnd, SW_SHOWNOACTIVATE);
     }
     motion_cancel(hwnd);
+    update_title_bar(hwnd);
 
     HWND active = z->windows[z->active_idx];
     RECT insets = {};
@@ -976,60 +1033,246 @@ static void stack_show(HWND hwnd, int show_cmd) {
 
 // ShowWindow waits for the app that owns the window. One that does not respond must not hold up the
 // others, so its window is shown as soon as it responds again.
-static void show_without_waiting(HWND hwnd, int show_cmd) {
+static bool responds(HWND hwnd) {
     DWORD_PTR result = 0;
-    if (SendMessageTimeoutW(hwnd, WM_NULL, 0, 0, SMTO_ABORTIFHUNG | SMTO_BLOCK, 250, &result) != 0) {
+    return SendMessageTimeoutW(hwnd, WM_NULL, 0, 0, SMTO_ABORTIFHUNG | SMTO_BLOCK, 250, &result) != 0;
+}
+
+static void show_without_waiting(HWND hwnd, int show_cmd) {
+    if (responds(hwnd)) {
         ShowWindow(hwnd, show_cmd);
     } else {
         ShowWindowAsync(hwnd, show_cmd);
     }
 }
 
+// ---------------------------------------------------------------------------
+// Title bars
+//
+// Removing WS_CAPTION takes the title bar away and keeps the resize frame, and with it the shadow and
+// the rounded corners. Only tiled windows lose it, and only where the user asked for it.
+// update_title_bar() is the single place that decides; everything else calls it at the right time.
+// ---------------------------------------------------------------------------
+
+constexpr ULONGLONG TITLE_BAR_RETRY_MS = 1000;
+constexpr ULONGLONG MAXIMIZE_GRACE_MS  = 1000;
+static ULONGLONG    g_title_bar_retry   = 0;     // Not before this time: an app did not respond
+static bool         g_title_bar_toggled = false; // With the shortcut, for any window
+
+static const ConfigRule *find_matching_rule(HWND hwnd, const WMStackConfig *cfg, bool for_title_bar);
+
+static bool has_caption(HWND hwnd) {
+    return (GetWindowLongPtrW(hwnd, GWL_STYLE) & WS_CAPTION) == WS_CAPTION;
+}
+
+static size_t find_bare(HWND hwnd) { // g_bare_count if it is not one
+    size_t i = 0;
+    while (i < g_bare_count && g_bare[i].hwnd != (uint64_t)(uintptr_t)hwnd) {
+        i++;
+    }
+    return i;
+}
+
+static bool title_bar_is_hidden(HWND hwnd) {
+    return find_bare(hwnd) < g_bare_count && !has_caption(hwnd);
+}
+
+static void forget_bare(size_t i) {
+    if (i >= g_bare_count) {
+        return;
+    }
+    g_bare[i] = g_bare[--g_bare_count];
+    journal_write(BARE_JOURNAL, g_bare, g_bare_count);
+}
+
+// Apps that draw their own title bar extend their content to the top of the window. Without WS_CAPTION
+// they gain no space, and some lose their buttons.
+static bool has_standard_title_bar(HWND hwnd) {
+    RECT  rc  = {};
+    POINT top = {};
+    return has_caption(hwnd) && GetWindowRect(hwnd, &rc) && ClientToScreen(hwnd, &top) &&
+           top.y - rc.top >= GetSystemMetricsForDpi(SM_CYCAPTION, GetDpiForWindow(hwnd));
+}
+
+static bool title_bars_in_use(void) {
+    const WMStackConfig *cfg = config_get();
+    bool in_use = cfg->hide_title_bars || g_bare_count > 0 || g_title_bar_toggled;
+    for (size_t i = 0; !in_use && i < cfg->rule_count; i++) {
+        in_use = cfg->rules[i].hide_title_bar;
+    }
+    return in_use;
+}
+
+static bool wants_no_title_bar(HWND hwnd) {
+    WindowState *st = get_or_create_window_state(hwnd);
+    if (st == nullptr || GetTickCount64() < st->maximizing_until) {
+        return false;
+    }
+    if (st->title_bar == TITLE_BAR_UNDECIDED) { // Once, so that a changing window title does not matter
+        const WMStackConfig *cfg = config_get();
+        const ConfigRule *rule   = find_matching_rule(hwnd, cfg, true);
+        bool hide     = rule != nullptr ? rule->hide_title_bar : cfg->hide_title_bars;
+        st->title_bar = hide ? TITLE_BAR_HIDE : TITLE_BAR_SHOW;
+    }
+    return st->title_bar == TITLE_BAR_HIDE;
+}
+
+static bool is_being_dragged(HWND hwnd) {
+    GUITHREADINFO info = { .cbSize = sizeof(info) };
+    return GetGUIThreadInfo(GetWindowThreadProcessId(hwnd, nullptr), &info) &&
+           (info.flags & GUI_INMOVESIZE) != 0 && info.hwndMoveSize == hwnd;
+}
+
+static void fix_title_bar_choice(HWND hwnd, TitleBarChoice choice) {
+    WindowState *st = get_or_create_window_state(hwnd);
+    if (st != nullptr) {
+        st->title_bar       = choice;
+        st->title_bar_fixed = true;
+    }
+}
+
+static bool set_title_bar(HWND hwnd, bool show) {
+    if (!responds(hwnd)) { // Changing a style waits for the app
+        g_title_bar_retry = GetTickCount64() + TITLE_BAR_RETRY_MS;
+        return false;
+    }
+    if (!show) {
+        // On disk first, so that the next start can put it back whatever happens
+        if (g_bare_count >= MAX_HIDDEN) {
+            return false;
+        }
+        g_bare[g_bare_count++] = journal_entry(hwnd);
+        journal_write(BARE_JOURNAL, g_bare, g_bare_count);
+    }
+    motion_cancel(hwnd);
+    LONG_PTR style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+    SetWindowLongPtrW(hwnd, GWL_STYLE, show ? style | WS_CAPTION : style & ~(LONG_PTR)WS_CAPTION);
+    bool changed = has_caption(hwnd) == show;
+    if (changed) {
+        SetWindowPos(hwnd, nullptr, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER |
+                                                SWP_NOACTIVATE | SWP_FRAMECHANGED);
+    } else if (!show) {
+        fix_title_bar_choice(hwnd, TITLE_BAR_SHOW); // Windows refused, or the app did
+    }
+    if (show || !changed) {
+        forget_bare(find_bare(hwnd));
+    }
+    return changed;
+}
+
+// Gives the window its title bar or takes it away, whichever is right now. Returns true if that changed
+// it; its invisible borders are then different too.
+static bool update_title_bar(HWND hwnd) {
+    if (!title_bars_in_use()) {
+        return false;
+    }
+    size_t i   = find_bare(hwnd);
+    bool bare  = i < g_bare_count;
+    bool tiled = zones_tracks_window(hwnd);
+    if (bare && !journal_entry_is_current(&g_bare[i])) {
+        forget_bare(i);
+        return false;
+    }
+    if (bare && has_caption(hwnd)) {
+        forget_bare(i);
+        fix_title_bar_choice(hwnd, TITLE_BAR_SHOW); // The app put it back. Do not fight over it.
+        return false;
+    }
+    if (tiled && IsIconic(hwnd)) {
+        return false; // Until it is restored
+    }
+    bool hide = tiled && !IsZoomed(hwnd) && wants_no_title_bar(hwnd);
+    if (hide == bare || (hide && (!has_standard_title_bar(hwnd) || is_being_dragged(hwnd)))) {
+        return false;
+    }
+    return set_title_bar(hwnd, !hide);
+}
+
+static RECT measure_insets(HWND hwnd);
+
+// For a window that stays where it is: its visible frame keeps its place
+static bool update_title_bar_in_place(HWND hwnd) {
+    RECT frame = {}, insets = {};
+    if (motion_get_insets(hwnd, &insets)) {
+        return false; // Stopping it would leave it halfway
+    }
+    const WindowState *st = find_window_state(hwnd);
+    bool keep_frame = !IsIconic(hwnd) && !IsZoomed(hwnd) && (st == nullptr || !st->is_fullscreen) &&
+                      SUCCEEDED(DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, &frame, sizeof(frame)));
+    if (!update_title_bar(hwnd)) {
+        return false;
+    }
+    if (keep_frame) {
+        insets = measure_insets(hwnd);
+        SetWindowPos(hwnd, nullptr, frame.left - insets.left, frame.top - insets.top,
+                     frame.right - frame.left + insets.left + insets.right,
+                     frame.bottom - frame.top + insets.top + insets.bottom,
+                     SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_NOACTIVATE);
+    }
+    return true;
+}
+
+bool zones_sync_title_bars(void) {
+    if (!g_desktop_ready || !title_bars_in_use() || GetTickCount64() < g_title_bar_retry) {
+        return false;
+    }
+    bool changed = false;
+    for (size_t i = g_bare_count; i-- > 0;) { // From the end, because entries can disappear
+        if (i < g_bare_count) {
+            changed |= update_title_bar_in_place((HWND)(uintptr_t)g_bare[i].hwnd);
+        }
+    }
+    for (size_t m = 0; m < g_monitor_count; m++) {
+        for (size_t z_idx = 0; g_monitors[m].connected && z_idx < g_monitors[m].zone_count; z_idx++) {
+            const ZoneStack *z = &g_monitors[m].zones[z_idx];
+            for (size_t i = 0; i < z->count; i++) {
+                HWND hwnd = z->windows[i];
+                if (IsWindowVisible(hwnd) && find_bare(hwnd) == g_bare_count && window_on_active_desktop(hwnd)) {
+                    changed |= update_title_bar_in_place(hwnd);
+                }
+            }
+        }
+    }
+    return changed;
+}
+
+// Those of apps that do not respond stay in the journal, for the next try or the next start
+static void restore_title_bars(void) {
+    for (size_t i = g_bare_count; i-- > 0;) {
+        HWND hwnd = (HWND)(uintptr_t)g_bare[i].hwnd;
+        if (!journal_entry_is_current(&g_bare[i])) {
+            forget_bare(i);
+            continue;
+        }
+        WindowState *st = find_window_state(hwnd);
+        if (st != nullptr) {
+            st->title_bar       = TITLE_BAR_SHOW; // Or it would disappear again right away
+            st->title_bar_fixed = false;          // Until the config is reloaded
+        }
+        set_title_bar(hwnd, true);
+    }
+}
+
 size_t zones_recover_orphaned_windows(void) {
-    wchar_t path[MAX_PATH] = {};
-    if (!journal_path(path, MAX_PATH, false)) {
-        return 0;
-    }
-
-    HANDLE f = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
-                           FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (f == INVALID_HANDLE_VALUE) {
-        return 0;
-    }
-
-    size_t restored   = 0;
-    JournalHeader hdr = {};
-    DWORD bytes       = 0;
-    if (ReadFile(f, &hdr, sizeof(hdr), &bytes, nullptr) && bytes == sizeof(hdr) &&
-        hdr.magic == JOURNAL_MAGIC && hdr.version == JOURNAL_VERSION && hdr.count <= MAX_HIDDEN) {
-        for (uint32_t i = 0; i < hdr.count; i++) {
-            JournalEntry e = {};
-            if (!ReadFile(f, &e, sizeof(e), &bytes, nullptr) || bytes != sizeof(e)) {
-                break;
-            }
-            e.class_name[JOURNAL_CLASS_LEN - 1] = L'\0';
-
-            HWND hwnd = (HWND)(uintptr_t)e.hwnd;
-            if (!IsWindow(hwnd) || IsWindowVisible(hwnd)) {
-                continue;
-            }
-
-            // Window handles are recycled: only touch the window if it is still the same one
-            DWORD pid = 0;
-            GetWindowThreadProcessId(hwnd, &pid);
-            wchar_t cls[JOURNAL_CLASS_LEN] = {};
-            GetClassNameW(hwnd, cls, (int)JOURNAL_CLASS_LEN);
-            if (pid != e.pid || wcscmp(cls, e.class_name) != 0) {
-                continue;
-            }
-
+    size_t restored = 0;
+    size_t count    = journal_read(HIDDEN_JOURNAL, g_hidden);
+    for (size_t i = 0; i < count; i++) {
+        HWND hwnd = (HWND)(uintptr_t)g_hidden[i].hwnd;
+        if (journal_entry_is_current(&g_hidden[i]) && !IsWindowVisible(hwnd)) {
             show_without_waiting(hwnd, SW_SHOWNA);
             restored++;
         }
     }
+    journal_write(HIDDEN_JOURNAL, nullptr, 0);
 
-    CloseHandle(f);
-    DeleteFileW(path);
+    count = journal_read(BARE_JOURNAL, g_bare);
+    for (size_t i = 0; i < count; i++) {
+        if (journal_entry_is_current(&g_bare[i]) && !has_caption((HWND)(uintptr_t)g_bare[i].hwnd)) {
+            g_bare[g_bare_count++] = g_bare[i];
+        }
+    }
+    journal_write(BARE_JOURNAL, g_bare, g_bare_count);
+    restore_title_bars();
     return restored;
 }
 
@@ -1551,6 +1794,11 @@ void zones_apply_config(const WMStackConfig *cfg, bool apply_default_to_existing
     }
     zones_sync_virtual_desktop();
     release_excluded_windows();
+    for (size_t i = 0; i < g_win_state_count; i++) {
+        if (!g_win_states[i].title_bar_fixed) {
+            g_win_states[i].title_bar = TITLE_BAR_UNDECIDED;
+        }
+    }
     init_builtin_layouts(cfg->uniwindow_padding_px);
 
     for (size_t i = 0; i < cfg->custom_layout_count && g_layout_count < MAX_LAYOUTS; i++) {
@@ -1597,6 +1845,7 @@ void zones_apply_config(const WMStackConfig *cfg, bool apply_default_to_existing
         }
         zones_set_layout_ex(g_monitors[m].handle, target, false);
     }
+    zones_sync_title_bars();
 }
 
 void zones_add_internal_window(HWND hwnd) {
@@ -2045,6 +2294,12 @@ bool zones_snap_window(HWND hwnd, HMONITOR hmon, Zone zone) {
         return false;
     }
 
+    WindowState *st = find_window_state(hwnd);
+    if (st != nullptr) {
+        st->maximizing_until = 0;
+    }
+    update_title_bar(hwnd);
+
     RECT insets = {};
     RECT outer  = outer_rect_in_zone(hwnd, hmon, zones_compute_pixel_rect(mi.rcWork, zone), &insets);
 
@@ -2059,7 +2314,7 @@ bool zones_snap_window(HWND hwnd, HMONITOR hmon, Zone zone) {
     ) != 0;
     // SWP_SHOWWINDOW makes the window visible, so it is no longer hidden by WMStack
     hidden_untrack(hwnd);
-    WindowState *st = find_window_state(hwnd);
+    st = find_window_state(hwnd);
     if (placed && st != nullptr) {
         st->is_fullscreen     = false;
         st->minimized_in_zone = false;
@@ -2330,6 +2585,7 @@ void zones_toggle_float(HWND hwnd) {
         if (IsZoomed(hwnd)) {
             ShowWindow(hwnd, SW_RESTORE);
         }
+        update_title_bar(hwnd); // Before it moves: its original place was with the title bar
         RECT r = st->original_rect;
         if (!motion_move_window(hwnd, r, measure_insets(hwnd))) {
             SetWindowPos(
@@ -3000,7 +3256,14 @@ static MonitorZones *get_monitor_by_index_1based(int monitor_1based) {
     return nullptr;
 }
 
-static const ConfigRule *find_matching_rule(HWND hwnd, const WMStackConfig *cfg) {
+// Rules about the title bar and rules about the place are looked up separately, so an app can have both.
+// A rule only about the title bar must not tile a window that would otherwise be left alone.
+static bool rule_is_about(const ConfigRule *r, bool title_bar) {
+    return title_bar ? r->has_hide_title_bar
+                     : !r->has_hide_title_bar || r->has_float || r->zone > 0 || r->monitor > 0 || r->layout[0] != '\0';
+}
+
+static const ConfigRule *find_matching_rule(HWND hwnd, const WMStackConfig *cfg, bool for_title_bar) {
     if (hwnd == nullptr || cfg == nullptr || cfg->rule_count == 0) {
         return nullptr;
     }
@@ -3019,6 +3282,9 @@ static const ConfigRule *find_matching_rule(HWND hwnd, const WMStackConfig *cfg)
 
     for (size_t i = 0; i < cfg->rule_count; i++) {
         const ConfigRule *r = &cfg->rules[i];
+        if (!rule_is_about(r, for_title_bar)) {
+            continue;
+        }
 
         if (r->process[0] != L'\0') {
             if (!queried_proc) {
@@ -3080,7 +3346,7 @@ void zones_arrange_existing_windows(HMONITOR target_hmon) {
         }
 
         WindowState *st        = remember_original_rect(hwnd);
-        const ConfigRule *rule = find_matching_rule(hwnd, config_get());
+        const ConfigRule *rule = find_matching_rule(hwnd, config_get(), false);
         if (rule != nullptr && rule->has_float && rule->float_window) {
             if (st != nullptr) {
                 st->is_floating = true;
@@ -3299,7 +3565,7 @@ bool zones_on_window_shown(HWND hwnd) {
     }
 
     const WMStackConfig *cfg = config_get();
-    const ConfigRule *rule   = find_matching_rule(hwnd, cfg);
+    const ConfigRule *rule   = find_matching_rule(hwnd, cfg, false);
     if (rule == nullptr && !cfg->auto_tile_new) {
         return false;
     }
@@ -3563,6 +3829,7 @@ void restore_all_windows(void) {
     g_hidden_count     = 0;
     g_hide_queue_count = 0;
     journal_save();
+    restore_title_bars();
 }
 
 static void record_saved_override(const MonitorZones *mon, LayoutId layout, bool clear) {
@@ -3960,6 +4227,12 @@ const char *zones_toggle_maximize(HWND hwnd) {
     }
     if (tiled) {
         zones_activate_window(hwnd); // It may be hidden in its stack
+        WindowState *st = get_or_create_window_state(hwnd);
+        if (st != nullptr) {
+            st->maximizing_until = GetTickCount64() + MAXIMIZE_GRACE_MS;
+        }
+        motion_cancel(hwnd);
+        update_title_bar_in_place(hwnd); // Without one it would cover the taskbar
     }
     return post_system_command(hwnd, SC_MAXIMIZE);
 }
@@ -3981,6 +4254,42 @@ const char *zones_toggle_always_on_top(HWND hwnd) {
     WindowState *st = get_or_create_window_state(hwnd);
     if (st != nullptr) {
         st->made_topmost = on;
+    }
+    return nullptr;
+}
+
+const char *zones_toggle_title_bar(HWND hwnd) {
+    const char *error = find_command_target(&hwnd);
+    if (error != nullptr) {
+        return error;
+    }
+    HMONITOR hmon   = nullptr;
+    size_t zone_idx = 0;
+    if (!zones_find_window(hwnd, &hmon, &zone_idx, nullptr)) {
+        return "the window is not tiled";
+    }
+    if (IsZoomed(hwnd) || IsIconic(hwnd)) {
+        return "the window is maximized or minimized";
+    }
+    bool hide = !title_bar_is_hidden(hwnd);
+    if (hide && !has_caption(hwnd)) {
+        return "the window has no title bar";
+    }
+    if (hide && !has_standard_title_bar(hwnd)) {
+        return "the app draws its own title bar";
+    }
+    fix_title_bar_choice(hwnd, hide ? TITLE_BAR_HIDE : TITLE_BAR_SHOW);
+    g_title_bar_toggled = true;
+
+    RECT insets = {};
+    MonitorZones *mon = zones_get_monitor(hmon);
+    if (mon != nullptr && motion_get_insets(hwnd, &insets)) {
+        zones_snap_window(hwnd, mon->handle, mon->zones[zone_idx].rect); // Still on its way there
+    } else {
+        update_title_bar_in_place(hwnd);
+    }
+    if (title_bar_is_hidden(hwnd) != hide) {
+        return IsHungAppWindow(hwnd) ? "the app does not respond" : REFUSED;
     }
     return nullptr;
 }
@@ -4110,6 +4419,7 @@ size_t zones_list_windows(WindowInfo *out, size_t cap) {
         const WindowState *st = find_window_state(info.hwnd);
         info.floating   = st != nullptr && st->is_floating;
         info.fullscreen = st != nullptr && st->is_fullscreen;
+        info.title_bar_hidden = title_bar_is_hidden(info.hwnd);
         if (!info.tiled) {
             RECT rc = {};
             if (window_is_cloaked(info.hwnd) || !window_on_active_desktop(info.hwnd) ||
@@ -4144,6 +4454,7 @@ void zones_shutdown(void) {
     g_selected_zone_idx = 0;
     g_has_selection = false;
     g_win_state_count = 0;
+    g_title_bar_toggled = false;
     g_saved_layouts_loaded = false;
     g_saved_layout_count = 0;
     g_saved_override_count = 0;

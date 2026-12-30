@@ -15,6 +15,9 @@ constexpr UINT WM_TEST_SHOW = WM_APP + 1; // wparam: SW_* command
 constexpr UINT WM_TEST_EVENT = WM_APP + 2; // wparam: WinEvent to raise
 constexpr UINT WM_TEST_EDGES = WM_APP + 3; // Move edges by left/top (wparam) and right/bottom (lparam)
 
+constexpr UINT WM_TEST_CAPTION = WM_APP + 4; // Put the title bar back, as some apps do
+constexpr UINT WM_TEST_OWN_BAR = WM_APP + 5; // wparam: draw into the title bar, as browsers do
+
 static HANDLE g_child = nullptr;
 
 static void stop_child(void) {
@@ -63,6 +66,24 @@ static void settle(DWORD ms) {
 static LRESULT CALLBACK child_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
     if (msg == WM_TEST_SHOW) {
         ShowWindow(hwnd, (int)wparam);
+        return 0;
+    }
+    constexpr UINT FRAME = SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED;
+    if (msg == WM_TEST_CAPTION) {
+        SetWindowLongPtrW(hwnd, GWL_STYLE, GetWindowLongPtrW(hwnd, GWL_STYLE) | WS_CAPTION);
+        SetWindowPos(hwnd, nullptr, 0, 0, 0, 0, FRAME);
+        return 0;
+    }
+    if (msg == WM_TEST_OWN_BAR) {
+        SetPropW(hwnd, L"own", (HANDLE)wparam);
+        SetWindowPos(hwnd, nullptr, 0, 0, 0, 0, FRAME);
+        return 0;
+    }
+    if (msg == WM_NCCALCSIZE && wparam != 0 && GetPropW(hwnd, L"own") != nullptr) {
+        RECT *rc  = &((NCCALCSIZE_PARAMS *)lparam)->rgrc[0];
+        LONG  top = rc->top;
+        DefWindowProcW(hwnd, msg, wparam, lparam);
+        rc->top = top;
         return 0;
     }
     if (msg == WM_TEST_EVENT) {
@@ -385,6 +406,139 @@ static void test_window_commands(HMONITOR hmon, HWND front, HWND back) {
     puts("PASS staying on top, and closing a hidden window");
 }
 
+static bool caption(HWND hwnd) {
+    return (GetWindowLongPtrW(hwnd, GWL_STYLE) & WS_CAPTION) == WS_CAPTION;
+}
+
+static int bar_height(HWND hwnd) { // From the visible top to the content
+    POINT at = {};
+    ClientToScreen(hwnd, &at);
+    return at.y - frame_of(hwnd).top;
+}
+
+static void work(void) { // As after every shortcut and command
+    hooks_begin_work();
+    hooks_end_work();
+}
+
+static bool fills_work_area(HWND hwnd, HMONITOR hmon) {
+    RECT got = frame_of(hwnd), want = zones_get_monitor(hmon)->work_area;
+    bool ok  = labs(got.left - want.left) <= 1 && labs(got.top - want.top) <= 1 && labs(got.right - want.right) <= 1 &&
+               labs(got.bottom - want.bottom) <= 1;
+    if (!ok) {
+        fprintf(stderr, "frame %ld,%ld,%ld,%ld work area %ld,%ld,%ld,%ld\n", got.left, got.top, got.right, got.bottom,
+                want.left, want.top, want.right, want.bottom);
+    }
+    return ok;
+}
+
+// Expects both in one stack of zone 0, `front` in front, and leaves them so
+static void test_title_bars(WMStackConfig *cfg, HMONITOR hmon, HWND front, HWND back) {
+    WAIT_FOR(fits_zone(front, hmon, 0));
+    int before = bar_height(front);
+    CHECK(caption(front) && zones_toggle_title_bar(front) == nullptr);
+    CHECK(!caption(front) && (GetWindowLongPtrW(front, GWL_STYLE) & WS_THICKFRAME) != 0);
+    WAIT_FOR(fits_zone(front, hmon, 0));
+    printf("INFO title bar: %d pixels before, %d after\n", before, bar_height(front));
+    CHECK(bar_height(front) < before / 2);
+    CHECK(caption(back)); // Only this window was meant
+    zones_activate_window(back);
+    work();
+    WAIT_FOR(!IsWindowVisible(front) && !caption(front));
+    zones_activate_window(front);
+    work();
+    WAIT_FOR(IsWindowVisible(front) && !caption(front) && fits_zone(front, hmon, 0));
+    puts("PASS hiding a title bar gives the space to the window, which still fits its zone");
+
+    zones_float_in_place(front);
+    work();
+    WAIT_FOR(caption(front) && fits_zone(front, hmon, 0)); // In place
+    CHECK(strstr(zones_toggle_title_bar(front), "not tiled") != nullptr);
+    zones_drop_window(hmon, 0, front);
+    work();
+    WAIT_FOR(!caption(front) && fits_zone(front, hmon, 0));
+    zones_toggle_float(front);
+    work();
+    WAIT_FOR(caption(front) && !tiled(front));
+    settle(600);
+    zones_toggle_float(front);
+    work();
+    WAIT_FOR(!caption(front) && fits_zone(front, hmon, 0));
+    puts("PASS a floating window has its title bar, and loses it again in a zone");
+
+    CHECK(zones_toggle_maximize(front) == nullptr);
+    work();
+    WAIT_FOR(IsZoomed(front) && caption(front));
+    settle(400);
+    CHECK(caption(front) && fills_work_area(front, hmon));
+    CHECK(strstr(zones_toggle_title_bar(front), "maximized") != nullptr);
+    CHECK(zones_toggle_maximize(front) == nullptr);
+    work();
+    WAIT_FOR(!IsZoomed(front) && !caption(front) && fits_zone(front, hmon, 0));
+    focus(front);
+    PostMessageW(front, WM_TEST_SHOW, SW_MAXIMIZE, 0); // On its own
+    WAIT_FOR(IsZoomed(front) && caption(front));
+    settle(400);
+    CHECK(fills_work_area(front, hmon));
+    PostMessageW(front, WM_TEST_SHOW, SW_RESTORE, 0);
+    WAIT_FOR(!IsZoomed(front) && !caption(front));
+    settle(400);
+    CHECK(fits_zone(front, hmon, 0));
+    puts("PASS a maximized window has its title bar and leaves the taskbar free");
+
+    PostMessageW(front, WM_SYSCOMMAND, SC_MINIMIZE, 0);
+    WAIT_FOR(!tiled(front) && caption(front) && IsIconic(front));
+    PostMessageW(front, WM_SYSCOMMAND, SC_RESTORE, 0);
+    WAIT_FOR(tiled(front) && !caption(front) && fits_zone(front, hmon, 0) && !IsWindowVisible(back));
+    CHECK(zones_toggle_title_bar(front) == nullptr && caption(front));
+    WAIT_FOR(fits_zone(front, hmon, 0) && bar_height(front) == before);
+    puts("PASS minimizing and restoring, and showing the title bar again");
+
+    cfg->hide_title_bars = true;
+    config_set_current(cfg);
+    zones_apply_config(cfg, false);
+    CHECK(caption(front)); // Chosen by hand
+    zones_activate_window(back);
+    work();
+    WAIT_FOR(!caption(back) && fits_zone(back, hmon, 0));
+    PostMessageW(back, WM_TEST_CAPTION, 0, 0);
+    WAIT_FOR(caption(back));
+    work();
+    settle(300);
+    CHECK(caption(back) && fits_zone(back, hmon, 0));
+    puts("PASS hide_title_bars, and an app that puts its title bar back is left alone");
+
+    SendMessageW(front, WM_TEST_OWN_BAR, TRUE, 0);
+    zones_activate_window(front);
+    CHECK(strstr(zones_toggle_title_bar(front), "draws its own") != nullptr && caption(front));
+    SendMessageW(front, WM_TEST_OWN_BAR, FALSE, 0);
+    CHECK(zones_toggle_title_bar(front) == nullptr && !caption(front));
+    restore_all_windows();
+    CHECK(caption(front));
+    work();
+    settle(200);
+    CHECK(caption(front) && tiled(front));
+    puts("PASS apps with their own title bar are left alone, and restoring everything includes title bars");
+
+    cfg->hide_title_bars = false;
+    cfg->rule_count      = 2;
+    cfg->rules[0]        = (ConfigRule){ .title = L"event-top", .hide_title_bar = true, .has_hide_title_bar = true };
+    cfg->rules[1]        = (ConfigRule){ .process = L"no-such-app.exe", .zone = 2 };
+    config_set_current(cfg);
+    zones_apply_config(cfg, false);
+    work();
+    WAIT_FOR(!caption(front) && fits_zone(front, hmon, 0));
+    zones_float_in_place(front);
+    work();
+    WAIT_FOR(caption(front));
+    zones_drop_window(hmon, 0, front);
+    cfg->rule_count = 0;
+    config_set_current(cfg);
+    zones_apply_config(cfg, false);
+    WAIT_FOR(caption(front) && fits_zone(front, hmon, 0));
+    puts("PASS a rule hides the title bar, and removing the rule brings it back");
+}
+
 int main(int argc, char *argv[]) {
     if (argc > 1 && strcmp(argv[1], "child") == 0) {
         return child_main();
@@ -460,13 +614,19 @@ int main(int argc, char *argv[]) {
     test_keyboard_thread(&cfg);
     zones_add_window(hmon, 0, under);
     zones_add_window(hmon, 0, top);
+    test_title_bars(&cfg, hmon, top, under);
+    if (!in_zone(under, 0) || IsWindowVisible(under)) {
+        zones_add_window(hmon, 0, under);
+        zones_add_window(hmon, 0, top);
+    }
     test_window_commands(hmon, top, under);
+    CHECK(zones_toggle_title_bar(top) == nullptr && !caption(top));
 
     hooks_shutdown();
     overlay_shutdown();
     zones_shutdown();
-    WAIT_FOR(!topmost(top));
-    puts("PASS quitting takes windows off the top again");
+    WAIT_FOR(!topmost(top) && caption(top));
+    puts("PASS quitting takes windows off the top again and brings title bars back");
     puts("PASS all live window event tests");
     return 0;
 }

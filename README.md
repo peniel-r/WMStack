@@ -156,7 +156,7 @@ wmstack.exe [options]
                         (layout <name>, layout_picker, edit_layout, snap <1..8>,
                          select_zone [<monitor>:]<1..8>, stack_picker, cycle <prev|next|layout>,
                          move/select/swap/grow/shrink <left|right|up|down>, last,
-                         reset, float, fullscreen, close, minimize, maximize, always_on_top,
+                         reset, float, fullscreen, close, minimize, maximize, always_on_top, title_bar,
                          send_to_monitor [<monitor>|next|prev], reload, quit, query, yasb, subscribe)
                         Add --window <id> to use another window than the focused one
   --config <path>       Load a specific wmstack.toml
@@ -167,9 +167,9 @@ wmstack.exe [options]
 
 `select_zone 2` selects a zone on the active monitor. Put a monitor in front to select one elsewhere: `primary`, `secondary`, its number or its device name, as in `select_zone secondary:2` or `select_zone \\.\DISPLAY2:2`.
 
-`snap`, `move`, `send_to_monitor`, `float`, `fullscreen`, `close`, `minimize`, `maximize` and `always_on_top` act on the focused window, or on the one after `--window`, as in `snap 2 --window 132456`. IDs come from `query`. In your own JSON requests, write `"window": 132456`. The replies to `snap`, `move` and `send_to_monitor` say `"moved": true` or `false`, and every command that fails gives the reason in `error`, for example that the window is floating.
+`snap`, `move`, `send_to_monitor`, `float`, `fullscreen`, `close`, `minimize`, `maximize`, `always_on_top` and `title_bar` act on the focused window, or on the one after `--window`, as in `snap 2 --window 132456`. IDs come from `query`. In your own JSON requests, write `"window": 132456`. The replies to `snap`, `move` and `send_to_monitor` say `"moved": true` or `false`, and every command that fails gives the reason in `error`, for example that the window is floating.
 
-`query` prints the monitors, layouts and zones as one line of JSON, and `windows` with every app window on the current virtual desktop, from top to bottom: `id`, `pid`, `process`, `title`, `monitor`, `zone` (0 if it is not tiled) and whether it is `focused`, `hidden` in its stack, `floating`, `minimized`, `maximized`, `fullscreen` or `always_on_top`. `yasb [active|primary|secondary|1..16]` prints a flat status-bar JSON payload (layout glyph, short layout name, monochrome zone strip, stack position, float/fullscreen mode and tooltips) and degrades gracefully when WMStack is offline. `subscribe` prints the same line as `query`, but without `windows`, right away and again whenever something changes, until you stop it. Up to 8 programs can subscribe at a time.
+`query` prints the monitors, layouts and zones as one line of JSON, and `windows` with every app window on the current virtual desktop, from top to bottom: `id`, `pid`, `process`, `title`, `monitor`, `zone` (0 if it is not tiled) and whether it is `focused`, `hidden` in its stack, `floating`, `minimized`, `maximized`, `fullscreen` or `always_on_top`, and whether its title bar is hidden (`title_bar_hidden`). `yasb [active|primary|secondary|1..16]` prints a flat status-bar JSON payload (layout glyph, short layout name, monochrome zone strip, stack position, float/fullscreen mode and tooltips) and degrades gracefully when WMStack is offline. `subscribe` prints the same line as `query`, but without `windows`, right away and again whenever something changes, until you stop it. Up to 8 programs can subscribe at a time.
 
 A companion console-subsystem client, `wmstackc.exe <cmd> [arg] [--window <id>]`, is built and installed next to `wmstack.exe` for status bars and scripts so background polling with `CREATE_NO_WINDOW` never triggers Windows' GUI app-starting cursor spinner.
 
@@ -214,6 +214,7 @@ resize_step           = 0.05           # 0.01..0.25, keyboard zone resize step
 drag_modifier         = "shift"        # "shift" | "ctrl" | "alt"
 drag_without_modifier = "snap_back"    # "snap_back" | "float" | "ignore"
 stacked_windows       = "hidden"       # "hidden" | "behind" the active window
+hide_title_bars       = false          # hide the title bars of tiled windows
 focus_follows_mouse   = false          # hovering a window focuses it and selects its zone
 focus_follows_mouse_delay_ms = 150     # 0..2000, how long the mouse must rest on it
 ```
@@ -221,6 +222,14 @@ focus_follows_mouse_delay_ms = 150     # 0..2000, how long the mouse must rest o
 `drag_without_modifier` decides what happens to a tiled window that you drag without the modifier key: return to its zone, float where you dropped it (short drags still snap back), or stay there while remaining in its stack.
 
 `stacked_windows = "behind"` leaves stacked windows open behind the active one, so they stay in <kbd>Alt</kbd>+<kbd>Tab</kbd> and on the taskbar. The catch: you can see them through a transparent window, or around an app that refuses to fill its zone.
+
+`hide_title_bars = true` hides the title bars of tiled windows. A window gets its title bar back when it floats or is maximized, and when WMStack quits. A few things to know:
+
+- A strip a few pixels high stays at the top. It belongs to the frame that gives the window its shadow, its rounded corners and edges you can drag.
+- Apps that draw their own title bar, such as browsers, File Explorer and many newer apps, keep it.
+- Without a title bar there are no buttons to click and nothing to drag the window by. Give `close_window`, `minimize_window` and `toggle_maximize` a [shortcut](#keybindings), and move windows with the keyboard.
+
+To hide it only for some apps, or to keep it for some, use `hide_title_bar` in `[[rules]]`. `toggle_title_bar` changes it for one window until you close it or quit WMStack. **Restore All Windows** also brings title bars back, until the config is reloaded.
 
 `virtual_desktops = true` (the default) keeps separate monitor layouts, stacks and zone selection for each desktop in memory while WMStack runs; `false` uses shared state. Switching this option with **Reload Config** restores hidden windows without activating them, clears stack memberships and resets layouts to `default_layout`. Explicit Task View transfers stay on their destination desktop: `auto_arrange` can place them in that desktop's layout; otherwise they remain floating.
 </details>
@@ -277,9 +286,13 @@ layout  = "main_60_40"    # switch that monitor to this layout first
 [[rules]]
 title = "Calculator"
 float = true              # never tile
+
+[[rules]]
+class = "ConsoleWindowClass"   # classic console windows
+hide_title_bar = true          # while tiled; false keeps it despite hide_title_bars = true
 ```
 
-Rules apply to new windows and, with `auto_arrange`, to windows that are already open. Only new windows switch the `layout`.
+Rules apply to new windows and, with `auto_arrange`, to windows that are already open. Only new windows switch the `layout`. The first rule that matches a window decides where it goes, and the first one with `hide_title_bar` decides about its title bar.
 </details>
 
 <details id="keybindings">
@@ -327,6 +340,7 @@ close_window         = "none"
 minimize_window      = "none"
 toggle_maximize      = "none"   # a tiled window goes back to its zone
 toggle_always_on_top = "none"   # ends when WMStack quits
+toggle_title_bar     = "none"   # of a tiled window
 send_to_next_monitor = "none"   # to the emptiest zone there; floating windows keep their place and size
 send_to_prev_monitor = "none"
 ```
@@ -442,6 +456,7 @@ src/
 - **Window events** (`SetWinEventHook`) report window move/resize start and end, focus changes, window destruction and cloak changes. WMStack uses them to track drags and keep stack membership consistent with Task View transfers. A registry notification reports desktop switches, also when the foreground window stays the same or the desktop is empty. A check once per second catches anything the events miss.
 - A **low-level keyboard hook** catches your configured shortcuts before Explorer does, so <kbd>Win</kbd>+arrow keys reach WMStack instead of Windows Snap. It runs on its own thread, so typing never waits for WMStack to place windows. `RegisterHotKey` is registered as a backup for when an elevated window has focus.
 - **Hidden stack windows** (unless `stacked_windows = "behind"`) are hidden with `ShowWindow(SW_HIDE)` and shown again when you cycle to them on their desktop, explicitly restore them or exit WMStack. Each hidden window is also recorded on disk (handle, process ID and window class), so the next run can show them if WMStack was killed. Recovery shows a window only if its process ID and class still match, because Windows reuses window handles.
+- **Hidden title bars** (only with `hide_title_bars`, `hide_title_bar` or `toggle_title_bar`) are taken away by removing the `WS_CAPTION` style. The windows are recorded on disk in the same way, in `title-bars.bin`, so the next run can put the title bars back if WMStack was killed.
 - **Virtual desktop ownership** uses the public Windows virtual desktop API; identifying the current desktop also reads Explorer's desktop ID from the registry, using the Windows 11 global or Windows 10 session value without modifying either. This follows the PowerToys approach and does not use undocumented COM interfaces. Layouts and stacks are kept separately in memory; managed windows are never moved between desktops by WMStack.
 - **Monitor geometry** is cached and refreshed when the display or taskbar changes and when a drag starts, instead of on every 16 ms drag poll.
 - **Placement** reads `DWMWA_EXTENDED_FRAME_BOUNDS` to account for invisible window borders, so windows fit their zones exactly on any DPI.

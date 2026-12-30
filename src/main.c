@@ -617,6 +617,10 @@ static void handle_hotkey(WPARAM action_id) {
             zones_toggle_always_on_top(active);
             break;
 
+        case ACTION_TOGGLE_TITLE_BAR:
+            zones_toggle_title_bar(active);
+            break;
+
         case ACTION_SEND_TO_NEXT_MONITOR:
         case ACTION_SEND_TO_PREV_MONITOR: {
             HMONITOR from = nullptr;

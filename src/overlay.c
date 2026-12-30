@@ -1048,6 +1048,8 @@ static void sync_border_with_foreground(void) {
     if (!hooks_sync_virtual_desktop()) {
         return;
     }
+    hooks_begin_work(); // An app that maximized itself gets its title bar back
+    hooks_end_work();
     HWND fg = get_foreground_root();
 
     if (fg == g_last_observed_fg) {

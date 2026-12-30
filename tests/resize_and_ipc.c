@@ -317,6 +317,11 @@ static void test_ipc_windows(HMONITOR hmon) {
     CHECK(says(entry(hwnd), "\"always_on_top\":true"));
     CHECK(says(ask("{\"cmd\":\"always_on_top\",\"window\":%u}", id), "\"ok\":true"));
     CHECK(says(entry(hwnd), "\"always_on_top\":false"));
+    CHECK(says(entry(hwnd), "\"title_bar_hidden\":false"));
+    CHECK(says(ask("{\"cmd\":\"title_bar\",\"window\":%u}", id), "\"ok\":true"));
+    CHECK(says(entry(hwnd), "\"title_bar_hidden\":true"));
+    CHECK(says(ask("{\"cmd\":\"toggle_title_bar\",\"window\":%u}", id), "\"ok\":true"));
+    CHECK(says(entry(hwnd), "\"title_bar_hidden\":false"));
     CHECK(says(ask("{\"cmd\":\"send_to_monitor\",\"arg\":\"99\",\"window\":%u}", id), "unknown monitor"));
     CHECK(says(ask("{\"cmd\":\"close\",\"window\":%u}", (unsigned)(uintptr_t)tool), "no such app window"));
     CHECK(says(ask("{\"cmd\":\"close\",\"window\":%u}", (unsigned)(uintptr_t)GetShellWindow()), "no such app window"));

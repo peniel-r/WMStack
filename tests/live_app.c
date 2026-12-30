@@ -40,7 +40,8 @@ static const char *TEST_CONFIG =
     "toggle_always_on_top = \"Ctrl+F15\"\n"
     "toggle_maximize = \"Ctrl+F16\"\n"
     "minimize_window = \"Ctrl+F17\"\n"
-    "close_window = \"Ctrl+F18\"\n";
+    "close_window = \"Ctrl+F18\"\n"
+    "toggle_title_bar = \"Ctrl+F19\"\n";
 
 typedef struct {
     BOOL  arranging, dock_moving, snap_sizing;
@@ -53,7 +54,7 @@ typedef struct {
 } Owner;
 
 static wchar_t g_app_path[MAX_PATH];
-static wchar_t g_dir[MAX_PATH], g_config[MAX_PATH], g_journal[MAX_PATH];
+static wchar_t g_dir[MAX_PATH], g_config[MAX_PATH], g_journal[MAX_PATH], g_bars[MAX_PATH];
 static HANDLE  g_app;
 static Owner   g_owners[MAX_OWNERS];
 static size_t  g_owner_count;
@@ -227,6 +228,24 @@ static bool moves(const char *cmd, const char *arg, HWND hwnd) {
     return send(cmd, arg, hwnd, reply, sizeof(reply)) && strstr(reply, "\"moved\":true") != nullptr;
 }
 
+static bool caption(HWND hwnd) {
+    return (GetWindowLongPtrW(hwnd, GWL_STYLE) & WS_CAPTION) == WS_CAPTION;
+}
+
+static bool hide_title_bar(HWND hwnd) {
+    char reply[8192] = {};
+    return caption(hwnd) && send("title_bar", "", hwnd, reply, sizeof(reply)) &&
+           strstr(reply, "\"ok\":true") != nullptr && !caption(hwnd);
+}
+
+static bool all_captions(const Owner *owner) {
+    size_t n = 0;
+    for (size_t i = 0; i < owner->count; i++) {
+        n += caption(owner->hwnd[i]);
+    }
+    return n == owner->count;
+}
+
 static bool answers(void) {
     char reply[8192] = {};
     return send("query", "", nullptr, reply, sizeof(reply)) && strstr(reply, "\"monitors\"") != nullptr;
@@ -302,15 +321,18 @@ static void test_killed(void) {
     REQUIRE(WAIT(answers()));
     Owner *a = start_owner("a", 3, 200, 200);
     REQUIRE(WAIT(visible(a) == 1 && file_exists(g_journal)));
+    REQUIRE(hide_title_bar(a->hwnd[0]) && hide_title_bar(a->hwnd[2])); // One hidden in the stack, one not
 
     kill_app();
     settle(200);
+    report(!all_captions(a) && file_exists(g_bars), "and two without a title bar, with a journal too");
     report(visible(a) == 1 && file_exists(g_journal), "killing WMStack leaves two windows hidden and a journal");
 
     start_app();
     report(WAIT(visible(a) == 3), "the next start shows them again");
     REQUIRE(WAIT(answers()));
     report(WAIT(!file_exists(g_journal)), "and removes the journal");
+    report(WAIT(all_captions(a) && !file_exists(g_bars)), "their title bars are back as well");
     report(command("quit", "") && app_exited(5000), "WMStack quits");
     report(WAIT(snap_is_original()), "quitting after a kill and restart turns Windows Snap back on");
     restore_snap();
@@ -325,6 +347,8 @@ static void test_killed_with_hung_app(void) {
     Owner *b = start_owner("b", 2, 200, 200);
     REQUIRE(WAIT(visible(hung) == 0 && visible(b) == 1));
 
+    REQUIRE(hide_title_bar(hung->hwnd[0]) && hide_title_bar(b->hwnd[0]));
+
     PostMessageW(hung->hwnd[0], WM_TEST_HANG, HANG_MS, 0);
     ULONGLONG hung_until = GetTickCount64() + HANG_MS;
     settle(100);
@@ -333,9 +357,11 @@ static void test_killed_with_hung_app(void) {
     bool shown = WAIT_MS(visible(b) == 2, 3000);
     bool alive = WAIT_MS(answers(), 1500);
     bool in_time = GetTickCount64() < hung_until;
+    report(all_captions(b) && in_time, "their title bars are back while an app does not respond");
     report(shown && in_time, "an app that does not respond does not hold up the other windows");
     report(alive && in_time, "or the start of WMStack");
     report(WAIT_MS(visible(hung) == 1, HANG_MS + 3000), "its own window comes back once it responds");
+    report(WAIT(all_captions(hung) && !file_exists(g_bars)), "and so does its title bar");
     REQUIRE(WAIT(answers()));
 
     // The same when quitting: the hidden window belongs to an app that does not respond
@@ -359,11 +385,13 @@ static void test_crash(void) {
     REQUIRE(WAIT(answers()));
     Owner *a = start_owner("crash", 3, 200, 200);
     REQUIRE(WAIT(visible(a) == 1));
+    REQUIRE(hide_title_bar(a->hwnd[0]) && hide_title_bar(a->hwnd[2]));
     // An access violation: a thread of WMStack that starts at an address without code
     HANDLE thread = CreateRemoteThread(g_app, nullptr, 0, (LPTHREAD_START_ROUTINE)(uintptr_t)0x10, nullptr, 0, nullptr);
     REQUIRE(thread != nullptr);
     CloseHandle(thread);
     report(WAIT_MS(visible(a) == 3, 8000), "a crash shows the hidden windows without a restart");
+    report(WAIT(all_captions(a) && !file_exists(g_bars)), "and brings the title bars back");
     report(WAIT(snap_is_original()), "and turns Windows Snap back on");
     if (!app_exited(3000)) {
         kill_app(); // Held by Windows Error Reporting
@@ -614,6 +642,26 @@ static void test_shortcuts(const Screen *p, const Screen *s, HWND hwnd) {
     report(shortcut(hwnd, VK_F18) && WAIT(!IsWindow(hwnd)), "shortcut: close");
 }
 
+// Expects `hwnd` tiled on the primary monitor, and leaves it there
+static void test_title_bar(const Screen *p, const Screen *s, HWND hwnd) {
+    report(shortcut(hwnd, VK_F19) && WAIT(!caption(hwnd) && fits_any(hwnd, p)), "shortcut: hide the title bar");
+    bool ok = report(moves("send_to_monitor", s->device, hwnd) && WAIT(fits_any(hwnd, s)) && !caption(hwnd),
+                     "a window without a title bar fits at the other scaling");
+    if (!ok) {
+        show_misfit(hwnd, s);
+    }
+    POINT at = {};
+    ClientToScreen(hwnd, &at);
+    printf("INFO %ld pixels above the content at %u DPI\n", at.y - frame_of(hwnd).top, s->dpi);
+    report(shortcut(hwnd, VK_F19) && WAIT(caption(hwnd) && fits_any(hwnd, s)), "shortcut: show it there");
+    report(shortcut(hwnd, VK_F19) && WAIT(!caption(hwnd) && fits_any(hwnd, s)), "and hide it there");
+    ok = report(moves("send_to_monitor", p->device, hwnd) && WAIT(fits_any(hwnd, p)) && !caption(hwnd), "back again");
+    if (!ok) {
+        show_misfit(hwnd, p);
+    }
+    report(shortcut(hwnd, VK_F19) && WAIT(caption(hwnd) && fits_any(hwnd, p)), "and with its title bar");
+}
+
 static void test_editor(const Screen *s, HWND sw) {
     REQUIRE(snap_to(sw, s, 1));
     report(command("edit_layout", ""), "the layout editor opens");
@@ -731,6 +779,7 @@ static void test_displays(void) {
     test_unplug(&p, &s, so);
     Owner *last = start_owner("keys", 1, p.work.left + 100, p.work.top + 100);
     REQUIRE(WAIT(fits_any(last->hwnd[0], &p)));
+    test_title_bar(&p, &s, last->hwnd[0]);
     test_shortcuts(&p, &s, last->hwnd[0]);
 
     report(command("quit", "") && app_exited(5000), "WMStack quits");
@@ -751,6 +800,7 @@ static void cleanup(void) {
     restore_snap();
     if (g_dir[0] != L'\0') {
         const wchar_t *files[] = { L"\\wmstack\\hidden-windows.bin", L"\\wmstack\\hidden-windows.bin.tmp",
+                                   L"\\wmstack\\title-bars.bin", L"\\wmstack\\title-bars.bin.tmp",
                                    L"\\wmstack\\state.toml", L"\\wmstack", L"\\test.toml", L"" };
         for (size_t i = 0; i < sizeof(files) / sizeof(files[0]); i++) {
             wchar_t path[MAX_PATH] = {};
@@ -775,6 +825,7 @@ static void prepare(const char *app) {
     REQUIRE(SetEnvironmentVariableW(L"APPDATA", g_dir));
     swprintf(g_config, MAX_PATH, L"%ls\\test.toml", g_dir);
     swprintf(g_journal, MAX_PATH, L"%ls\\wmstack\\hidden-windows.bin", g_dir);
+    swprintf(g_bars, MAX_PATH, L"%ls\\wmstack\\title-bars.bin", g_dir);
     HANDLE f = CreateFileW(g_config, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     DWORD written = 0;
     REQUIRE(f != INVALID_HANDLE_VALUE);
