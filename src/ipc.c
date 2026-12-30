@@ -872,19 +872,27 @@ static void drop_subscriber(size_t i) {
     InterlockedExchange(&g_ipc_has_subscribers, g_subscriber_count > 0);
 }
 
+// Sends a line only if it differs from the last one
+static void broadcast_state(const char *state) {
+    if (strcmp(state, g_sent_state) == 0) {
+        return;
+    }
+    strcpy(g_sent_state, state);
+    for (size_t i = g_subscriber_count; i-- > 0;) {
+        if (!pipe_send(g_subscribers[i], g_sent_state)) {
+            drop_subscriber(i); // Gone, or too slow to keep up
+        }
+    }
+}
+
 static void send_state_to_subscribers(void) {
     IpcRequest *req = request_create();
     if (req == nullptr) {
         return;
     }
     strcpy(req->request, "{\"cmd\":\"query\"}");
-    if (run_on_main_thread(req) && strcmp(req->reply, g_sent_state) != 0) {
-        strcpy(g_sent_state, req->reply);
-        for (size_t i = g_subscriber_count; i-- > 0;) {
-            if (!pipe_send(g_subscribers[i], req->reply)) {
-                drop_subscriber(i); // Gone, or too slow to keep up
-            }
-        }
+    if (run_on_main_thread(req)) {
+        broadcast_state(req->reply);
     }
     request_release(req);
 }
@@ -908,9 +916,7 @@ static bool add_subscriber(HANDLE pipe) {
     strcpy(req->request, "{\"cmd\":\"query\"}");
     bool ok = run_on_main_thread(req) && pipe_send(pipe, req->reply);
     if (ok) {
-        if (g_subscriber_count == 0) {
-            strcpy(g_sent_state, req->reply);
-        }
+        broadcast_state(req->reply); // Or the next change would repeat this line to the new one
         g_subscribers[g_subscriber_count++] = pipe;
         InterlockedExchange(&g_ipc_has_subscribers, 1);
         SetEvent(g_ipc_changed_event); // Something may have changed in between
