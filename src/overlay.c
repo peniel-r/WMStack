@@ -4,6 +4,7 @@
 #include "hooks.h"
 #include "ipc.h"
 #include "motion.h"
+#include "style.h"
 #include "zones.h"
 
 #include <dwmapi.h>
@@ -11,6 +12,7 @@
 #include <shellscalingapi.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 static const wchar_t *OVERLAY_CLASS_NAME = L"WMStackZoneOverlayClass";
@@ -377,35 +379,112 @@ static UINT monitor_dpi(HMONITOR hmon) {
     UINT x = 96, y = 96;
     return SUCCEEDED(GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &x, &y)) ? x : 96;
 }
-static void fixup_gdi_text_alpha(RECT rc, uint32_t bg_premul) {
-    int x0 = (rc.left < 0) ? 0 : rc.left;
-    int y0 = (rc.top < 0) ? 0 : rc.top;
-    int x1 = (rc.right > g_dib_w) ? g_dib_w : rc.right;
-    int y1 = (rc.bottom > g_dib_h) ? g_dib_h : rc.bottom;
 
-    if (x0 >= x1 || y0 >= y1) {
-        return;
+static inline uint32_t blend_premul_over(uint32_t dst, uint8_t sr, uint8_t sg, uint8_t sb, uint8_t sa) {
+    if (sa == 0) {
+        return dst;
+    }
+    uint32_t spr = ((uint32_t)sr * sa + 127u) / 255u;
+    uint32_t spg = ((uint32_t)sg * sa + 127u) / 255u;
+    uint32_t spb = ((uint32_t)sb * sa + 127u) / 255u;
+    if (sa == 255u || (dst >> 24) == 0) {
+        return ((uint32_t)sa << 24) | (spr << 16) | (spg << 8) | spb;
     }
 
-    uint32_t bg_a = (bg_premul >> 24) & 0xFFu;
-    uint32_t bg_r = (bg_premul >> 16) & 0xFFu;
-    uint32_t den  = (bg_r < 255u) ? (255u - bg_r) : 1u;
+    uint32_t inv = 255u - sa;
+    uint32_t da  = (dst >> 24) & 0xFFu;
+    uint32_t dpr = (dst >> 16) & 0xFFu;
+    uint32_t dpg = (dst >> 8) & 0xFFu;
+    uint32_t dpb = dst & 0xFFu;
 
-    for (int y = y0; y < y1; y++) {
-        uint32_t *row = g_dib_pixels + (size_t)y * (size_t)g_dib_w;
-        for (int x = x0; x < x1; x++) {
-            uint32_t px = row[x];
-            if ((px >> 24) == 0 && px != 0) {
-                uint32_t out_r = (px >> 16) & 0xFFu;
-                uint32_t num   = (out_r > bg_r) ? (out_r - bg_r) : 0u;
-                uint32_t new_a = bg_a + ((255u - bg_a) * num + den / 2u) / den;
-                if (new_a > 255u) {
-                    new_a = 255u;
-                }
-                row[x] = (px & 0x00FFFFFFu) | (new_a << 24);
+    uint32_t oa  = sa  + (da  * inv + 127u) / 255u;
+    uint32_t opr = spr + (dpr * inv + 127u) / 255u;
+    uint32_t opg = spg + (dpg * inv + 127u) / 255u;
+    uint32_t opb = spb + (dpb * inv + 127u) / 255u;
+    if (oa > 255u) oa = 255u;
+    if (opr > 255u) opr = 255u;
+    if (opg > 255u) opg = 255u;
+    if (opb > 255u) opb = 255u;
+    return (oa << 24) | (opr << 16) | (opg << 8) | opb;
+}
+
+static void draw_aa_round_rect(
+    uint32_t *pixels,
+    int stride_w,
+    int height,
+    float x0,
+    float y0,
+    float x1,
+    float y1,
+    float radius,
+    uint8_t r,
+    uint8_t g,
+    uint8_t b,
+    uint8_t a
+) {
+    if (a == 0 || x1 <= x0 || y1 <= y0) {
+        return;
+    }
+    float cx = (x0 + x1) * 0.5f;
+    float cy = (y0 + y1) * 0.5f;
+    float hx = (x1 - x0) * 0.5f;
+    float hy = (y1 - y0) * 0.5f;
+    float rr = fminf(radius, fminf(hx, hy));
+
+    int ix0 = (int)floorf(x0) - 1;
+    int iy0 = (int)floorf(y0) - 1;
+    int ix1 = (int)ceilf(x1) + 1;
+    int iy1 = (int)ceilf(y1) + 1;
+    if (ix0 < 0) ix0 = 0;
+    if (iy0 < 0) iy0 = 0;
+    if (ix1 > stride_w) ix1 = stride_w;
+    if (iy1 > height) iy1 = height;
+
+    for (int y = iy0; y < iy1; y++) {
+        uint32_t *row = pixels + (size_t)y * (size_t)stride_w;
+        float py = (float)y + 0.5f;
+        for (int x = ix0; x < ix1; x++) {
+            float px  = (float)x + 0.5f;
+            float d   = sdf_round_rect(px, py, cx, cy, hx, hy, rr);
+            float cov = clampf01(0.5f - d);
+            if (cov > 0.0f) {
+                uint8_t ea = (uint8_t)(cov * (float)a + 0.5f);
+                row[x] = blend_premul_over(row[x], r, g, b, ea);
             }
         }
     }
+}
+
+// GDI knows no alpha, so the text is drawn white on black first and then used as a mask
+static void draw_text_over(HDC dc, uint32_t *pixels, int buf_w, int buf_h, const wchar_t *text, RECT rc,
+                           UINT format, COLORREF color) {
+    RECT area = {}, buffer = { 0, 0, buf_w, buf_h };
+    if (!IntersectRect(&area, &rc, &buffer)) {
+        return;
+    }
+    size_t    w = (size_t)(area.right - area.left), h = (size_t)(area.bottom - area.top);
+    uint32_t *saved = malloc(w * h * sizeof(uint32_t));
+    if (saved == nullptr) {
+        return;
+    }
+    GdiFlush();
+    for (size_t y = 0; y < h; y++) {
+        uint32_t *row = pixels + ((size_t)area.top + y) * (size_t)buf_w + area.left;
+        memcpy(saved + y * w, row, w * sizeof(uint32_t));
+        memset(row, 0, w * sizeof(uint32_t));
+    }
+    SetBkMode(dc, TRANSPARENT);
+    SetTextColor(dc, RGB(255, 255, 255));
+    DrawTextW(dc, text, -1, &rc, format);
+    GdiFlush();
+    for (size_t y = 0; y < h; y++) {
+        uint32_t *row = pixels + ((size_t)area.top + y) * (size_t)buf_w + area.left;
+        for (size_t x = 0; x < w; x++) {
+            row[x] = blend_premul_over(saved[y * w + x], GetRValue(color), GetGValue(color), GetBValue(color),
+                                       (uint8_t)((row[x] >> 8) & 0xFFu));
+        }
+    }
+    free(saved);
 }
 
 static bool prepare_internal_window(HWND hwnd) {
@@ -425,7 +504,41 @@ static bool prepare_internal_window(HWND hwnd) {
 
 static COLORREF accent_rgb(void);
 
+static ConfigColor system_color(int index) {
+    COLORREF rgb = GetSysColor(index);
+    return (ConfigColor){ GetRValue(rgb), GetGValue(rgb), GetBValue(rgb), 255 };
+}
+
+static ConfigColor inactive_fill_color(void) {
+    return style_contrast_theme() ? system_color(COLOR_WINDOW) : config_get()->inactive_fill;
+}
+
+static ConfigColor inactive_border_color(void) {
+    return style_contrast_theme() ? system_color(COLOR_WINDOWTEXT) : config_get()->inactive_border;
+}
+
+// The text color for `fill`, which becomes opaque if no text could be read on it otherwise.
+// Contrast themes define theirs as `contrast_index`.
+static COLORREF readable_text(ConfigColor *fill, int contrast_index) {
+    if (style_contrast_theme()) {
+        return GetSysColor(contrast_index);
+    }
+    COLORREF rgb = RGB(fill->r, fill->g, fill->b), text = STYLE_LIGHT_TEXT;
+    if (!style_text_on(rgb, fill->a, &text)) {
+        fill->a = 255;
+        style_text_on(rgb, 255, &text);
+    }
+    return text;
+}
+
+static uint32_t premul(ConfigColor c) {
+    return make_premul_argb(c.a, c.r, c.g, c.b);
+}
+
 static ConfigColor active_fill_color(void) {
+    if (style_contrast_theme()) {
+        return system_color(COLOR_HIGHLIGHT);
+    }
     ConfigColor c = config_get()->active_fill;
     if (config_get()->active_fill_accent) {
         COLORREF rgb = accent_rgb();
@@ -435,6 +548,9 @@ static ConfigColor active_fill_color(void) {
 }
 
 static ConfigColor active_border_color(void) {
+    if (style_contrast_theme()) {
+        return system_color(COLOR_HIGHLIGHTTEXT);
+    }
     ConfigColor c = config_get()->active_border;
     if (config_get()->active_border_accent) {
         COLORREF rgb = accent_rgb();
@@ -467,7 +583,6 @@ static HFONT create_overlay_font(int size, int weight, UINT dpi) {
 }
 
 static void draw_zone_card(const MonitorZones *mon, size_t i, bool hovered, UINT dpi) {
-    const WMStackConfig *cfg = config_get();
     RECT card = zone_card_rect(mon, i, dpi);
     OffsetRect(&card, -mon->work_area.left, -mon->work_area.top);
     if (card.right <= card.left || card.bottom <= card.top) {
@@ -478,8 +593,8 @@ static void draw_zone_card(const MonitorZones *mon, size_t i, bool hovered, UINT
     uint32_t fill   = 0;
     uint32_t border = 0;
     if (!hovered) {
-        fill   = make_premul_argb(cfg->inactive_fill.a, cfg->inactive_fill.r, cfg->inactive_fill.g, cfg->inactive_fill.b);
-        border = make_premul_argb(cfg->inactive_border.a, cfg->inactive_border.r, cfg->inactive_border.g, cfg->inactive_border.b);
+        fill   = premul(inactive_fill_color());
+        border = premul(inactive_border_color());
     }
     int thick = MulDiv(1, (int)dpi, 96);
     paint_card(g_dib_pixels, g_dib_w, g_dib_h, card, corner_radius_px(dpi), thick < 1 ? 1 : thick, fill, border);
@@ -499,19 +614,31 @@ static void draw_zone_card(const MonitorZones *mon, size_t i, bool hovered, UINT
     size_t stacked = mon->zones[i].count;
     swprintf(sub_buf, 128, L"%ls  |  %zu window%ls", zones_layout_name(mon->layout), stacked, stacked == 1 ? L"" : L"s");
 
-    SetBkMode(g_mem_dc, TRANSPARENT);
-    SetTextColor(g_mem_dc, RGB(255, 255, 255));
     HFONT title_font = create_overlay_font(28, FW_BOLD, dpi);
     HFONT sub_font   = create_overlay_font(13, FW_SEMIBOLD, dpi);
-    HGDIOBJ prev     = SelectObject(g_mem_dc, title_font);
-    DrawTextW(g_mem_dc, num_buf, -1, &num_rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-    SelectObject(g_mem_dc, sub_font);
-    DrawTextW(g_mem_dc, sub_buf, -1, &sub_rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    HGDIOBJ prev     = SelectObject(g_mem_dc, sub_font);
+    SIZE sub_size    = {};
+    GetTextExtentPoint32W(g_mem_dc, sub_buf, (int)wcslen(sub_buf), &sub_size);
+
+    // Where the desktop shows through too much to read the text, it gets a solid plate
+    ConfigColor back = hovered ? active_fill_color() : inactive_fill_color();
+    BYTE        seen = back.a;
+    COLORREF    text = readable_text(&back, hovered ? COLOR_HIGHLIGHTTEXT : COLOR_WINDOWTEXT);
+    if (back.a != seen) {
+        int  half  = sub_size.cx / 2 + MulDiv(16, (int)dpi, 96), mid_x = (inner.left + inner.right) / 2;
+        RECT plate = { mid_x - half, num_rc.top - MulDiv(8, (int)dpi, 96), mid_x + half, sub_rc.bottom + MulDiv(4, (int)dpi, 96) };
+        if (IntersectRect(&plate, &plate, &inner)) {
+            draw_aa_round_rect(g_dib_pixels, g_dib_w, g_dib_h, (float)plate.left, (float)plate.top, (float)plate.right,
+                               (float)plate.bottom, (float)corner_radius_px(dpi), back.r, back.g, back.b, 255);
+        }
+    }
+    constexpr UINT CENTERED = DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX;
+    draw_text_over(g_mem_dc, g_dib_pixels, g_dib_w, g_dib_h, sub_buf, sub_rc, CENTERED, text);
+    SelectObject(g_mem_dc, title_font);
+    draw_text_over(g_mem_dc, g_dib_pixels, g_dib_w, g_dib_h, num_buf, num_rc, CENTERED, text);
     SelectObject(g_mem_dc, prev);
     DeleteObject(title_font);
     DeleteObject(sub_font);
-    GdiFlush();
-    fixup_gdi_text_alpha(inner, fill);
 }
 
 static BYTE overlay_alpha(void) {
@@ -558,6 +685,24 @@ static void apply_highlight(void) {
     g_highlight_shown = true;
 }
 
+static void color_highlight(void) {
+    static ConfigColor shown_fill = {}, shown_edge = {};
+    ConfigColor fill = active_fill_color(), edge = active_border_color();
+    if (g_highlight_brush != nullptr && memcmp(&fill, &shown_fill, sizeof(fill)) == 0 &&
+        memcmp(&edge, &shown_edge, sizeof(edge)) == 0) {
+        return;
+    }
+    if (g_highlight_brush != nullptr) {
+        DeleteObject(g_highlight_brush);
+    }
+    g_highlight_brush = CreateSolidBrush(RGB(fill.r, fill.g, fill.b));
+    shown_fill        = fill;
+    shown_edge        = edge;
+    InvalidateRect(g_highlight_hwnd, nullptr, TRUE);
+    COLORREF rim = RGB(edge.r, edge.g, edge.b); // Windows 11 draws the border; Windows 10 ignores it
+    DwmSetWindowAttribute(g_highlight_hwnd, 34 /* DWMWA_BORDER_COLOR */, &rim, sizeof(rim));
+}
+
 static void move_highlight(const MonitorZones *mon, int zone_idx, UINT dpi) {
     if (g_highlight_hwnd == nullptr) {
         return;
@@ -569,19 +714,11 @@ static void move_highlight(const MonitorZones *mon, int zone_idx, UINT dpi) {
     }
 
     RECT card = zone_card_rect(mon, (size_t)zone_idx, dpi);
+    color_highlight();
     if (!g_highlight_shown) {
-        ConfigColor fill = active_fill_color(), edge = active_border_color();
-        if (g_highlight_brush != nullptr) {
-            DeleteObject(g_highlight_brush);
-        }
-        g_highlight_brush = CreateSolidBrush(RGB(fill.r, fill.g, fill.b));
-        InvalidateRect(g_highlight_hwnd, nullptr, FALSE);
-
-        // Windows 11 draws the rounded corners and the border; Windows 10 ignores both
-        DWORD    corners = corner_radius_px(96) > 0 ? 2u : 1u; // DWMWCP_ROUND : DWMWCP_DONOTROUND
-        COLORREF rim     = RGB(edge.r, edge.g, edge.b);
+        // Windows 11 rounds the corners; Windows 10 ignores this
+        DWORD corners = corner_radius_px(96) > 0 ? 2u : 1u; // DWMWCP_ROUND : DWMWCP_DONOTROUND
         DwmSetWindowAttribute(g_highlight_hwnd, 33 /* DWMWA_WINDOW_CORNER_PREFERENCE */, &corners, sizeof(corners));
-        DwmSetWindowAttribute(g_highlight_hwnd, 34 /* DWMWA_BORDER_COLOR */, &rim, sizeof(rim));
 
         // Grow out of the zone's center
         RECT small = card;
@@ -639,6 +776,9 @@ static void update_hovered_card(MonitorZones *mon, int old_idx, int new_idx) {
     move_highlight(mon, new_idx, dpi);
 }
 static COLORREF accent_rgb(void) {
+    if (style_contrast_theme()) {
+        return GetSysColor(COLOR_HIGHLIGHT);
+    }
     // Windows 10/11 stores the live System Accent Color as ABGR DWORD here
     DWORD abgr = 0;
     DWORD size = sizeof(abgr);
@@ -656,10 +796,11 @@ static COLORREF accent_rgb(void) {
 
 static COLORREF resolve_selection_border_rgb(uint8_t *out_alpha) {
     const ConfigSelectionBorder *cfg = &config_get()->selection_border;
+    bool contrast = style_contrast_theme();
     if (out_alpha != nullptr) {
-        *out_alpha = cfg->alpha;
+        *out_alpha = contrast ? 255 : cfg->alpha;
     }
-    return cfg->use_accent_color ? accent_rgb()
+    return cfg->use_accent_color || contrast ? accent_rgb()
                                  : RGB(cfg->custom_color.r, cfg->custom_color.g, cfg->custom_color.b);
 }
 
@@ -912,13 +1053,27 @@ static LRESULT CALLBACK border_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPAR
             return MA_NOACTIVATE;
 
         case WM_DWMCOLORIZATIONCOLORCHANGED:
-            PostMessageW(hwnd, WM_REFRESH_BORDER, 0, 0);
+        case WM_SYSCOLORCHANGE: // A contrast theme was turned on, off or changed
+        case WM_THEMECHANGED:
+            if (hwnd == g_border_hwnds[0]) { // All four get it
+                PostMessageW(hwnd, WM_REFRESH_BORDER, 0, 0);
+            }
             return 0;
 
-        case WM_REFRESH_BORDER:
-            g_badge_look = (BadgeLook){}; // It uses the accent color too
+        case WM_REFRESH_BORDER: {
+            // Everything else uses these colors too
+            BadgeLook badge = g_badge_look;
+            g_badge_look    = (BadgeLook){};
+            if (g_badge_visible) {
+                overlay_show_stack_indicator(badge.hmon, badge.zone_idx);
+            }
+            MonitorZones *mon = g_visible ? zones_get_monitor(g_cached_hmon) : nullptr;
+            if (mon != nullptr) {
+                render_and_present(mon, g_cached_hover);
+            }
             overlay_update_selection_border();
             return 0;
+        }
         default:
             break;
     }
@@ -1016,7 +1171,9 @@ static LRESULT CALLBACK overlay_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPA
                 } else if (!g_border_reveal.active) {
                     overlay_hide_selection_border();
                 } else if (g_border_visible) {
-                    draw_border(g_border_drawn, border_effective_alpha(config_get()->selection_border.alpha));
+                    uint8_t alpha = 255;
+                    resolve_selection_border_rgb(&alpha);
+                    draw_border(g_border_drawn, border_effective_alpha(alpha));
                 }
                 return 0;
             }
@@ -1522,81 +1679,6 @@ static HICON get_window_small_icon(HWND hwnd) {
     return (HICON)GetClassLongPtrW(hwnd, GCLP_HICON);
 }
 
-static inline uint32_t blend_premul_over(uint32_t dst, uint8_t sr, uint8_t sg, uint8_t sb, uint8_t sa) {
-    if (sa == 0) {
-        return dst;
-    }
-    uint32_t spr = ((uint32_t)sr * sa + 127u) / 255u;
-    uint32_t spg = ((uint32_t)sg * sa + 127u) / 255u;
-    uint32_t spb = ((uint32_t)sb * sa + 127u) / 255u;
-    if (sa == 255u || (dst >> 24) == 0) {
-        return ((uint32_t)sa << 24) | (spr << 16) | (spg << 8) | spb;
-    }
-
-    uint32_t inv = 255u - sa;
-    uint32_t da  = (dst >> 24) & 0xFFu;
-    uint32_t dpr = (dst >> 16) & 0xFFu;
-    uint32_t dpg = (dst >> 8) & 0xFFu;
-    uint32_t dpb = dst & 0xFFu;
-
-    uint32_t oa  = sa  + (da  * inv + 127u) / 255u;
-    uint32_t opr = spr + (dpr * inv + 127u) / 255u;
-    uint32_t opg = spg + (dpg * inv + 127u) / 255u;
-    uint32_t opb = spb + (dpb * inv + 127u) / 255u;
-    if (oa > 255u) oa = 255u;
-    if (opr > 255u) opr = 255u;
-    if (opg > 255u) opg = 255u;
-    if (opb > 255u) opb = 255u;
-    return (oa << 24) | (opr << 16) | (opg << 8) | opb;
-}
-
-static void draw_aa_round_rect(
-    uint32_t *pixels,
-    int stride_w,
-    int height,
-    float x0,
-    float y0,
-    float x1,
-    float y1,
-    float radius,
-    uint8_t r,
-    uint8_t g,
-    uint8_t b,
-    uint8_t a
-) {
-    if (a == 0 || x1 <= x0 || y1 <= y0) {
-        return;
-    }
-    float cx = (x0 + x1) * 0.5f;
-    float cy = (y0 + y1) * 0.5f;
-    float hx = (x1 - x0) * 0.5f;
-    float hy = (y1 - y0) * 0.5f;
-    float rr = fminf(radius, fminf(hx, hy));
-
-    int ix0 = (int)floorf(x0) - 1;
-    int iy0 = (int)floorf(y0) - 1;
-    int ix1 = (int)ceilf(x1) + 1;
-    int iy1 = (int)ceilf(y1) + 1;
-    if (ix0 < 0) ix0 = 0;
-    if (iy0 < 0) iy0 = 0;
-    if (ix1 > stride_w) ix1 = stride_w;
-    if (iy1 > height) iy1 = height;
-
-    for (int y = iy0; y < iy1; y++) {
-        uint32_t *row = pixels + (size_t)y * (size_t)stride_w;
-        float py = (float)y + 0.5f;
-        for (int x = ix0; x < ix1; x++) {
-            float px  = (float)x + 0.5f;
-            float d   = sdf_round_rect(px, py, cx, cy, hx, hy, rr);
-            float cov = clampf01(0.5f - d);
-            if (cov > 0.0f) {
-                uint8_t ea = (uint8_t)(cov * (float)a + 0.5f);
-                row[x] = blend_premul_over(row[x], r, g, b, ea);
-            }
-        }
-    }
-}
-
 static void draw_aa_round_rect_border(
     uint32_t *pixels,
     int stride_w,
@@ -1681,33 +1763,6 @@ static void fixup_icon_alpha_buf(uint32_t *pixels, int stride_w, int height, REC
             uint32_t px = row[x];
             if ((px >> 24) == 0 && (px & 0x00FFFFFFu) != 0) {
                 row[x] = px | 0xFF000000u;
-            }
-        }
-    }
-}
-
-static void fixup_text_alpha_buf(uint32_t *pixels, int stride_w, int height, RECT rc, uint32_t bg_premul) {
-    int x0 = (rc.left < 0) ? 0 : rc.left;
-    int y0 = (rc.top < 0) ? 0 : rc.top;
-    int x1 = (rc.right > stride_w) ? stride_w : rc.right;
-    int y1 = (rc.bottom > height) ? height : rc.bottom;
-    if (x0 >= x1 || y0 >= y1) {
-        return;
-    }
-    uint32_t bg_a = (bg_premul >> 24) & 0xFFu;
-    uint32_t bg_r = (bg_premul >> 16) & 0xFFu;
-    uint32_t den  = (bg_r < 255u) ? (255u - bg_r) : 1u;
-
-    for (int y = y0; y < y1; y++) {
-        uint32_t *row = pixels + (size_t)y * (size_t)stride_w;
-        for (int x = x0; x < x1; x++) {
-            uint32_t px = row[x];
-            if ((px >> 24) == 0 && px != 0) {
-                uint32_t out_r = (px >> 16) & 0xFFu;
-                uint32_t num   = (out_r > bg_r) ? (out_r - bg_r) : 0u;
-                uint32_t new_a = bg_a + ((255u - bg_a) * num + den / 2u) / den;
-                if (new_a > 255u) new_a = 255u;
-                row[x] = (px & 0x00FFFFFFu) | (new_a << 24);
             }
         }
     }
@@ -1865,18 +1920,21 @@ void overlay_show_stack_indicator(HMONITOR hmon, size_t zone_idx) {
                 HFONT font = CreateFontW(
                     -MulDiv(12, (int)dpi, 96), 0, 0, 0, FW_SEMIBOLD,
                     FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
-                    CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE,
+                    CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY, DEFAULT_PITCH | FF_DONTCARE,
                     L"Segoe UI"
                 );
                 HGDIOBJ prev_font = (font != nullptr) ? SelectObject(mem_dc, font) : nullptr;
-                SetBkMode(mem_dc, TRANSPARENT);
 
-                ConfigColor tab_fill = active_fill_color();
-                ConfigColor tab_rim  = active_border_color();
-                uint32_t bg_norm   = make_premul_argb(215, 20, 26, 36);
-                uint32_t bg_active = make_premul_argb(230, tab_fill.r, tab_fill.g, tab_fill.b);
-                uint32_t bd_norm   = make_premul_argb(220, cfg->inactive_border.r, cfg->inactive_border.g, cfg->inactive_border.b);
-                uint32_t bd_active = make_premul_argb(255, tab_rim.r, tab_rim.g, tab_rim.b);
+                bool        contrast   = style_contrast_theme();
+                ConfigColor tab_fill   = contrast ? system_color(COLOR_WINDOW) : (ConfigColor){ 20, 26, 36, 215 };
+                ConfigColor tab_edge   = inactive_border_color();
+                ConfigColor front_fill = active_fill_color();
+                ConfigColor front_edge = active_border_color();
+                tab_edge.a   = contrast ? 255 : 220;
+                front_fill.a = contrast ? 255 : 230;
+                front_edge.a = 255;
+                COLORREF tab_text   = readable_text(&tab_fill, COLOR_WINDOWTEXT);
+                COLORREF front_text = readable_text(&front_fill, COLOR_HIGHLIGHTTEXT);
 
                 int gap       = MulDiv(3, (int)dpi, 96);
                 int total_gap = gap * (int)(z->count - 1);
@@ -1897,8 +1955,8 @@ void overlay_show_stack_indicator(HMONITOR hmon, size_t zone_idx) {
                     }
                     RECT tab_rc     = { tx, 0, tx + tab_w, pill_h };
                     bool active_tab = (w_idx == z->active_idx);
-                    uint32_t fill   = active_tab ? bg_active : bg_norm;
-                    uint32_t border = active_tab ? bd_active : bd_norm;
+                    uint32_t fill   = premul(active_tab ? front_fill : tab_fill);
+                    uint32_t border = premul(active_tab ? front_edge : tab_edge);
 
                     fill_rect_buf(pixels, win_w, win_h, tab_rc, fill);
                     stroke_rect_buf(pixels, win_w, win_h, tab_rc, 1, border);
@@ -1918,10 +1976,9 @@ void overlay_show_stack_indicator(HMONITOR hmon, size_t zone_idx) {
                             swprintf(title, 64, L"%zu", w_idx + 1);
                         }
                         RECT text_rc = { content_left, 0, tab_rc.right - pad_x, pill_h };
-                        SetTextColor(mem_dc, RGB(242, 246, 252));
-                        DrawTextW(mem_dc, title, -1, &text_rc,
-                                  DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
-                        fixup_text_alpha_buf(pixels, win_w, win_h, text_rc, fill);
+                        draw_text_over(mem_dc, pixels, win_w, win_h, title, text_rc,
+                                       DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+                                       active_tab ? front_text : tab_text);
                     }
                 }
 
@@ -2026,8 +2083,12 @@ void overlay_show_stack_indicator(HMONITOR hmon, size_t zone_idx) {
             float pr  = pill_w * 0.5f;
 
             // Dark translucent capsule body + crisp subtle rim
-            draw_aa_round_rect(pixels, win_w, win_h, px0, py0, px1, py1, pr, 24, 27, 33, 228);
-            draw_aa_round_rect_border(pixels, win_w, win_h, px0, py0, px1, py1, pr, border_thk, 118, 126, 140, 115);
+            bool        contrast = style_contrast_theme();
+            ConfigColor body = contrast ? system_color(COLOR_WINDOW) : (ConfigColor){ 24, 27, 33, 228 };
+            ConfigColor rim  = contrast ? system_color(COLOR_WINDOWTEXT) : (ConfigColor){ 118, 126, 140, 115 };
+            ConfigColor rest = contrast ? rim : (ConfigColor){ 206, 211, 220, 204 };
+            draw_aa_round_rect(pixels, win_w, win_h, px0, py0, px1, py1, pr, body.r, body.g, body.b, body.a);
+            draw_aa_round_rect_border(pixels, win_w, win_h, px0, py0, px1, py1, pr, border_thk, rim.r, rim.g, rim.b, rim.a);
 
             COLORREF accent_rgb = resolve_selection_border_rgb(nullptr);
             uint8_t ar = GetRValue(accent_rgb);
@@ -2045,7 +2106,7 @@ void overlay_show_stack_indicator(HMONITOR hmon, size_t zone_idx) {
                 if (is_active) {
                     draw_aa_round_rect(pixels, win_w, win_h, bx0, cur_y, bx1, cur_y + seg_h, br, ar, ag, ab, 255);
                 } else {
-                    draw_aa_round_rect(pixels, win_w, win_h, bx0, cur_y, bx1, cur_y + seg_h, br, 206, 211, 220, 204);
+                    draw_aa_round_rect(pixels, win_w, win_h, bx0, cur_y, bx1, cur_y + seg_h, br, rest.r, rest.g, rest.b, rest.a);
                 }
                 cur_y += seg_h + gap_y;
             }

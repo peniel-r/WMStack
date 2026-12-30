@@ -1,6 +1,7 @@
 #include "editor.h"
 #include "config.h"
 #include "overlay.h"
+#include "style.h"
 #include "tray.h"
 
 #include <math.h>
@@ -190,8 +191,13 @@ static HFONT editor_font(int size, int weight) {
 }
 
 static void draw_editor(HDC dc, SIZE size) {
-    const COLORREF back = RGB(18, 20, 25), card = RGB(40, 44, 54), hovered = RGB(54, 60, 74);
-    const COLORREF edge = RGB(84, 90, 104), text = RGB(240, 242, 246), dim = RGB(170, 176, 188);
+    // Always dark, because it covers the whole work area; only a contrast theme changes that
+    COLORREF back = RGB(18, 20, 25), card = RGB(40, 44, 54), hovered = RGB(54, 60, 74), bar = RGB(28, 31, 38);
+    COLORREF edge = RGB(84, 90, 104), text = RGB(240, 242, 246), dim = RGB(170, 176, 188);
+    if (style_contrast_theme()) {
+        back = card = hovered = bar = GetSysColor(COLOR_WINDOW);
+        edge = text = dim = GetSysColor(COLOR_WINDOWTEXT);
+    }
     const COLORREF accent = overlay_accent_color();
 
     RECT   all   = { 0, 0, size.cx, size.cy };
@@ -243,7 +249,7 @@ static void draw_editor(HDC dc, SIZE size) {
     const wchar_t *help = L"Click: split left/right     Shift+click: split top/bottom     Right-click: remove zone\n"
                           L"Drag a line: resize     Enter: save as a new layout     Esc: cancel";
     RECT box = { size.cx / 2 - px(310), size.cy - px(84), size.cx / 2 + px(310), size.cy - px(24) };
-    fill_card(dc, box, RGB(28, 31, 38), edge, px(1), px(12));
+    fill_card(dc, box, bar, edge, px(1), px(12));
     InflateRect(&box, -px(10), -px(10));
     SetTextColor(dc, text);
     SelectObject(dc, small);
@@ -315,6 +321,10 @@ static void drag_line(void) {
     double line  = line_position();
     bool   changed[MAX_ZONES_PER_LAYOUT] = {};
     zones_move_split(g_editor.zones, g_editor.count, g_editor.line_horizontal, line, at - line, changed);
+}
+
+static void apply_opacity(HWND hwnd) {
+    SetLayeredWindowAttributes(hwnd, 0, style_contrast_theme() ? 255 : 238, LWA_ALPHA);
 }
 
 static LRESULT CALLBACK editor_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
@@ -402,6 +412,13 @@ static LRESULT CALLBACK editor_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPAR
             PostMessageW(hwnd, WM_CLOSE, 0, 0);
             return 0;
 
+        case WM_SYSCOLORCHANGE:
+        case WM_THEMECHANGED:
+        case WM_SETTINGCHANGE:
+            apply_opacity(hwnd);
+            InvalidateRect(hwnd, nullptr, FALSE);
+            break;
+
         default:
             break;
     }
@@ -447,7 +464,7 @@ bool editor_open(HMONITOR hmon) {
     if (hwnd == nullptr) {
         return false;
     }
-    SetLayeredWindowAttributes(hwnd, 0, 238, LWA_ALPHA);
+    apply_opacity(hwnd);
     zones_add_internal_window(hwnd);
     g_editor.hwnd = hwnd;
     ShowWindow(hwnd, SW_SHOW);

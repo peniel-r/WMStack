@@ -1,6 +1,7 @@
 #include "panel.h"
 #include "hooks.h"
 #include "overlay.h"
+#include "style.h"
 
 #include <dwmapi.h>
 #include <shellscalingapi.h>
@@ -18,6 +19,7 @@ typedef struct {
     COLORREF dim;
     COLORREF hover;
     COLORREF shape;
+    bool     contrast;
 } Theme;
 
 static struct {
@@ -54,9 +56,13 @@ bool panel_system_uses_dark(void) {
 }
 
 static Theme current_theme(void) {
+    if (style_contrast_theme()) {
+        COLORREF text = GetSysColor(COLOR_WINDOWTEXT);
+        return (Theme){ GetSysColor(COLOR_WINDOW), text, text, GetSysColor(COLOR_HIGHLIGHT), text, true };
+    }
     return panel_system_uses_dark()
-        ? (Theme){ RGB(32, 34, 40), RGB(240, 242, 246), RGB(150, 156, 168), RGB(52, 56, 66), RGB(92, 98, 112) }
-        : (Theme){ RGB(249, 249, 251), RGB(24, 26, 30), RGB(110, 116, 126), RGB(228, 231, 237), RGB(170, 176, 188) };
+        ? (Theme){ RGB(32, 34, 40), RGB(240, 242, 246), RGB(150, 156, 168), RGB(52, 56, 66), RGB(92, 98, 112), false }
+        : (Theme){ RGB(249, 249, 251), RGB(24, 26, 30), RGB(110, 116, 126), RGB(228, 231, 237), RGB(170, 176, 188), false };
 }
 
 static void fill_round(HDC dc, RECT rc, int radius, COLORREF color) {
@@ -66,6 +72,15 @@ static void fill_round(HDC dc, RECT rc, int radius, COLORREF color) {
     RoundRect(dc, rc.left, rc.top, rc.right + 1, rc.bottom + 1, radius, radius);
     SelectObject(dc, old_pen);
     SelectObject(dc, old_brush);
+    DeleteObject(brush);
+}
+
+static void frame_rect(HDC dc, RECT rc, int thick, COLORREF color) {
+    HBRUSH brush = CreateSolidBrush(color);
+    for (int i = 0; i < thick; i++) {
+        FrameRect(dc, &rc, brush);
+        InflateRect(&rc, -1, -1);
+    }
     DeleteObject(brush);
 }
 
@@ -89,6 +104,10 @@ HBITMAP panel_create_layout_bitmap(LayoutId layout, int width, int height, bool 
     }
     uint32_t *pixels = bits; // Starts out transparent
     uint32_t  color  = dark ? 0xFFB4BAC8u : 0xFF5C6472u;
+    if (style_contrast_theme()) {
+        COLORREF rgb = GetSysColor(COLOR_MENUTEXT);
+        color = 0xFF000000u | (uint32_t)GetRValue(rgb) << 16 | (uint32_t)GetGValue(rgb) << 8 | GetBValue(rgb);
+    }
     Zone      zones[MAX_ZONES_PER_LAYOUT] = {};
     size_t    count  = zones_get_layout_zones(layout, zones);
     for (size_t i = 0; i < count; i++) {
@@ -127,10 +146,13 @@ static bool cell_at(POINT pt, size_t *out) {
 }
 
 static void draw_stack_row(HDC dc, size_t i, RECT rc, const Theme *theme) {
+    // Contrast themes have a text color of their own for the selection
+    bool     on_highlight = theme->contrast && i == g_panel.selected;
+    COLORREF highlighted  = GetSysColor(COLOR_HIGHLIGHTTEXT);
     if (i == g_panel.current) {
         int  inset = px(10);
         RECT mark  = { rc.left + px(3), rc.top + inset, rc.left + px(6), rc.bottom - inset };
-        fill_round(dc, mark, px(3), overlay_accent_color());
+        fill_round(dc, mark, px(3), on_highlight ? highlighted : overlay_accent_color());
     }
     int icon = px(20);
     int x    = rc.left + px(14);
@@ -142,12 +164,12 @@ static void draw_stack_row(HDC dc, size_t i, RECT rc, const Theme *theme) {
     if (GetWindowTextW(g_panel.windows[i], title, 256) <= 0) {
         wcscpy(title, L"(untitled)");
     }
-    SetTextColor(dc, theme->text);
+    SetTextColor(dc, on_highlight ? highlighted : theme->text);
     DrawTextW(dc, title, -1, &text, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
     if (i < 9) {
         wchar_t digit[2] = { (wchar_t)(L'1' + i), L'\0' };
         RECT    right    = { rc.right - px(28), rc.top, rc.right - px(12), rc.bottom };
-        SetTextColor(dc, theme->dim);
+        SetTextColor(dc, on_highlight ? highlighted : theme->dim);
         DrawTextW(dc, digit, -1, &right, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
     }
 }
@@ -192,13 +214,20 @@ static void paint(HWND hwnd) {
             if (i == g_panel.selected) {
                 RECT mark = rc;
                 InflateRect(&mark, 0, -px(1));
-                fill_round(dc, mark, px(8), theme.hover);
+                if (theme.contrast && g_panel.kind == PANEL_LAYOUTS) {
+                    frame_rect(dc, mark, px(2), theme.hover); // The current layout is filled with this color
+                } else {
+                    fill_round(dc, mark, px(8), theme.hover);
+                }
             }
             if (g_panel.kind == PANEL_STACK) {
                 draw_stack_row(dc, i, rc, &theme);
             } else {
                 draw_layout_cell(dc, i, rc, &theme);
             }
+        }
+        if (theme.contrast) {
+            frame_rect(dc, client, px(1), theme.text); // Windows behind it may have the same color
         }
         BitBlt(screen, 0, 0, client.right, client.bottom, dc, 0, 0, SRCCOPY);
         SelectObject(dc, old_font);
@@ -274,6 +303,12 @@ static void choose(size_t index) {
     }
 }
 
+// Windows 11 draws the edge over the picture, Windows 10 leaves it to paint()
+static void color_edge(HWND hwnd) {
+    COLORREF edge = style_contrast_theme() ? GetSysColor(COLOR_WINDOWTEXT) : 0xFFFFFFFF; // DWMWA_COLOR_DEFAULT
+    DwmSetWindowAttribute(hwnd, 34 /* DWMWA_BORDER_COLOR */, &edge, sizeof(edge));
+}
+
 static LRESULT CALLBACK panel_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
     if (hwnd != g_panel.hwnd) {
         return DefWindowProcW(hwnd, msg, wparam, lparam); // Being created or destroyed
@@ -302,6 +337,13 @@ static LRESULT CALLBACK panel_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARA
         case WM_DISPLAYCHANGE:
             PostMessageW(hwnd, WM_CLOSE, 0, 0);
             return 0;
+
+        case WM_SYSCOLORCHANGE:
+        case WM_THEMECHANGED:
+        case WM_SETTINGCHANGE:
+            color_edge(hwnd);
+            InvalidateRect(hwnd, nullptr, FALSE);
+            break;
 
         case WM_MOUSEMOVE: {
             // Also sent when the panel opens below a mouse at rest, which is not a choice
@@ -380,8 +422,10 @@ static bool open_panel(RECT rc) {
     if (hwnd == nullptr) {
         return false;
     }
+    SetClassLongPtrW(hwnd, GCL_STYLE, style_contrast_theme() ? 0 : CS_DROPSHADOW);
     DWORD round = 2; // DWMWCP_ROUND
     DwmSetWindowAttribute(hwnd, 33 /* DWMWA_WINDOW_CORNER_PREFERENCE */, &round, sizeof(round));
+    color_edge(hwnd);
     zones_add_internal_window(hwnd);
     g_panel.previous = previous;
     g_panel.hwnd     = hwnd;
