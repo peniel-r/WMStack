@@ -157,6 +157,29 @@ toggle_always_on_top = "none"      # Until WMStack quits
 toggle_title_bar     = "none"      # Of a tiled window
 send_to_next_monitor = "none"
 send_to_prev_monitor = "none"
+# Workspaces of the focused monitor: 1 to 9, each with its own windows and layout
+workspace_1 = "none"
+workspace_2 = "none"
+workspace_3 = "none"
+workspace_4 = "none"
+workspace_5 = "none"
+workspace_6 = "none"
+workspace_7 = "none"
+workspace_8 = "none"
+workspace_9 = "none"
+next_workspace = "none"      # The next one that has windows
+prev_workspace = "none"
+last_workspace = "none"      # Back to the one before
+# Send the focused window to a workspace without going there
+send_to_workspace_1 = "none"
+send_to_workspace_2 = "none"
+send_to_workspace_3 = "none"
+send_to_workspace_4 = "none"
+send_to_workspace_5 = "none"
+send_to_workspace_6 = "none"
+send_to_workspace_7 = "none"
+send_to_workspace_8 = "none"
+send_to_workspace_9 = "none"
 
 [exclusions]
 # Automatically exclude Windows dialogs (#32770), modal/owned popups, tooltips, and flyouts

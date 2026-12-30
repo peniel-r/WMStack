@@ -142,6 +142,29 @@ static const char *DEFAULT_TOML_TEMPLATE =
     "toggle_title_bar     = \"none\"\n"
     "send_to_next_monitor = \"none\"\n"
     "send_to_prev_monitor = \"none\"\n"
+    "# Workspaces of the focused monitor: 1 to 9, each with its own windows and layout\n"
+    "workspace_1 = \"none\"\n"
+    "workspace_2 = \"none\"\n"
+    "workspace_3 = \"none\"\n"
+    "workspace_4 = \"none\"\n"
+    "workspace_5 = \"none\"\n"
+    "workspace_6 = \"none\"\n"
+    "workspace_7 = \"none\"\n"
+    "workspace_8 = \"none\"\n"
+    "workspace_9 = \"none\"\n"
+    "next_workspace = \"none\"      # The next one that has windows\n"
+    "prev_workspace = \"none\"\n"
+    "last_workspace = \"none\"      # Back to the one before\n"
+    "# Send the focused window to a workspace without going there\n"
+    "send_to_workspace_1 = \"none\"\n"
+    "send_to_workspace_2 = \"none\"\n"
+    "send_to_workspace_3 = \"none\"\n"
+    "send_to_workspace_4 = \"none\"\n"
+    "send_to_workspace_5 = \"none\"\n"
+    "send_to_workspace_6 = \"none\"\n"
+    "send_to_workspace_7 = \"none\"\n"
+    "send_to_workspace_8 = \"none\"\n"
+    "send_to_workspace_9 = \"none\"\n"
     "\n"
     "[exclusions]\n"
     "# Automatically exclude Windows dialogs, popups, tooltips, and flyouts\n"
@@ -951,6 +974,27 @@ static const KeybindingEntry g_keybinding_map[] = {
     { "keybindings.toggle_title_bar",     ACTION_TOGGLE_TITLE_BAR     },
     { "keybindings.send_to_next_monitor", ACTION_SEND_TO_NEXT_MONITOR },
     { "keybindings.send_to_prev_monitor", ACTION_SEND_TO_PREV_MONITOR },
+    { "keybindings.workspace_1",          (HotkeyAction)(ACTION_WORKSPACE_1 + 0)         },
+    { "keybindings.workspace_2",          (HotkeyAction)(ACTION_WORKSPACE_1 + 1)         },
+    { "keybindings.workspace_3",          (HotkeyAction)(ACTION_WORKSPACE_1 + 2)         },
+    { "keybindings.workspace_4",          (HotkeyAction)(ACTION_WORKSPACE_1 + 3)         },
+    { "keybindings.workspace_5",          (HotkeyAction)(ACTION_WORKSPACE_1 + 4)         },
+    { "keybindings.workspace_6",          (HotkeyAction)(ACTION_WORKSPACE_1 + 5)         },
+    { "keybindings.workspace_7",          (HotkeyAction)(ACTION_WORKSPACE_1 + 6)         },
+    { "keybindings.workspace_8",          (HotkeyAction)(ACTION_WORKSPACE_1 + 7)         },
+    { "keybindings.workspace_9",          (HotkeyAction)(ACTION_WORKSPACE_1 + 8)         },
+    { "keybindings.send_to_workspace_1",  (HotkeyAction)(ACTION_SEND_TO_WORKSPACE_1 + 0) },
+    { "keybindings.send_to_workspace_2",  (HotkeyAction)(ACTION_SEND_TO_WORKSPACE_1 + 1) },
+    { "keybindings.send_to_workspace_3",  (HotkeyAction)(ACTION_SEND_TO_WORKSPACE_1 + 2) },
+    { "keybindings.send_to_workspace_4",  (HotkeyAction)(ACTION_SEND_TO_WORKSPACE_1 + 3) },
+    { "keybindings.send_to_workspace_5",  (HotkeyAction)(ACTION_SEND_TO_WORKSPACE_1 + 4) },
+    { "keybindings.send_to_workspace_6",  (HotkeyAction)(ACTION_SEND_TO_WORKSPACE_1 + 5) },
+    { "keybindings.send_to_workspace_7",  (HotkeyAction)(ACTION_SEND_TO_WORKSPACE_1 + 6) },
+    { "keybindings.send_to_workspace_8",  (HotkeyAction)(ACTION_SEND_TO_WORKSPACE_1 + 7) },
+    { "keybindings.send_to_workspace_9",  (HotkeyAction)(ACTION_SEND_TO_WORKSPACE_1 + 8) },
+    { "keybindings.next_workspace",       ACTION_NEXT_WORKSPACE       },
+    { "keybindings.prev_workspace",       ACTION_PREV_WORKSPACE       },
+    { "keybindings.last_workspace",       ACTION_LAST_WORKSPACE       },
 };
 
 constexpr size_t KEYBINDING_MAP_COUNT = sizeof(g_keybinding_map) / sizeof(g_keybinding_map[0]);

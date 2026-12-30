@@ -326,6 +326,27 @@ static void test_ipc_windows(HMONITOR hmon) {
     CHECK(says(ask("{\"cmd\":\"close\",\"window\":%u}", (unsigned)(uintptr_t)tool), "no such app window"));
     CHECK(says(ask("{\"cmd\":\"close\",\"window\":%u}", (unsigned)(uintptr_t)GetShellWindow()), "no such app window"));
 
+    CHECK(says(entry(hwnd), "\"workspace\":1") && says(ask("{\"cmd\":\"query\"}"), "\"workspace\":1,\"workspaces\":[1]"));
+    CHECK(says(ask("{\"cmd\":\"send_to_workspace\",\"arg\":\"3\",\"window\":%u}", id), "{\"ok\":true,\"moved\":true}"));
+    CHECK(!IsWindowVisible(hwnd) && says(entry(hwnd), "\"workspace\":3"));
+    CHECK(says(ask("{\"cmd\":\"query\"}"), "\"workspace\":1,\"workspaces\":[1,3]"));
+    CHECK(says(ask("{\"cmd\":\"send_to_workspace_3\",\"window\":%u}", id), "{\"ok\":true,\"moved\":false}"));
+    CHECK(says(ask("{\"cmd\":\"minimize\",\"window\":%u}", id), "on another workspace"));
+    CHECK(says(ask("{\"cmd\":\"send_to_workspace_1\",\"window\":%u}", id), "{\"ok\":true,\"moved\":true}"));
+    CHECK(IsWindowVisible(hwnd) && says(entry(hwnd), "\"workspace\":1"));
+    const char *wrong[] = { "0", "10", "-1", "x", "" };
+    for (size_t i = 0; i < sizeof(wrong) / sizeof(wrong[0]); i++) {
+        CHECK(says(ask("{\"cmd\":\"send_to_workspace\",\"arg\":\"%s\",\"window\":%u}", wrong[i], id), "from 1 to 9"));
+        CHECK(says(ask("{\"cmd\":\"workspace\",\"arg\":\"%s\"}", wrong[i]), "from 1 to 9"));
+    }
+    CHECK(says(ask("{\"cmd\":\"workspace\",\"arg\":\"99:2\"}"), "unknown monitor"));
+    CHECK(says(ask("{\"cmd\":\"workspace\",\"arg\":\"2\",\"window\":%u}", id), "does not take a window"));
+    CHECK(says(ask("{\"cmd\":\"workspace\",\"arg\":\"primary:2\"}"), "\"ok\":true"));
+    CHECK(says(ask("{\"cmd\":\"query\"}"), "\"workspace\":2,\"workspaces\":["));
+    CHECK(says(ask("{\"cmd\":\"workspace\",\"arg\":\"primary:last\"}"), "\"ok\":true"));
+    CHECK(says(entry(hwnd), "\"workspace\":1") && IsWindowVisible(hwnd));
+    puts("PASS workspace commands");
+
     const char *bad[] = { "1", "\"\"", "\"abc\"", "\"12x\"", "-5", "null" };
     for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
         CHECK(says(ask("{\"cmd\":\"close\",\"window\":%s}", bad[i]), "no such window")); // Never the focused one instead

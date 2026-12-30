@@ -34,6 +34,7 @@ enum TrayMenuId : UINT {
     IDM_EXIT                 = 1006,
     IDM_EDIT_LAYOUT          = 1007,
     IDM_LAYOUT_BASE          = 2000,
+    IDM_WORKSPACE_BASE       = 2100,
 };
 
 static HWND          g_tray_hwnd           = nullptr;
@@ -218,6 +219,18 @@ static void show_context_menu(void) {
         AppendMenuW(layout_menu, MF_STRING, IDM_EDIT_LAYOUT, L"Edit Layout...");
 
         AppendMenuW(menu, MF_POPUP, (UINT_PTR)layout_menu, L"Layout (Active Monitor)");
+        const MonitorZones *mon = zones_get_monitor(g_menu_monitor);
+        HMENU workspace_menu    = mon != nullptr ? CreatePopupMenu() : nullptr;
+        for (size_t i = 0; workspace_menu != nullptr && i < MAX_WORKSPACES; i++) {
+            bool shown = i == mon->workspace;
+            wchar_t label[64] = {};
+            swprintf(label, 64, L"Workspace &%zu%ls", i + 1,
+                     !shown && zones_workspace_in_use(mon, i) ? L" (has windows)" : L"");
+            AppendMenuW(workspace_menu, MF_STRING | (shown ? MF_CHECKED : MF_UNCHECKED), IDM_WORKSPACE_BASE + (UINT)i, label);
+        }
+        if (workspace_menu != nullptr) {
+            AppendMenuW(menu, MF_POPUP, (UINT_PTR)workspace_menu, L"Workspace (Active Monitor)");
+        }
     } else if (!ready) {
         AppendMenuW(menu, MF_STRING | MF_DISABLED | MF_GRAYED, 0, L"Layout unavailable (desktop unknown)");
     }
@@ -270,6 +283,17 @@ static void handle_menu_command(UINT cmd_id) {
         return;
     }
 
+    if (cmd_id >= IDM_WORKSPACE_BASE && cmd_id < IDM_WORKSPACE_BASE + (UINT)MAX_WORKSPACES) {
+        if (ready) {
+            hooks_begin_work();
+            zones_show_workspace(g_menu_monitor, cmd_id - IDM_WORKSPACE_BASE);
+            overlay_show_workspace(g_menu_monitor);
+            overlay_reveal_selection_border();
+            hooks_end_work();
+        }
+        return;
+    }
+
     switch (cmd_id) {
         case IDM_TOGGLE_SNAP_OVERRIDE:
             hooks_set_override_windows_snap(!hooks_get_override_windows_snap());
@@ -299,7 +323,7 @@ static void handle_menu_command(UINT cmd_id) {
 
         case IDM_RESTORE_ALL:
             restore_all_windows();
-            tray_notify(L"WMStack", L"Restored all hidden stacked windows.", false);
+            tray_notify(L"WMStack", L"Restored all hidden windows.", false);
             break;
 
         case IDM_EDIT_LAYOUT:

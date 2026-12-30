@@ -395,6 +395,11 @@ static void on_layout_saved(HMONITOR hmon, const wchar_t *name) {
     }
 }
 
+static void show_workspace(HMONITOR hmon, size_t index) {
+    zones_show_workspace(hmon, index);
+    overlay_show_workspace(hmon);
+}
+
 static void handle_hotkey(WPARAM action_id) {
     if (!hooks_sync_virtual_desktop() && action_id != ACTION_QUIT) {
         return;
@@ -633,6 +638,18 @@ static void handle_hotkey(WPARAM action_id) {
             break;
         }
 
+        case ACTION_NEXT_WORKSPACE:
+        case ACTION_PREV_WORKSPACE:
+        case ACTION_LAST_WORKSPACE: {
+            HMONITOR hmon           = zones_get_focused_monitor(active);
+            const MonitorZones *mon = zones_get_monitor(hmon);
+            show_workspace(hmon, action_id == ACTION_NEXT_WORKSPACE   ? zones_neighbor_workspace(hmon, 1)
+                                 : action_id == ACTION_PREV_WORKSPACE ? zones_neighbor_workspace(hmon, -1)
+                                 : mon != nullptr                     ? mon->last_workspace
+                                                                      : 0);
+            break;
+        }
+
         case ACTION_QUIT:
             PostQuitMessage(0);
             return;
@@ -640,6 +657,15 @@ static void handle_hotkey(WPARAM action_id) {
         case ACTION_NONE:
         case ACTION_COUNT:
         default:
+            if (action_id >= ACTION_WORKSPACE_1 && action_id <= ACTION_WORKSPACE_9) {
+                show_workspace(zones_get_focused_monitor(active), (size_t)(action_id - ACTION_WORKSPACE_1));
+                break;
+            }
+            if (action_id >= ACTION_SEND_TO_WORKSPACE_1 && action_id <= ACTION_SEND_TO_WORKSPACE_9) {
+                zones_send_to_workspace(active, (size_t)(action_id - ACTION_SEND_TO_WORKSPACE_1));
+                overlay_update_selection_border();
+                break;
+            }
             return;
     }
 

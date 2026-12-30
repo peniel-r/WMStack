@@ -1,5 +1,6 @@
 #include "zones.h"
 #include "desktops.h"
+#include "hooks.h"
 #include "motion.h"
 
 #include <ctype.h>
@@ -43,6 +44,7 @@ typedef struct {
     bool     has_last_zone;
     GUID     last_desktop_id;
     bool     has_last_desktop;
+    size_t   last_workspace;
     bool     detached;          // Left its zone by being minimized or hidden; returns there when shown
     bool     minimized_in_zone; // Minimized together with others (Show Desktop); still in its stack
     bool     made_topmost;      // By zones_toggle_always_on_top
@@ -255,6 +257,101 @@ static bool just_shown_on_active_desktop(HWND hwnd);
 static ZoneStack *find_stack(MonitorZones *monitors, size_t count, HWND hwnd, size_t *out_mon, size_t *out_zone);
 static bool remove_window_from_all_zones_ex(HWND hwnd, bool focus_replacement);
 
+static GUID active_desktop_id(void) {
+    return g_active_desktop != nullptr ? g_active_desktop->id : (GUID){};
+}
+
+// Where a window goes back to
+static void remember_place(WindowState *st, const MonitorZones *mon, size_t zone_idx) {
+    st->last_hmon        = mon->handle;
+    st->last_zone_idx    = zone_idx;
+    st->has_last_zone    = true;
+    st->has_last_desktop = g_active_desktop != nullptr;
+    st->last_desktop_id  = active_desktop_id();
+    st->last_workspace   = mon->workspace;
+}
+
+// The monitor of that place, or nullptr if the place is not on screen now
+static MonitorZones *remembered_monitor(const WindowState *st) {
+    GUID desktop = active_desktop_id();
+    if (!st->has_last_zone ||
+        (g_virtual_desktops &&
+         (!st->has_last_desktop || memcmp(&st->last_desktop_id, &desktop, sizeof(GUID)) != 0))) {
+        return nullptr;
+    }
+    MonitorZones *mon = zones_get_monitor(st->last_hmon);
+    bool there = mon != nullptr && mon->workspace == st->last_workspace && st->last_zone_idx < mon->zone_count;
+    return there ? mon : nullptr;
+}
+
+// The windows of the workspaces that are not shown, in the order of their stacks. They are hidden like
+// the inactive windows of a stack, and in the same journal.
+constexpr size_t MAX_AWAY = 1024;
+constexpr size_t NO_ZONE  = SIZE_MAX;
+
+typedef struct {
+    HWND   hwnd;
+    GUID   desktop;
+    size_t slot;      // Of its monitor in g_monitors
+    size_t workspace;
+    size_t zone;      // NO_ZONE if it is not tiled
+    bool   active;    // In front of its stack
+    bool   parked;    // Visible elsewhere, because its monitor is unplugged; goes back when that returns
+    bool   hide_next; // By hide_away_windows()
+} AwayWindow;
+
+static AwayWindow g_away[MAX_AWAY] = {};
+static size_t     g_away_count     = 0;
+
+static AwayWindow *find_away(HWND hwnd) {
+    for (size_t i = 0; i < g_away_count; i++) {
+        if (g_away[i].hwnd == hwnd && !g_away[i].parked) {
+            return &g_away[i];
+        }
+    }
+    return nullptr;
+}
+
+static bool is_owned_by(HWND hwnd, HWND owner) {
+    while (hwnd != nullptr && (hwnd = GetWindow(hwnd, GW_OWNER)) != owner) {}
+    return hwnd != nullptr;
+}
+
+// Of a dialog or tool window, the window on another workspace that it belongs to
+static AwayWindow *find_away_owner(HWND hwnd) {
+    AwayWindow *away = nullptr;
+    while (away == nullptr && (hwnd = GetWindow(hwnd, GW_OWNER)) != nullptr) {
+        away = find_away(hwnd);
+    }
+    return away;
+}
+
+static bool is_away_from(const AwayWindow *a, const MonitorZones *mon) {
+    GUID desktop = active_desktop_id();
+    return a->slot == (size_t)(mon - g_monitors) && memcmp(&a->desktop, &desktop, sizeof(GUID)) == 0;
+}
+
+static void drop_away(size_t i) {
+    memmove(&g_away[i], &g_away[i + 1], (--g_away_count - i) * sizeof(g_away[0]));
+}
+
+static void forget_away(HWND hwnd) {
+    for (size_t i = g_away_count; i-- > 0;) {
+        if (g_away[i].hwnd == hwnd) {
+            drop_away(i);
+        }
+    }
+}
+
+static void put_away(HWND hwnd, const MonitorZones *mon, size_t workspace, size_t zone, bool active) {
+    if (g_away_count < MAX_AWAY) {
+        g_away[g_away_count++] = (AwayWindow){
+            .hwnd = hwnd, .desktop = active_desktop_id(), .slot = (size_t)(mon - g_monitors),
+            .workspace = workspace, .zone = zone, .active = active, .hide_next = true,
+        };
+    }
+}
+
 static bool window_on_active_desktop(HWND hwnd) {
     if (!g_virtual_desktops) {
         return true;
@@ -395,7 +492,7 @@ static bool appdata_wmstack_path(const wchar_t *filename, wchar_t *out, size_t c
 static const wchar_t *const HIDDEN_JOURNAL = L"hidden-windows.bin";
 static const wchar_t *const BARE_JOURNAL   = L"title-bars.bin";
 
-constexpr size_t MAX_SAVED_MONITOR_LAYOUTS = 32;
+constexpr size_t MAX_SAVED_MONITOR_LAYOUTS = 128; // One per monitor and workspace
 
 typedef struct {
     wchar_t monitor_id[256];
@@ -666,19 +763,27 @@ static void state_save_layouts(void) {
     MoveFileExW(tmp, path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
 }
 
-static bool lookup_saved_layout_for_monitor(const MonitorZones *mon, LayoutId *out_layout) {
+// The first workspace has the plain name of the monitor, as before there were workspaces
+static void saved_layout_key(const wchar_t *monitor, size_t workspace, wchar_t out[static 256]) {
+    out[0] = L'\0';
+    if (monitor[0] == L'\0' || (workspace == 0 ? swprintf(out, 256, L"%ls", monitor)
+                                             : swprintf(out, 256, L"%ls|workspace %zu", monitor, workspace + 1)) < 0) {
+        out[0] = L'\0';
+    }
+}
+
+static bool lookup_saved_layout(const MonitorZones *mon, size_t workspace, LayoutId *out_layout) {
     if (mon == nullptr || out_layout == nullptr) {
         return false;
     }
     state_load_layouts();
 
-    const wchar_t *keys[2] = { mon->monitor_id, mon->device_name };
+    const wchar_t *names[2] = { mon->monitor_id, mon->device_name };
     for (size_t k = 0; k < 2; k++) {
-        if (keys[k][0] == L'\0') {
-            continue;
-        }
-        for (size_t i = 0; i < g_saved_layout_count; i++) {
-            if (_wcsicmp(g_saved_layouts[i].monitor_id, keys[k]) == 0) {
+        wchar_t key[256] = {};
+        saved_layout_key(names[k], workspace, key);
+        for (size_t i = 0; key[0] != L'\0' && i < g_saved_layout_count; i++) {
+            if (_wcsicmp(g_saved_layouts[i].monitor_id, key) == 0) {
                 return try_resolve_layout_by_name(g_saved_layouts[i].layout_name, out_layout);
             }
         }
@@ -692,7 +797,8 @@ static void record_saved_layout(const MonitorZones *mon, LayoutId layout) {
     }
     state_load_layouts();
 
-    const wchar_t *key = (mon->monitor_id[0] != L'\0') ? mon->monitor_id : mon->device_name;
+    wchar_t key[256] = {};
+    saved_layout_key(mon->monitor_id[0] != L'\0' ? mon->monitor_id : mon->device_name, mon->workspace, key);
     if (key[0] == L'\0') {
         return;
     }
@@ -1436,7 +1542,7 @@ static BOOL CALLBACK enum_monitors_proc(
         }
         LayoutId initial = g_default_layout;
         LayoutId saved   = g_default_layout;
-        if (config_get()->remember_layouts && lookup_saved_layout_for_monitor(slot, &saved)) {
+        if (config_get()->remember_layouts && lookup_saved_layout(slot, 0, &saved)) {
             initial = saved;
         }
         apply_layout_geometry(slot, initial);
@@ -1466,6 +1572,19 @@ void zones_refresh_monitors(void) {
                 g_monitors[i].has_parked  = true;
                 g_monitors[i].parked_tick = GetTickCount64();
             }
+            // The other workspaces cannot be reached now, so their windows are shown too
+            for (size_t a = 0; a < g_away_count; a++) {
+                if (g_away[a].parked || !is_away_from(&g_away[a], &g_monitors[i])) {
+                    continue;
+                }
+                if (!g_monitors[i].has_parked) {
+                    memset(g_monitors[i].parked, 0, sizeof(g_monitors[i].parked));
+                    g_monitors[i].has_parked = true;
+                }
+                g_monitors[i].parked_tick = GetTickCount64();
+                g_away[a].parked          = true;
+                stack_show(g_away[a].hwnd, SW_SHOWNA);
+            }
             for (size_t z_idx = 0; z_idx < MAX_ZONES_PER_LAYOUT; z_idx++) {
                 ZoneStack *z = &g_monitors[i].zones[z_idx];
                 for (size_t w_idx = 0; w_idx < z->count; w_idx++) {
@@ -1482,6 +1601,11 @@ void zones_refresh_monitors(void) {
 
 // Forget a parked window once it is closed or deliberately placed somewhere else
 static void unpark_window(HWND hwnd) {
+    for (size_t i = g_away_count; i-- > 0;) {
+        if (g_away[i].hwnd == hwnd && g_away[i].parked) {
+            drop_away(i);
+        }
+    }
     for (size_t m = 0; m < g_monitor_count; m++) {
         if (!g_monitors[m].has_parked) {
             continue;
@@ -1499,6 +1623,12 @@ static void unpark_window(HWND hwnd) {
 
 // Unplugging a monitor shows the windows of its stacks. They are not new windows.
 static bool was_just_parked(HWND hwnd) {
+    for (size_t i = 0; i < g_away_count; i++) {
+        if (g_away[i].hwnd == hwnd && g_away[i].parked && g_away[i].slot < g_monitor_count &&
+            GetTickCount64() - g_monitors[g_away[i].slot].parked_tick <= PARK_SETTLE_MS) {
+            return true;
+        }
+    }
     for (size_t m = 0; m < g_monitor_count; m++) {
         const MonitorZones *mon = &g_monitors[m];
         if (!mon->has_parked || GetTickCount64() - mon->parked_tick > PARK_SETTLE_MS) {
@@ -1513,6 +1643,32 @@ static bool was_just_parked(HWND hwnd) {
         }
     }
     return false;
+}
+
+static void hide_away_windows(void);
+
+// Its windows go back to the other workspaces, wherever they are now
+static void restore_parked_workspaces(const MonitorZones *mon) {
+    for (size_t i = 0; i < g_away_count;) {
+        AwayWindow *a = &g_away[i];
+        if (!a->parked || !is_away_from(a, mon)) {
+            i++;
+            continue;
+        }
+        HWND hwnd = a->hwnd;
+        bool tiled = find_stack(g_monitors, g_monitor_count, hwnd, nullptr, nullptr) != nullptr;
+        if (!IsWindow(hwnd) || (!tiled && !IsWindowVisible(hwnd)) || IsIconic(hwnd) || find_away(hwnd) != nullptr ||
+            !window_on_active_desktop(hwnd)) {
+            drop_away(i); // Closed, or put somewhere else in the meantime
+            continue;
+        }
+        remove_window_from_all_zones_ex(hwnd, false);
+        a->zone      = is_window_floating(hwnd) ? NO_ZONE : a->zone;
+        a->parked    = false;
+        a->hide_next = true;
+        i++;
+    }
+    hide_away_windows();
 }
 
 // Refill the stacks of monitors that were unplugged and are connected again
@@ -1536,6 +1692,7 @@ static void restore_parked_stacks(void) {
                     continue;
                 }
                 remove_window_from_all_zones_ex(hwnd, false);
+                forget_away(hwnd); // Of the monitor it was on meanwhile
                 z->windows[z->count++] = hwnd;
                 if (i == parked->active_idx || active == nullptr) {
                     active        = hwnd;
@@ -1543,6 +1700,7 @@ static void restore_parked_stacks(void) {
                 }
             }
         }
+        restore_parked_workspaces(mon);
     }
 }
 
@@ -1630,6 +1788,15 @@ static bool reconcile_monitor_windows(
 
 static bool reconcile_desktop_windows(HWND only) {
     bool changed = false;
+    for (size_t i = g_away_count; g_virtual_desktops && i-- > 0;) {
+        const AwayWindow *a = &g_away[i];
+        GUID id = {};
+        if ((only == nullptr || only == a->hwnd) &&
+            (!IsWindow(a->hwnd) ||
+             (desktops_get_window_id(a->hwnd, &id) && memcmp(&id, &a->desktop, sizeof(id)) != 0))) {
+            drop_away(i);
+        }
+    }
     if (g_active_desktop != nullptr) {
         changed = reconcile_monitor_windows(g_monitors, g_monitor_count,
                                              &g_active_desktop->id, true, only);
@@ -1646,7 +1813,8 @@ static bool reconcile_desktop_windows(HWND only) {
 static void release_transferred_hidden_windows(void) {
     for (size_t i = 0; i < g_hidden_count;) {
         HWND hwnd = (HWND)(uintptr_t)g_hidden[i].hwnd;
-        if (window_on_active_desktop(hwnd) && !zones_find_window(hwnd, nullptr, nullptr, nullptr)) {
+        if (window_on_active_desktop(hwnd) && find_away(hwnd) == nullptr &&
+            !zones_find_window(hwnd, nullptr, nullptr, nullptr)) {
             size_t old_count = g_hidden_count;
             stack_show(hwnd, SW_SHOWNOACTIVATE);
             // A switch/query failure between the two ownership checks must not stall the poll.
@@ -1735,6 +1903,14 @@ bool zones_on_window_desktop_changed(HWND hwnd) {
 }
 
 static void release_excluded_windows(void) {
+    for (size_t i = g_away_count; i-- > 0;) {
+        HWND hwnd = g_away[i].hwnd;
+        if (!g_away[i].parked && g_away[i].zone != NO_ZONE && IsWindow(hwnd) && window_on_active_desktop(hwnd) &&
+            !zones_is_manageable_window(hwnd)) {
+            drop_away(i);
+            stack_show(hwnd, SW_SHOWNA);
+        }
+    }
     for (size_t m_idx = 0; m_idx < g_monitor_count; m_idx++) {
         MonitorZones *mon = &g_monitors[m_idx];
         if (!mon->connected) {
@@ -1834,7 +2010,7 @@ void zones_apply_config(const WMStackConfig *cfg, bool apply_default_to_existing
             target = g_default_layout;
         } else if (apply_default_to_existing) {
             LayoutId saved = g_default_layout;
-            if (cfg->remember_layouts && lookup_saved_layout_for_monitor(&g_monitors[m], &saved)) {
+            if (cfg->remember_layouts && lookup_saved_layout(&g_monitors[m], g_monitors[m].workspace, &saved)) {
                 target = saved;
             } else {
                 target = g_default_layout;
@@ -2051,7 +2227,12 @@ bool zones_is_manageable_window(HWND hwnd) {
     return true;
 }
 
+static HMONITOR g_empty_hmon = nullptr; // Shows an empty workspace, so the desktop has the focus
+
 HMONITOR zones_get_target_monitor(HWND active_hwnd) {
+    if (g_empty_hmon != nullptr && active_hwnd == GetShellWindow()) {
+        return g_empty_hmon;
+    }
     if (zones_is_manageable_window(active_hwnd)) {
         HMONITOR hmon = MonitorFromWindow(active_hwnd, MONITOR_DEFAULTTONEAREST);
         if (hmon != nullptr) {
@@ -2065,6 +2246,17 @@ HMONITOR zones_get_target_monitor(HWND active_hwnd) {
     }
 
     return MonitorFromPoint((POINT){ 0, 0 }, MONITOR_DEFAULTTOPRIMARY);
+}
+
+HMONITOR zones_get_focused_monitor(HWND active_hwnd) {
+    HWND     root            = active_hwnd != nullptr ? GetAncestor(active_hwnd, GA_ROOT) : nullptr;
+    HMONITOR hmon            = nullptr;
+    wchar_t  class_name[128] = {};
+    if (zones_find_window(root, &hmon, nullptr, nullptr)) {
+        return hmon; // Also while it is still on its way there
+    }
+    return is_app_window(root, class_name) ? MonitorFromWindow(root, MONITOR_DEFAULTTONEAREST)
+                                           : zones_get_target_monitor(active_hwnd);
 }
 
 MonitorZones *zones_get_monitor(HMONITOR hmon) {
@@ -2349,6 +2541,16 @@ static void resnap_active(MonitorZones *mon, size_t zone_idx, bool keep_expanded
         return;
     }
     HWND active = z->windows[z->active_idx];
+    if (IsHungAppWindow(active)) { // Waiting for it would hold up everything else
+        RECT insets = {};
+        RECT outer  = outer_rect_in_zone(active, mon->handle, zones_compute_pixel_rect(mon->work_area, z->rect), &insets);
+        ShowWindowAsync(active, SW_SHOWNA);
+        if (!IsIconic(active) && !zones_window_overrides_zone(active, mon, zone_idx)) {
+            SetWindowPos(active, nullptr, outer.left, outer.top, outer.right - outer.left, outer.bottom - outer.top,
+                         SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
+        }
+        return;
+    }
     if (!IsIconic(active) &&
         !(keep_expanded && zones_window_overrides_zone(active, mon, zone_idx))) {
         zones_snap_window(active, mon->handle, z->rect);
@@ -2453,6 +2655,7 @@ bool zones_add_window(HMONITOR hmon, size_t zone_idx, HWND hwnd) {
     }
 
     remove_window_from_all_zones_ex(hwnd, false);
+    forget_away(hwnd); // Brings it here from another workspace
     unpark_window(hwnd);
     prune_dead_windows(mon, zone_idx, false);
 
@@ -2494,13 +2697,9 @@ void zones_float_in_place(HWND hwnd) {
     if (st == nullptr) {
         return;
     }
-    st->last_hmon        = hmon;
-    st->last_zone_idx    = zone_idx;
-    st->has_last_zone    = true;
-    st->has_last_desktop = g_active_desktop != nullptr;
-    st->last_desktop_id  = g_active_desktop != nullptr ? g_active_desktop->id : (GUID){};
-    st->is_floating      = true;
-    st->is_fullscreen    = false;
+    remember_place(st, zones_get_monitor(hmon), zone_idx);
+    st->is_floating   = true;
+    st->is_fullscreen = false;
     remove_window_from_all_zones_ex(hwnd, false);
 }
 
@@ -2525,7 +2724,7 @@ void zones_toggle_float(HWND hwnd) {
     if (root != nullptr) {
         hwnd = root;
     }
-    if (!window_on_active_desktop(hwnd)) {
+    if (!window_on_active_desktop(hwnd) || find_away(hwnd) != nullptr) {
         return;
     }
 
@@ -2534,22 +2733,12 @@ void zones_toggle_float(HWND hwnd) {
         st->is_floating   = false;
         st->is_fullscreen = false;
 
-        HMONITOR target_hmon = nullptr;
-        size_t target_zone   = 0;
-        bool same_desktop    = !g_virtual_desktops ||
-                               (st->has_last_desktop && g_active_desktop != nullptr &&
-                                memcmp(&st->last_desktop_id, &g_active_desktop->id, sizeof(GUID)) == 0);
-        if (st->has_last_zone && same_desktop) {
-            MonitorZones *last_mon = zones_get_monitor(st->last_hmon);
-            if (last_mon != nullptr && st->last_zone_idx < last_mon->zone_count) {
-                target_hmon = last_mon->handle;
-                target_zone = st->last_zone_idx;
-            }
+        const MonitorZones *last = remembered_monitor(st);
+        if (last != nullptr) {
+            zones_add_window(last->handle, st->last_zone_idx, hwnd);
+        } else {
+            zones_add_window(zones_get_target_monitor(hwnd), 0, hwnd);
         }
-        if (target_hmon == nullptr) {
-            target_hmon = zones_get_target_monitor(hwnd);
-        }
-        zones_add_window(target_hmon, target_zone, hwnd);
         return;
     }
 
@@ -2563,15 +2752,7 @@ void zones_toggle_float(HWND hwnd) {
     st = remember_original_rect(hwnd);
     if (st != nullptr) {
         if (in_zone) {
-            st->last_hmon     = cur_hmon;
-            st->last_zone_idx = cur_zone;
-            st->has_last_zone = true;
-            if (g_active_desktop != nullptr) {
-                st->last_desktop_id  = g_active_desktop->id;
-                st->has_last_desktop = true;
-            } else {
-                st->has_last_desktop = false;
-            }
+            remember_place(st, zones_get_monitor(cur_hmon), cur_zone);
         }
         st->is_floating   = true;
         st->is_fullscreen = false;
@@ -2610,7 +2791,7 @@ void zones_toggle_fullscreen(HWND hwnd) {
     if (root != nullptr) {
         hwnd = root;
     }
-    if (!window_on_active_desktop(hwnd)) {
+    if (!window_on_active_desktop(hwnd) || find_away(hwnd) != nullptr) {
         return;
     }
 
@@ -3067,7 +3248,26 @@ static bool activate_stack_index(MonitorZones *mon, size_t zone_idx, size_t next
     return true;
 }
 
+static void switch_workspace(MonitorZones *mon, size_t index, HWND focus);
+
+// Goes to the workspace of a window that is on one that is not shown. Returns false if it is not.
+static bool follow_away_window(HWND hwnd) {
+    const AwayWindow *a = find_away(hwnd);
+    if (a == nullptr) {
+        a = find_away_owner(hwnd); // It opened a dialog
+    }
+    if (a == nullptr || !g_desktop_ready || a->slot >= g_monitor_count || !g_monitors[a->slot].connected ||
+        !is_away_from(a, &g_monitors[a->slot])) {
+        return false;
+    }
+    switch_workspace(&g_monitors[a->slot], a->workspace, hwnd);
+    return true;
+}
+
 bool zones_activate_window(HWND hwnd) {
+    if (follow_away_window(hwnd)) {
+        return true;
+    }
     HMONITOR hmon   = nullptr;
     size_t zone_idx = 0, stack_idx = 0;
     if (!zones_find_window(hwnd, &hmon, &zone_idx, &stack_idx)) {
@@ -3204,7 +3404,7 @@ static BOOL CALLBACK enum_arrange_windows_proc(HWND hwnd, LPARAM lparam) {
         return FALSE;
     }
 
-    if (!IsWindowVisible(hwnd) || IsIconic(hwnd)) {
+    if (!IsWindowVisible(hwnd) || IsIconic(hwnd) || find_away(hwnd) != nullptr) {
         return TRUE;
     }
     if (!zones_is_manageable_window(hwnd)) {
@@ -3401,12 +3601,8 @@ void zones_arrange_existing_windows(HMONITOR target_hmon) {
     }
 }
 
-static LayoutId zones_set_layout_ex(HMONITOR hmon, LayoutId next_layout, bool save_state) {
-    MonitorZones *mon = zones_get_monitor(hmon);
-    if (mon == nullptr) {
-        return g_default_layout;
-    }
-
+// Fits the stacks of a monitor to a layout and places their windows
+static LayoutId apply_layout(MonitorZones *mon, LayoutId next_layout, bool keep_expanded) {
     if (g_layout_count == 0) {
         init_builtin_layouts(UNIWINDOW_PADDING_PX);
     }
@@ -3504,10 +3700,19 @@ static LayoutId zones_set_layout_ex(HMONITOR hmon, LayoutId next_layout, bool sa
             }
         }
 
-        resnap_active(mon, z_idx, !save_state);
+        resnap_active(mon, z_idx, keep_expanded);
     }
     release_held_hides();
     mon->needs_relayout = false;
+    return next_layout;
+}
+
+static LayoutId zones_set_layout_ex(HMONITOR hmon, LayoutId next_layout, bool save_state) {
+    MonitorZones *mon = zones_get_monitor(hmon);
+    if (mon == nullptr) {
+        return g_default_layout;
+    }
+    next_layout = apply_layout(mon, next_layout, !save_state);
 
     // Also arrange any newly opened untracked windows on this monitor
     zones_arrange_existing_windows(mon->handle);
@@ -3544,6 +3749,15 @@ bool zones_on_window_shown(HWND hwnd) {
         hwnd = root;
     }
 
+    AwayWindow *away = find_away(hwnd);
+    if (away != nullptr) { // Its app shows it. If it also gets the focus, WMStack goes to its workspace.
+        HWND fg = GetForegroundWindow();
+        if (fg == nullptr || GetAncestor(fg, GA_ROOT) != hwnd || !follow_away_window(hwnd)) {
+            away->hide_next = true;
+            hide_away_windows();
+        }
+        return false;
+    }
     if (zones_find_window(hwnd, nullptr, nullptr, nullptr)) {
         return false;
     }
@@ -3555,11 +3769,8 @@ bool zones_on_window_shown(HWND hwnd) {
     WindowState *returning = find_window_state(hwnd);
     if (returning != nullptr && returning->detached) {
         returning->detached = false;
-        MonitorZones *last  = zones_get_monitor(returning->last_hmon);
-        bool same_desktop   = !g_virtual_desktops ||
-                              (returning->has_last_desktop && g_active_desktop != nullptr &&
-                               memcmp(&returning->last_desktop_id, &g_active_desktop->id, sizeof(GUID)) == 0);
-        if (same_desktop && last != nullptr && returning->last_zone_idx < last->zone_count) {
+        const MonitorZones *last = remembered_monitor(returning);
+        if (last != nullptr) {
             return zones_add_window(last->handle, returning->last_zone_idx, hwnd);
         }
     }
@@ -3638,19 +3849,16 @@ bool zones_tracks_window(HWND hwnd) {
             return true;
         }
     }
-    return false;
+    const AwayWindow *away = find_away(hwnd);
+    return away != nullptr && away->zone != NO_ZONE;
 }
 
 // Take a window that is no longer on screen out of its stack and reveal the next one
 static void detach_window(HWND hwnd, size_t mon_idx, size_t zone_idx) {
     WindowState *st = get_or_create_window_state(hwnd);
     if (st != nullptr) {
-        st->last_hmon        = g_monitors[mon_idx].handle;
-        st->last_zone_idx    = zone_idx;
-        st->has_last_zone    = true;
-        st->has_last_desktop = g_active_desktop != nullptr;
-        st->last_desktop_id  = g_active_desktop != nullptr ? g_active_desktop->id : (GUID){};
-        st->detached         = true;
+        remember_place(st, &g_monitors[mon_idx], zone_idx);
+        st->detached = true;
     }
     remove_window_from_all_zones_ex(hwnd, false);
 }
@@ -3746,21 +3954,40 @@ void zones_on_window_destroyed(HWND hwnd) {
         g_focused_window = nullptr;
     }
     unpark_window(hwnd);
+    forget_away(hwnd);
     remove_window_from_all_zones_ex(hwnd, true);
     reconcile_desktop_windows(hwnd);
     hidden_untrack(hwnd);
     remove_window_state(hwnd);
 }
 
+constexpr ULONGLONG AWAY_SETTLE_MS = 500;
+static ULONGLONG    g_away_tick    = 0; // When WMStack last hid the windows of a workspace
+
 void zones_on_window_foreground(HWND hwnd) {
     zones_on_window_desktop_changed(hwnd);
-    if (hwnd == nullptr || !IsWindow(hwnd) || !window_on_active_desktop(hwnd)) {
+    if (hwnd == nullptr || !IsWindow(hwnd)) {
+        return;
+    }
+    HWND root = GetAncestor(hwnd, GA_ROOT);
+    if (root != GetShellWindow()) {
+        g_empty_hmon = nullptr;
+    }
+    if (!window_on_active_desktop(hwnd)) {
+        if (root != nullptr && find_away_owner(root) != nullptr) {
+            follow_away_window(root); // Windows may not know the desktop of a dialog, but that of its owner
+        }
         return;
     }
 
-    HWND root = GetAncestor(hwnd, GA_ROOT);
     if (root != nullptr) {
         hwnd = root;
+    }
+
+    // An app brought its window to the front, for example the browser for a link. Right after switching,
+    // a hidden window can only be the one that had the focus before.
+    if ((IsWindowVisible(hwnd) || GetTickCount64() - g_away_tick > AWAY_SETTLE_MS) && follow_away_window(hwnd)) {
+        return;
     }
 
     for (size_t m_idx = 0; m_idx < g_monitor_count; m_idx++) {
@@ -3828,6 +4055,7 @@ void restore_all_windows(void) {
     }
     g_hidden_count     = 0;
     g_hide_queue_count = 0;
+    g_away_count       = 0; // They are on the current workspace now
     journal_save();
     restore_title_bars();
 }
@@ -4144,6 +4372,7 @@ bool zones_set_layout_by_name(HMONITOR hmon, const char *name) {
 // ---------------------------------------------------------------------------
 
 static const char *const REFUSED = "Windows refused; the app may be running as administrator";
+static const char *const ON_OTHER_WORKSPACE = "the window is on another workspace";
 
 // Also takes dialogs and excluded windows, but never the desktop: closing that shuts down the PC
 static const char *find_command_target(HWND *hwnd) {
@@ -4182,6 +4411,9 @@ const char *zones_minimize_window(HWND hwnd) {
     if (error != nullptr) {
         return error;
     }
+    if (find_away(hwnd) != nullptr) {
+        return ON_OTHER_WORKSPACE;
+    }
     if (IsIconic(hwnd)) {
         return nullptr;
     }
@@ -4207,6 +4439,9 @@ const char *zones_toggle_maximize(HWND hwnd) {
     const char *error = find_command_target(&hwnd);
     if (error != nullptr) {
         return error;
+    }
+    if (find_away(hwnd) != nullptr) {
+        return ON_OTHER_WORKSPACE;
     }
     if (IsIconic(hwnd)) {
         return "the window is minimized";
@@ -4265,6 +4500,9 @@ const char *zones_toggle_title_bar(HWND hwnd) {
     }
     HMONITOR hmon   = nullptr;
     size_t zone_idx = 0;
+    if (find_away(hwnd) != nullptr) {
+        return ON_OTHER_WORKSPACE;
+    }
     if (!zones_find_window(hwnd, &hmon, &zone_idx, nullptr)) {
         return "the window is not tiled";
     }
@@ -4372,6 +4610,9 @@ const char *zones_send_to_monitor(HWND hwnd, HMONITOR hmon) {
     if (to == nullptr) {
         return "unknown monitor";
     }
+    if (find_away(hwnd) != nullptr) {
+        return ON_OTHER_WORKSPACE;
+    }
     HMONITOR at = nullptr;
     bool tiled  = zones_find_window(hwnd, &at, nullptr, nullptr);
     if (!tiled) {
@@ -4390,6 +4631,390 @@ const char *zones_send_to_monitor(HWND hwnd, HMONITOR hmon) {
     zones_add_window(to->handle, find_least_populated_zone(to), hwnd);
     return zones_find_window(hwnd, &at, nullptr, nullptr) && at == to->handle ? nullptr
                                                                               : "the window could not be placed there";
+}
+
+// ---------------------------------------------------------------------------
+// Workspaces
+//
+// The shown workspace of a monitor is what the rest of this file works with. Switching puts its windows
+// away into g_away and takes those of the other one out of it.
+// ---------------------------------------------------------------------------
+
+static bool on_monitor(HWND hwnd, const MonitorZones *mon) {
+    return MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) == mon->handle;
+}
+
+// Windows that WMStack tiles or that float. The others, such as excluded ones, stay visible everywhere.
+static bool belongs_to_workspace(HWND hwnd) {
+    wchar_t class_name[128] = {};
+    return is_window_floating(hwnd) ? is_app_window(hwnd, class_name) && window_on_active_desktop(hwnd) &&
+                                          !window_is_cloaked(hwnd)
+                                    : zones_is_manageable_window(hwnd);
+}
+
+typedef struct {
+    const MonitorZones *mon;
+    size_t              workspace;
+    HWND                found; // By find_loose_proc
+} LooseContext;
+
+static BOOL CALLBACK put_loose_away_proc(HWND hwnd, LPARAM lparam) {
+    const LooseContext *ctx = (const LooseContext *)lparam;
+    if (IsWindowVisible(hwnd) && !IsIconic(hwnd) && find_away(hwnd) == nullptr && find_away_owner(hwnd) == nullptr &&
+        on_monitor(hwnd, ctx->mon) && belongs_to_workspace(hwnd)) {
+        put_away(hwnd, ctx->mon, ctx->workspace, NO_ZONE, false);
+    }
+    return TRUE;
+}
+
+// Dialogs and tool windows go with the window they belong to, but not its menus and tooltips
+static BOOL CALLBACK put_owned_away_proc(HWND hwnd, LPARAM lparam) {
+    const LooseContext *ctx = (const LooseContext *)lparam;
+    if (!IsWindowVisible(hwnd) || find_away(hwnd) != nullptr) {
+        return TRUE;
+    }
+    wchar_t class_name[128] = {};
+    const AwayWindow *a     = find_away_owner(hwnd);
+    if (a != nullptr && a->hide_next && a->workspace == ctx->workspace &&
+        (has_caption(hwnd) || is_app_window(hwnd, class_name))) {
+        put_away(hwnd, ctx->mon, ctx->workspace, NO_ZONE, false);
+    }
+    return TRUE;
+}
+
+static BOOL CALLBACK find_loose_proc(HWND hwnd, LPARAM lparam) {
+    LooseContext *ctx = (LooseContext *)lparam;
+    if (IsWindowVisible(hwnd) && !IsIconic(hwnd) && find_away(hwnd) == nullptr && on_monitor(hwnd, ctx->mon) &&
+        belongs_to_workspace(hwnd)) {
+        ctx->found = hwnd;
+    }
+    return ctx->found == nullptr;
+}
+
+static void hide_away_windows(void) {
+    for (size_t i = 0; i < g_away_count; i++) {
+        if (g_away[i].hide_next) {
+            motion_cancel(g_away[i].hwnd);
+            hidden_track(g_away[i].hwnd);
+        }
+    }
+    if (g_journal_dirty) {
+        journal_save(); // Before any of them is hidden
+    }
+    for (size_t i = 0; i < g_away_count; i++) {
+        HWND hwnd = g_away[i].hwnd;
+        if (!g_away[i].hide_next) {
+            continue;
+        }
+        g_away[i].hide_next = false;
+        if (!hidden_is_tracked(hwnd)) {
+            continue; // Too many to find again
+        }
+        if (IsHungAppWindow(hwnd)) {
+            ShowWindowAsync(hwnd, SW_HIDE);
+        } else {
+            ShowWindow(hwnd, SW_HIDE);
+        }
+    }
+}
+
+// Focuses `wanted`, or else a window of the shown workspace, starting with that of `zone`
+static void focus_workspace(MonitorZones *mon, HWND wanted, size_t zone) {
+    HWND   next     = wanted != nullptr && IsWindowVisible(wanted) && !IsIconic(wanted) ? wanted : nullptr;
+    size_t selected = zone;
+    for (size_t i = 0; next == nullptr && i < mon->zone_count; i++) {
+        const ZoneStack *z = &mon->zones[(zone + i) % mon->zone_count];
+        HWND active        = z->count > 0 ? z->windows[z->active_idx] : nullptr;
+        if (active != nullptr && IsWindowVisible(active) && !IsIconic(active)) {
+            next = active;
+        }
+    }
+    if (next == nullptr) {
+        LooseContext ctx = { .mon = mon };
+        EnumWindows(find_loose_proc, (LPARAM)&ctx);
+        next = ctx.found;
+    }
+    find_stack(mon, 1, next, nullptr, &selected);
+    zones_set_selected_zone(mon->handle, selected);
+    g_empty_hmon = nullptr;
+    // Without a window, the desktop. Otherwise the keys would go on to a window that is hidden.
+    HWND target = next != nullptr ? next : GetShellWindow();
+    if (!SetForegroundWindow(target) || GetForegroundWindow() != target) {
+        // Windows allows it after input of our own, such as a key without a meaning
+        INPUT key[2] = { { .type = INPUT_KEYBOARD, .ki = { .wVk = 0xFF, .dwExtraInfo = WMSTACK_SYNTHETIC_TAG } },
+                         { .type = INPUT_KEYBOARD, .ki = { .wVk = 0xFF, .dwFlags = KEYEVENTF_KEYUP,
+                                                           .dwExtraInfo = WMSTACK_SYNTHETIC_TAG } } };
+        SendInput(2, key, sizeof(key[0]));
+        SetForegroundWindow(target);
+    }
+    g_empty_hmon = next == nullptr ? mon->handle : nullptr;
+}
+
+static void prepare_workspace(MonitorZones *mon, size_t index) {
+    Workspace *w = &mon->workspaces[index];
+    if (w->used) {
+        return;
+    }
+    LayoutId layout = g_default_layout;
+    if (config_get()->remember_layouts && !lookup_saved_layout(mon, index, &layout)) {
+        layout = g_default_layout;
+    }
+    *w = (Workspace){ .used = true, .layout = layout, .zone_count = g_layouts[layout].zone_count };
+}
+
+// Shows a workspace and gives `focus`, one of its windows, the focus. With nullptr that is the one that
+// had it last. The new windows appear before the old ones disappear, so the wallpaper does not flash.
+static void switch_workspace(MonitorZones *mon, size_t index, HWND focus) {
+    size_t slot      = (size_t)(mon - g_monitors);
+    size_t leaving   = mon->workspace;
+    Workspace *from  = &mon->workspaces[leaving];
+    Workspace *to    = &mon->workspaces[index];
+    HWND       fg    = GetForegroundWindow();
+    ZoneStack  stacks[MAX_ZONES_PER_LAYOUT] = {};
+    static HWND loose[MAX_AWAY];
+    size_t      loose_count = 0;
+    fg = fg != nullptr ? GetAncestor(fg, GA_ROOT) : nullptr;
+    prepare_workspace(mon, index);
+
+    // First, while a window of the other workspace that its app has already shown is still known as such
+    from->used       = true;
+    from->layout     = mon->layout;
+    from->zone_count = mon->zone_count;
+    if (g_has_selection && g_selected_hmon == mon->handle) {
+        from->selected_zone = g_selected_zone_idx;
+    }
+    for (size_t z_idx = 0; z_idx < mon->zone_count; z_idx++) {
+        const ZoneStack *z = &mon->zones[z_idx];
+        for (size_t i = 0; i < z->count; i++) {
+            put_away(z->windows[i], mon, leaving, z_idx, i == z->active_idx);
+        }
+    }
+    LooseContext ctx = { .mon = mon, .workspace = leaving };
+    EnumWindows(put_loose_away_proc, (LPARAM)&ctx);
+    EnumWindows(put_owned_away_proc, (LPARAM)&ctx);
+    const AwayWindow *had_focus = find_away(fg);
+    from->focused = had_focus != nullptr && had_focus->workspace == leaving && is_away_from(had_focus, mon) ? fg : nullptr;
+
+    for (size_t i = 0; i < g_away_count;) {
+        AwayWindow a = g_away[i];
+        if (a.parked || a.slot != slot || a.workspace != index || !is_away_from(&a, mon)) {
+            i++;
+            continue;
+        }
+        drop_away(i);
+        ZoneStack *z = a.zone < to->zone_count ? &stacks[a.zone] : nullptr;
+        if (!IsWindow(a.hwnd)) {
+            continue;
+        }
+        if (z == nullptr || z->count >= MAX_STACK) {
+            loose[loose_count++] = a.hwnd;
+            continue;
+        }
+        if (a.active) {
+            z->active_idx = z->count;
+        }
+        z->windows[z->count++] = a.hwnd;
+    }
+    HWND   wanted  = focus != nullptr ? focus : to->focused;
+    bool   known   = focus != nullptr && IsWindowVisible(focus); // Or it was closed or moved away since
+    for (size_t z_idx = 0; z_idx < MAX_ZONES_PER_LAYOUT; z_idx++) {
+        ZoneStack *z = &stacks[z_idx];
+        for (size_t i = 0; i < z->count; i++) {
+            if (z->windows[i] == wanted) {
+                known         = true;
+                z->active_idx = focus != nullptr ? i : z->active_idx;
+            }
+        }
+    }
+    for (size_t i = 0; i < loose_count; i++) {
+        known |= loose[i] == wanted;
+    }
+
+    mon->last_workspace = leaving;
+    mon->workspace      = index;
+    mon->zone_count     = to->zone_count;
+    for (size_t z_idx = 0; z_idx < MAX_ZONES_PER_LAYOUT; z_idx++) {
+        stacks[z_idx].rect = mon->zones[z_idx].rect;
+        mon->zones[z_idx]  = stacks[z_idx];
+    }
+    apply_layout(mon, to->layout, true);
+    for (size_t z_idx = 0; config_get()->stack_behind && z_idx < mon->zone_count; z_idx++) {
+        const ZoneStack *z = &mon->zones[z_idx];
+        for (size_t i = 0; i < z->count; i++) {
+            if (!IsWindowVisible(z->windows[i])) {
+                stack_show(z->windows[i], SW_SHOWNA);
+            }
+        }
+        tuck_all_behind(z);
+    }
+    for (size_t i = 0; i < loose_count; i++) {
+        HWND hwnd = loose[i];
+        forget_away(hwnd); // If it was still visible because its app does not respond
+        if (IsHungAppWindow(hwnd)) {
+            ShowWindowAsync(hwnd, SW_SHOWNA);
+            continue;
+        }
+        const MonitorZones *at = zones_get_monitor(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST));
+        if (at != nullptr && at != mon && GetAncestor(hwnd, GA_ROOTOWNER) == hwnd) {
+            carry_window(hwnd, at, mon); // The monitors have changed since
+        }
+        stack_show(hwnd, SW_SHOWNA);
+    }
+    focus_workspace(mon, known ? wanted : nullptr, to->selected_zone);
+    hide_away_windows();
+    g_away_tick = GetTickCount64();
+}
+
+const char *zones_show_workspace(HMONITOR hmon, size_t index) {
+    MonitorZones *mon = zones_get_monitor(hmon);
+    if (mon == nullptr) {
+        return "unknown monitor";
+    }
+    if (index >= MAX_WORKSPACES) {
+        return "workspace must be from 1 to 9";
+    }
+    if (index == mon->workspace) {
+        return nullptr;
+    }
+    HWND fg = GetForegroundWindow();
+    if (fg != nullptr && is_being_dragged(GetAncestor(fg, GA_ROOT))) {
+        return "a window is being moved";
+    }
+    if (g_away_count > MAX_AWAY / 2) {
+        return "too many windows on other workspaces";
+    }
+    switch_workspace(mon, index, nullptr);
+    return nullptr;
+}
+
+const char *zones_send_to_workspace(HWND hwnd, size_t index) {
+    const char *error = find_command_target(&hwnd);
+    if (error != nullptr) {
+        return error;
+    }
+    if (index >= MAX_WORKSPACES) {
+        return "workspace must be from 1 to 9";
+    }
+    AwayWindow *away = find_away(hwnd);
+    HMONITOR hmon    = nullptr;
+    size_t zone      = NO_ZONE;
+    if (away == nullptr && !zones_find_window(hwnd, &hmon, &zone, nullptr)) {
+        hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+    }
+    MonitorZones *mon = away != nullptr ? &g_monitors[away->slot] : zones_get_monitor(hmon);
+    if (mon == nullptr || !mon->connected) {
+        return "unknown monitor";
+    }
+    if (index == (away != nullptr ? away->workspace : mon->workspace)) {
+        return nullptr;
+    }
+    if (away == nullptr && IsIconic(hwnd)) {
+        return "the window is minimized";
+    }
+    if (away == nullptr && zone == NO_ZONE && !belongs_to_workspace(hwnd)) {
+        return "WMStack does not manage this window";
+    }
+    if (g_away_count > MAX_AWAY / 2) {
+        return "too many windows on other workspaces";
+    }
+
+    // Its dialogs come along
+    HWND   group[16] = { hwnd };
+    size_t group_count = 1;
+    for (size_t i = 0; away != nullptr && i < g_away_count && group_count < 16; i++) {
+        HWND other = g_away[i].hwnd;
+        if (!g_away[i].parked && is_owned_by(other, hwnd)) {
+            group[group_count++] = other;
+        }
+    }
+    bool tiled = away != nullptr ? away->zone != NO_ZONE : zone != NO_ZONE;
+
+    if (index == mon->workspace) {
+        for (size_t i = 0; i < group_count; i++) {
+            forget_away(group[i]);
+        }
+        if (tiled) {
+            zones_add_window(mon->handle, find_least_populated_zone(mon), hwnd);
+        }
+        for (size_t i = 0; i < group_count; i++) {
+            if (!IsWindowVisible(group[i])) {
+                stack_show(group[i], SW_SHOWNA);
+            }
+        }
+        focus_workspace(mon, hwnd, g_selected_zone_idx);
+        return nullptr;
+    }
+
+    // The emptiest zone there
+    prepare_workspace(mon, index);
+    size_t target = NO_ZONE;
+    if (tiled) {
+        size_t counts[MAX_ZONES_PER_LAYOUT] = {};
+        for (size_t i = 0; i < g_away_count; i++) {
+            const AwayWindow *a = &g_away[i];
+            if (!a->parked && a->workspace == index && a->zone < MAX_ZONES_PER_LAYOUT && is_away_from(a, mon)) {
+                counts[a->zone]++;
+            }
+        }
+        target = 0;
+        for (size_t i = 1; i < mon->workspaces[index].zone_count; i++) {
+            target = counts[i] < counts[target] ? i : target;
+        }
+        if (counts[target] >= MAX_STACK) {
+            return "that workspace is full";
+        }
+        for (size_t i = 0; i < g_away_count; i++) {
+            if (!g_away[i].parked && g_away[i].workspace == index && g_away[i].zone == target &&
+                is_away_from(&g_away[i], mon)) {
+                g_away[i].active = false;
+            }
+        }
+    }
+
+    HWND fg        = GetForegroundWindow();
+    bool had_focus = fg != nullptr && (GetAncestor(fg, GA_ROOT) == hwnd || is_owned_by(fg, hwnd));
+    if (away == nullptr && tiled) {
+        remove_window_from_all_zones_ex(hwnd, false);
+    }
+    for (size_t i = 0; i < group_count; i++) {
+        forget_away(group[i]);
+        put_away(group[i], mon, index, i == 0 ? target : NO_ZONE, i == 0);
+    }
+    LooseContext ctx = { .mon = mon, .workspace = index };
+    EnumWindows(put_owned_away_proc, (LPARAM)&ctx);
+    mon->workspaces[index].focused       = hwnd;
+    mon->workspaces[index].selected_zone = tiled ? target : mon->workspaces[index].selected_zone;
+    if (had_focus) {
+        focus_workspace(mon, nullptr, zone != NO_ZONE ? zone : 0);
+    }
+    hide_away_windows();
+    g_away_tick = GetTickCount64();
+    return nullptr;
+}
+
+bool zones_workspace_in_use(const MonitorZones *mon, size_t index) {
+    if (index == mon->workspace) {
+        return true;
+    }
+    for (size_t i = 0; i < g_away_count; i++) {
+        if (!g_away[i].parked && g_away[i].workspace == index && is_away_from(&g_away[i], mon)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+size_t zones_neighbor_workspace(HMONITOR hmon, int delta) {
+    const MonitorZones *mon = zones_get_monitor(hmon);
+    size_t index = mon != nullptr ? mon->workspace : 0;
+    do {
+        index = (index + (delta >= 0 ? 1 : MAX_WORKSPACES - 1)) % MAX_WORKSPACES;
+    } while (mon != nullptr && !zones_workspace_in_use(mon, index));
+    return index;
+}
+
+bool zones_shows_empty_workspace(HMONITOR hmon) {
+    return hmon != nullptr && hmon == g_empty_hmon;
 }
 
 typedef struct {
@@ -4420,6 +5045,15 @@ size_t zones_list_windows(WindowInfo *out, size_t cap) {
         info.floating   = st != nullptr && st->is_floating;
         info.fullscreen = st != nullptr && st->is_fullscreen;
         info.title_bar_hidden = title_bar_is_hidden(info.hwnd);
+        const AwayWindow *away = find_away(info.hwnd);
+        if (away != nullptr && away->slot < g_monitor_count && is_away_from(away, &g_monitors[away->slot])) {
+            info.hmon      = g_monitors[away->slot].handle;
+            info.workspace = away->workspace;
+            info.tiled     = away->zone != NO_ZONE;
+            info.zone_idx  = info.tiled ? away->zone : 0;
+            out[count++]   = info;
+            continue;
+        }
         if (!info.tiled) {
             RECT rc = {};
             if (window_is_cloaked(info.hwnd) || !window_on_active_desktop(info.hwnd) ||
@@ -4428,6 +5062,9 @@ size_t zones_list_windows(WindowInfo *out, size_t cap) {
             }
             info.hmon = MonitorFromWindow(info.hwnd, MONITOR_DEFAULTTONEAREST);
         }
+        const MonitorZones *mon = zones_get_monitor(info.hmon);
+        info.workspace          = mon != nullptr ? mon->workspace : 0;
+        info.on_all_workspaces  = !info.tiled && !belongs_to_workspace(info.hwnd);
         out[count++] = info;
     }
     return count;
@@ -4453,6 +5090,8 @@ void zones_shutdown(void) {
     g_selected_hmon = nullptr;
     g_selected_zone_idx = 0;
     g_has_selection = false;
+    g_empty_hmon = nullptr;
+    g_away_count = 0;
     g_win_state_count = 0;
     g_title_bar_toggled = false;
     g_saved_layouts_loaded = false;

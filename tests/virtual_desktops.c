@@ -71,6 +71,21 @@ static TestWindow *lookup(HWND hwnd) {
     return nullptr;
 }
 
+// Windows lets a process change the focus if it shares its input with the thread that has it. An empty
+// workspace gives the focus to the desktop, so that thread changes.
+static void share_input_with_foreground(void) {
+    HWND  fg     = GetForegroundWindow();
+    DWORD thread = fg != nullptr ? GetWindowThreadProcessId(fg, nullptr) : 0;
+    if (thread == 0 || thread == foreground_thread || thread == GetCurrentThreadId()) {
+        return;
+    }
+    if (input_attached) {
+        AttachThreadInput(GetCurrentThreadId(), foreground_thread, FALSE);
+    }
+    foreground_thread = thread;
+    input_attached    = AttachThreadInput(GetCurrentThreadId(), foreground_thread, TRUE) != 0;
+}
+
 // Observe WMStack's activation call, not Windows' automatic fallback focus when a
 // real foreground HWND is hidden. Fake desktop identities cannot affect that fallback.
 static BOOL observe_focus(HWND hwnd) {
@@ -80,6 +95,7 @@ static BOOL observe_focus(HWND hwnd) {
          !same_id(&window->owner, &current_desktop))) {
         window->wrong_focus++;
     }
+    share_input_with_foreground();
     return SetForegroundWindow(hwnd);
 }
 
@@ -289,6 +305,7 @@ static void native_place(TestWindow *window, int x, int y) {
 static void focus_window(TestWindow *window) {
     bool observing = observe_operations;
     observe_operations = false;
+    share_input_with_foreground();
     CHECK(SetForegroundWindow(window->hwnd));
     CHECK(GetForegroundWindow() == window->hwnd);
     observe_operations = observing;
@@ -857,6 +874,213 @@ static void test_journal_keeps_owners_aligned(void) {
     puts("PASS journal compaction keeps desktop owners aligned");
 }
 
+static size_t visible_count(TestWindow *const list[], size_t count) {
+    size_t n = 0;
+    for (size_t i = 0; i < count; i++) {
+        n += IsWindowVisible(list[i]->hwnd) != 0;
+    }
+    return n;
+}
+
+static void test_workspaces(void) {
+    HMONITOR hmon = begin_case();
+    MonitorZones *mon = zones_get_monitor(hmon);
+    TestWindow *under = create_window(&DESKTOP_A), *top = create_window(&DESKTOP_A), *side = create_window(&DESKTOP_A);
+    TestWindow *loose = create_window(&DESKTOP_A);
+    zones_add_window(hmon, 0, under->hwnd);
+    zones_add_window(hmon, 0, top->hwnd);
+    zones_add_window(hmon, 1, side->hwnd);
+    zones_add_window(hmon, 1, loose->hwnd);
+    zones_toggle_float(loose->hwnd);
+    CHECK(MonitorFromWindow(loose->hwnd, MONITOR_DEFAULTTONEAREST) == hmon);
+    TestWindow *all[] = { under, top, side, loose };
+    RECT rects[4] = {};
+    for (size_t i = 0; i < 4; i++) {
+        rects[i] = window_rect(all[i]);
+    }
+    focus_window(side);
+    zones_on_window_foreground(side->hwnd);
+
+    CHECK(zones_show_workspace(hmon, 9) != nullptr && zones_show_workspace(hmon, SIZE_MAX) != nullptr);
+    CHECK(zones_show_workspace(hmon, 0) == nullptr && visible_count(all, 4) == 3);
+    CHECK(zones_neighbor_workspace(hmon, 1) == 0 && zones_neighbor_workspace(hmon, -1) == 0); // Nowhere to go
+    CHECK(zones_show_workspace(hmon, 3) == nullptr);
+    CHECK(mon->workspace == 3 && mon->last_workspace == 0 && visible_count(all, 4) == 0);
+    CHECK(zones_workspace_in_use(mon, 0) && !zones_workspace_in_use(mon, 1));
+    CHECK(zones_neighbor_workspace(hmon, 1) == 0 && zones_neighbor_workspace(hmon, -1) == 0);
+    CHECK(zones_shows_empty_workspace(hmon) && zones_get_target_monitor(GetShellWindow()) == hmon);
+    for (size_t i = 0; i < 4; i++) {
+        CHECK(hidden_is_tracked(all[i]->hwnd) && !zones_find_window(all[i]->hwnd, nullptr, nullptr, nullptr));
+    }
+    CHECK(zones_tracks_window(under->hwnd) && zones_tracks_window(side->hwnd));
+
+    zones_set_layout(hmon, LAYOUT_COLUMNS_3);
+    TestWindow *other = create_window(&DESKTOP_A);
+    zones_add_window(hmon, 2, other->hwnd);
+    CHECK(zones_show_workspace(hmon, 0) == nullptr);
+    CHECK(zones_get_layout(hmon) == LAYOUT_SPLIT_50_50 && !IsWindowVisible(other->hwnd));
+    expect_member(under, hmon, 0, 0);
+    expect_member(top, hmon, 0, 1);
+    expect_member(side, hmon, 1, 0);
+    CHECK(mon->zones[0].active_idx == 1 && !IsWindowVisible(under->hwnd) && visible_count(all, 4) == 3);
+    for (size_t i = 0; i < 4; i++) {
+        expect_rect(all[i], rects[i]);
+    }
+    CHECK(GetForegroundWindow() == side->hwnd && is_window_floating(loose->hwnd) && !zones_shows_empty_workspace(hmon));
+    CHECK(zones_neighbor_workspace(hmon, 1) == 3 && zones_neighbor_workspace(hmon, -1) == 3);
+    CHECK(zones_show_workspace(hmon, mon->last_workspace) == nullptr && zones_get_layout(hmon) == LAYOUT_COLUMNS_3);
+    expect_member(other, hmon, 2, 0);
+    CHECK(IsWindowVisible(other->hwnd) && visible_count(all, 4) == 0);
+
+    // Each virtual desktop has its own
+    switch_to(&DESKTOP_B);
+    CHECK(mon->workspace == 0 && !zones_workspace_in_use(mon, 3));
+    switch_to(&DESKTOP_A);
+    CHECK(mon->workspace == 3 && IsWindowVisible(other->hwnd) && visible_count(all, 4) == 0);
+    expect_no_wrong_operations();
+    restore_all_windows();
+    CHECK(visible_count(all, 4) == 4 && g_away_count == 0 && g_hidden_count == 0);
+    puts("PASS each workspace keeps its windows, order, layout, places and focus");
+}
+
+static void test_workspace_sending(void) {
+    HMONITOR hmon = begin_case();
+    MonitorZones *mon = zones_get_monitor(hmon);
+    TestWindow *a = create_window(&DESKTOP_A), *b = create_window(&DESKTOP_A), *c = create_window(&DESKTOP_A);
+    zones_add_window(hmon, 0, a->hwnd);
+    zones_add_window(hmon, 0, b->hwnd);
+    zones_add_window(hmon, 1, c->hwnd);
+    HWND dialog = CreateWindowExW(0, L"STATIC", L"dialog", WS_CAPTION | WS_POPUP | WS_VISIBLE, 90, 90, 200, 100,
+                                  b->hwnd, nullptr, GetModuleHandleW(nullptr), nullptr);
+    HWND menu   = CreateWindowExW(WS_EX_TOOLWINDOW, L"STATIC", L"", WS_POPUP | WS_VISIBLE, 90, 90, 20, 20,
+                                  b->hwnd, nullptr, GetModuleHandleW(nullptr), nullptr);
+    CHECK(dialog != nullptr && menu != nullptr);
+    focus_window(b);
+    zones_on_window_foreground(b->hwnd);
+
+    CHECK(zones_send_to_workspace(b->hwnd, 9) != nullptr && zones_send_to_workspace(b->hwnd, 0) == nullptr);
+    CHECK(zones_send_to_workspace(b->hwnd, 1) == nullptr && mon->workspace == 0);
+    CHECK(!IsWindowVisible(b->hwnd) && !IsWindowVisible(dialog) && IsWindowVisible(a->hwnd));
+    CHECK(GetForegroundWindow() == a->hwnd);
+    CHECK(zones_send_to_workspace(c->hwnd, 1) == nullptr && !IsWindowVisible(c->hwnd)); // To the other zone
+    CHECK(zones_minimize_window(b->hwnd) != nullptr && IsWindow(b->hwnd));
+
+    CHECK(zones_show_workspace(hmon, 1) == nullptr);
+    expect_member(b, hmon, 0, 0);
+    expect_member(c, hmon, 1, 0);
+    CHECK(IsWindowVisible(b->hwnd) && IsWindowVisible(dialog) && IsWindowVisible(c->hwnd) && !IsWindowVisible(a->hwnd));
+    CHECK(GetForegroundWindow() == c->hwnd); // Sent last
+    CHECK(zones_show_workspace(hmon, 0) == nullptr);
+    CHECK(zones_send_to_workspace(b->hwnd, 2) == nullptr && !IsWindowVisible(b->hwnd)); // From a hidden one
+    CHECK(zones_send_to_workspace(b->hwnd, 0) == nullptr);
+    CHECK(IsWindowVisible(b->hwnd) && IsWindowVisible(dialog) && !zones_workspace_in_use(mon, 2));
+    expect_member(b, hmon, 1, 0);
+    zones_on_window_destroyed(c->hwnd);
+    CHECK(!zones_workspace_in_use(mon, 1));
+    expect_no_wrong_operations();
+    puts("PASS sending takes dialogs along, does not follow, and works for hidden windows");
+}
+
+static void test_workspace_follows_apps(void) {
+    HMONITOR hmon = begin_case();
+    MonitorZones *mon = zones_get_monitor(hmon);
+    TestWindow *under = create_window(&DESKTOP_A), *top = create_window(&DESKTOP_A), *here = create_window(&DESKTOP_A);
+    zones_add_window(hmon, 0, under->hwnd);
+    zones_add_window(hmon, 0, top->hwnd);
+    CHECK(zones_show_workspace(hmon, 1) == nullptr);
+    zones_add_window(hmon, 0, here->hwnd);
+    focus_window(here);
+    zones_on_window_foreground(here->hwnd);
+    zones_on_window_foreground(top->hwnd); // Late news about a window that has just been hidden
+    CHECK(mon->workspace == 1);
+
+    quiet_show(top, SW_SHOWNOACTIVATE); // By its app, in the background
+    CHECK(!zones_on_window_shown(top->hwnd) && mon->workspace == 1 && !IsWindowVisible(top->hwnd));
+    quiet_show(under, SW_SHOWNOACTIVATE); // To the front, for example to open a link
+    focus_window(under);
+    zones_on_window_foreground(under->hwnd);
+    CHECK(mon->workspace == 0 && mon->zones[0].active_idx == 0 && GetForegroundWindow() == under->hwnd);
+    CHECK(IsWindowVisible(under->hwnd) && !IsWindowVisible(top->hwnd) && !IsWindowVisible(here->hwnd));
+    CHECK(zones_activate_window(here->hwnd) && mon->workspace == 1 && GetForegroundWindow() == here->hwnd);
+
+    HWND dialog = CreateWindowExW(0, L"STATIC", L"dialog", WS_CAPTION | WS_POPUP | WS_VISIBLE, 90, 90, 200, 100,
+                                  under->hwnd, nullptr, GetModuleHandleW(nullptr), nullptr);
+    CHECK(dialog != nullptr && SetForegroundWindow(dialog));
+    zones_on_window_foreground(dialog);
+    CHECK(mon->workspace == 0 && IsWindowVisible(dialog) && IsWindowVisible(under->hwnd));
+
+    // Moved in Task View
+    here->owner = DESKTOP_B;
+    CHECK(zones_on_window_desktop_changed(here->hwnd) || find_away(here->hwnd) == nullptr);
+    CHECK(!zones_workspace_in_use(mon, 1));
+    puts("PASS a window that its app brings to the front shows its workspace");
+}
+
+static void test_workspaces_keep_stacks_behind(void) {
+    HMONITOR hmon = begin_case();
+    test_config.stack_behind = true;
+    TestWindow *under = create_window(&DESKTOP_A), *top = create_window(&DESKTOP_A);
+    zones_add_window(hmon, 0, under->hwnd);
+    zones_add_window(hmon, 0, top->hwnd);
+    CHECK(IsWindowVisible(under->hwnd) && IsWindowVisible(top->hwnd));
+    CHECK(zones_show_workspace(hmon, 1) == nullptr);
+    CHECK(!IsWindowVisible(under->hwnd) && !IsWindowVisible(top->hwnd));
+    CHECK(zones_show_workspace(hmon, 0) == nullptr);
+    CHECK(IsWindowVisible(under->hwnd) && IsWindowVisible(top->hwnd));
+    expect_member(top, hmon, 0, 1);
+    puts("PASS stacks kept behind the front window come back whole");
+}
+
+static void test_workspaces_remember_layouts(void) {
+    HMONITOR hmon = begin_case();
+    test_config.remember_layouts = true;
+    zones_set_layout(hmon, LAYOUT_GRID_2X2);
+    CHECK(zones_show_workspace(hmon, 4) == nullptr && zones_get_layout(hmon) == LAYOUT_SPLIT_50_50);
+    zones_set_layout(hmon, LAYOUT_COLUMNS_3);
+    end_case();
+    g_saved_layouts_loaded = false; // From the file again
+    LayoutId saved       = LAYOUT_SPLIT_50_50;
+    zones_init();
+    initialized = true;
+    CHECK(lookup_saved_layout(zones_get_monitor(hmon), 0, &saved) && saved == LAYOUT_GRID_2X2);
+    CHECK(lookup_saved_layout(zones_get_monitor(hmon), 4, &saved) && saved == LAYOUT_COLUMNS_3);
+    CHECK(!lookup_saved_layout(zones_get_monitor(hmon), 5, &saved));
+    wchar_t path[MAX_PATH] = {};
+    swprintf(path, MAX_PATH, L"%ls\\wmstack\\state.toml", temp_appdata);
+    CHECK(DeleteFileW(path));
+    g_saved_layout_count = 0;
+    puts("PASS the layout of each workspace is remembered");
+}
+
+static void test_workspaces_and_unplugging(void) {
+    HMONITOR hmon = begin_case();
+    TestWindow *away = create_window(&DESKTOP_A), *shown = create_window(&DESKTOP_A);
+    zones_add_window(hmon, 1, away->hwnd);
+    CHECK(zones_show_workspace(hmon, 1) == nullptr);
+    zones_add_window(hmon, 0, shown->hwnd);
+    MonitorZones *mon = zones_get_monitor(hmon);
+    size_t slot = (size_t)(mon - g_monitors), count = g_monitor_count;
+    MonitorZones before = *mon;
+    mon->handle = (HMONITOR)(uintptr_t)1;
+    wcscpy(mon->monitor_id, L"gone");
+    wcscpy(mon->device_name, L"gone");
+    zones_on_display_changed();
+    CHECK(IsWindowVisible(away->hwnd) && IsWindowVisible(shown->hwnd));
+    zones_on_display_changed();
+
+    CHECK(g_monitor_count == count + 1);
+    g_monitor_count = count;
+    wcscpy(g_monitors[slot].monitor_id, before.monitor_id);
+    wcscpy(g_monitors[slot].device_name, before.device_name);
+    zones_on_display_changed();
+    CHECK(g_monitors[slot].workspace == 1 && !IsWindowVisible(away->hwnd) && IsWindowVisible(shown->hwnd));
+    expect_member(shown, hmon, 0, 0);
+    CHECK(zones_show_workspace(hmon, 0) == nullptr);
+    expect_member(away, hmon, 1, 0);
+    CHECK(IsWindowVisible(away->hwnd) && !IsWindowVisible(shown->hwnd));
+    puts("PASS an unplugged monitor shows all its workspaces, and gets them back");
+}
+
 int main(void) {    CHECK(atexit(cleanup) == 0);
     isolate_journal();
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -886,6 +1110,12 @@ int main(void) {    CHECK(atexit(cleanup) == 0);
     test_display_changes();
     test_arrange_applies_rules();
     test_journal_keeps_owners_aligned();
+    test_workspaces();
+    test_workspace_sending();
+    test_workspace_follows_apps();
+    test_workspaces_keep_stacks_behind();
+    test_workspaces_remember_layouts();
+    test_workspaces_and_unplugging();
     puts("PASS all virtual desktop API regressions");
     return 0;
 }

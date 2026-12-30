@@ -21,6 +21,7 @@ bool overlay_is_visible(void);
 
 void overlay_show_zones(HMONITOR hmon, int hovered_zone_idx);
 void overlay_flash_layout(HMONITOR hmon);
+void overlay_show_workspace(HMONITOR hmon); // After switching; an empty one shows its zones for a moment
 void overlay_update_selection_border(void); // Refresh only; never brings back an autohidden border
 void overlay_reveal_selection_border(void); // Refresh after a WMStack action; restarts the autohide timer
 void overlay_track_selection_border(void);  // Refresh in place, without gliding: the zone follows the mouse

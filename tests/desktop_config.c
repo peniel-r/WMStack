@@ -222,6 +222,18 @@ int main(void) {
     for (int i = ACTION_CLOSE_WINDOW; i <= ACTION_TOGGLE_TITLE_BAR; i++) {
         CHECK(!fresh.keybindings[i].bound); // Unknown to anyone who updates, so they must not take a shortcut
     }
+    for (int i = ACTION_WORKSPACE_1; i < ACTION_COUNT; i++) {
+        CHECK(!fresh.keybindings[i].bound);
+    }
+    WMStackConfig spaces = expect_config("workspaces can be given shortcuts",
+        "[keybindings]\nworkspace_1 = \"Win+Alt+F1\"\nworkspace_9 = \"Win+Alt+F9\"\nsend_to_workspace_1 = \"Win+Shift+F1\"\n"
+        "send_to_workspace_9 = \"Win+Shift+F9\"\nnext_workspace = \"Win+Alt+N\"\nprev_workspace = \"none\"\n"
+        "last_workspace = \"Win+Alt+B\"\n", true);
+    CHECK(spaces.keybindings[ACTION_WORKSPACE_1].vk == VK_F1 && spaces.keybindings[ACTION_WORKSPACE_9].vk == VK_F9);
+    CHECK(spaces.keybindings[ACTION_SEND_TO_WORKSPACE_1].vk == VK_F1 &&
+          spaces.keybindings[ACTION_SEND_TO_WORKSPACE_9].vk == VK_F9);
+    CHECK(spaces.keybindings[ACTION_NEXT_WORKSPACE].vk == 'N' && !spaces.keybindings[ACTION_PREV_WORKSPACE].bound);
+    CHECK(spaces.keybindings[ACTION_LAST_WORKSPACE].vk == 'B' && spaces.diagnostic_count == 0);
     WMStackConfig keys = expect_config("window actions can be given a shortcut",
         "[keybindings]\nclose_window = \"Win+Alt+W\"\nminimize_window = \"none\"\ntoggle_always_on_top = \"Win+Alt+T\"\n"
         "send_to_next_monitor = \"Win+Alt+O\"\n", true);

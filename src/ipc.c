@@ -174,9 +174,10 @@ static size_t append_windows(char *reply, size_t cap, size_t pos, HWND fg) {
         zones_get_process_name(w->hwnd, process, MAX_PATH);
         GetWindowTextW(w->hwnd, title, 256);
         const MonitorZones *mon = zones_get_monitor(w->hmon);
+        bool shown      = mon != nullptr && w->workspace == mon->workspace;
         bool minimized  = IsIconic(w->hwnd) != 0;
         bool maximized  = IsZoomed(w->hwnd) != 0;
-        bool fullscreen = w->fullscreen || (w->tiled && !minimized && !maximized &&
+        bool fullscreen = w->fullscreen || (w->tiled && shown && !minimized && !maximized &&
                                             zones_window_overrides_zone(w->hwnd, mon, w->zone_idx));
         bool on_top     = (GetWindowLongPtrW(w->hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0;
 
@@ -188,8 +189,9 @@ static size_t append_windows(char *reply, size_t cap, size_t pos, HWND fg) {
         pos = json_appendf(reply, cap, pos, ",\"monitor\":");
         pos = json_append_wide(reply, cap, pos, mon != nullptr ? mon->device_name : L"");
         pos = json_appendf(reply, cap, pos,
-                           ",\"zone\":%zu,\"focused\":%s,\"hidden\":%s,\"floating\":%s,\"minimized\":%s,"
+                           ",\"workspace\":%zu,\"zone\":%zu,\"focused\":%s,\"hidden\":%s,\"floating\":%s,\"minimized\":%s,"
                            "\"maximized\":%s,\"fullscreen\":%s,\"always_on_top\":%s,\"title_bar_hidden\":%s}",
+                           w->on_all_workspaces ? 0 : w->workspace + 1,
                            w->tiled ? w->zone_idx + 1 : 0,
                            w->hwnd == fg ? "true" : "false",
                            IsWindowVisible(w->hwnd) ? "false" : "true",
@@ -246,7 +248,15 @@ static void build_query_reply(char *reply, size_t cap, bool with_windows) {
                            (int)mon->layout,
                            resized ? "true" : "false");
         pos = json_append_wide(reply, cap, pos, zones_layout_name(mon->layout));
-        pos = json_appendf(reply, cap, pos, ",\"zones\":[");
+        pos = json_appendf(reply, cap, pos, ",\"workspace\":%zu,\"workspaces\":[", mon->workspace + 1);
+        const char *separator = "";
+        for (size_t i = 0; i < MAX_WORKSPACES; i++) {
+            if (zones_workspace_in_use(mon, i)) {
+                pos       = json_appendf(reply, cap, pos, "%s%zu", separator, i + 1);
+                separator = ",";
+            }
+        }
+        pos = json_appendf(reply, cap, pos, "],\"zones\":[");
 
         for (size_t z = 0; z < mon->zone_count && pos + 64 < cap; z++) {
             const ZoneStack *zs = &mon->zones[z];
@@ -574,8 +584,8 @@ static void build_yasb_reply(const char *arg, char *reply, size_t cap) {
 
     size_t pos = 0;
     pos = json_appendf(reply, cap, pos,
-                       "{\"online\":true,\"monitor\":%zu,\"monitor_count\":%zu,\"device\":",
-                       mon_1b, mon_total);
+                       "{\"online\":true,\"monitor\":%zu,\"monitor_count\":%zu,\"workspace\":%zu,\"device\":",
+                       mon_1b, mon_total, mon->workspace + 1);
     pos = json_append_wide(reply, cap, pos, mon->device_name);
     pos = json_appendf(reply, cap, pos, ",\"layout\":");
     pos = json_append_escaped(reply, cap, pos, layout_utf8);
@@ -675,20 +685,54 @@ static const char *send_window(HWND hwnd, const char *monitor, bool *moved) {
     return error;
 }
 
+// "<workspace>", next, prev or last on the focused monitor, or "<monitor>:<workspace>"
+static const char *show_workspace(char *arg, HMONITOR *hmon) {
+    char *sep = strrchr(arg, ':');
+    if (sep != nullptr) {
+        MonitorZones *connected[MAX_MONITORS] = {};
+        size_t        count                   = connected_monitors(connected);
+        *sep = '\0';
+        MonitorZones *chosen = find_monitor(arg, connected, count);
+        if (chosen == nullptr) {
+            return "unknown monitor";
+        }
+        *hmon = chosen->handle;
+        arg   = sep + 1;
+    }
+    if (editor_is_open()) {
+        return "the layout editor is open";
+    }
+    panel_close(); // It shows the workspace that is left
+    const MonitorZones *mon = zones_get_monitor(*hmon);
+    size_t index = _stricmp(arg, "next") == 0                   ? zones_neighbor_workspace(*hmon, 1)
+                 : _stricmp(arg, "prev") == 0                   ? zones_neighbor_workspace(*hmon, -1)
+                 : _stricmp(arg, "last") == 0 && mon != nullptr ? mon->last_workspace
+                                                                : (size_t)atoi(arg) - 1; // 0 becomes too large
+    return zones_show_workspace(*hmon, index);
+}
+
+static const char *send_to_workspace(HWND hwnd, const char *arg, bool *moved) {
+    const MonitorZones *mon    = zones_get_monitor(zones_get_focused_monitor(hwnd));
+    bool                before = IsWindowVisible(hwnd) != 0;
+    const char *error = zones_send_to_workspace(hwnd, (size_t)atoi(arg) - 1);
+    *moved = error == nullptr && mon != nullptr && before != (IsWindowVisible(hwnd) != 0);
+    return error;
+}
+
 // Commands about one window, for which "window" replaces the focused one
 static bool takes_window(const char *cmd) {
     static const char *const NAMES[] = {
         "snap", "move", "move_left", "move_right", "move_up", "move_down", "float", "toggle_float", "fullscreen",
         "toggle_fullscreen", "close", "close_window", "minimize", "minimize_window", "maximize", "toggle_maximize",
         "always_on_top", "toggle_always_on_top", "send_to_monitor", "send_to_next_monitor", "send_to_prev_monitor",
-        "title_bar", "toggle_title_bar",
+        "title_bar", "toggle_title_bar", "send_to_workspace",
     };
     for (size_t i = 0; i < sizeof(NAMES) / sizeof(NAMES[0]); i++) {
         if (_stricmp(cmd, NAMES[i]) == 0) {
             return true;
         }
     }
-    return _strnicmp(cmd, "snap_zone_", 10) == 0;
+    return _strnicmp(cmd, "snap_zone_", 10) == 0 || _strnicmp(cmd, "send_to_workspace_", 18) == 0;
 }
 
 static void dispatch_request(IpcRequest *req, void (*on_reload)(void)) {
@@ -792,10 +836,23 @@ static void dispatch_request(IpcRequest *req, void (*on_reload)(void)) {
         err = _stricmp(cmd, "send_to_monitor") == 0      ? send_window(active, arg, &moved)
             : _stricmp(cmd, "send_to_next_monitor") == 0 ? send_window(active, "next", &moved)
             : _stricmp(cmd, "send_to_prev_monitor") == 0 ? send_window(active, "prev", &moved)
+            : _stricmp(cmd, "send_to_workspace") == 0    ? send_to_workspace(active, arg, &moved)
+            : _strnicmp(cmd, "send_to_workspace_", 18) == 0 ? send_to_workspace(active, cmd + 18, &moved)
                                                          : "unknown command";
         ok     = err == nullptr;
         places = true;
         overlay_update_selection_border();
+    } else if (_stricmp(cmd, "workspace") == 0 || _strnicmp(cmd, "workspace_", 10) == 0 ||
+               _stricmp(cmd, "next_workspace") == 0 || _stricmp(cmd, "prev_workspace") == 0 ||
+               _stricmp(cmd, "last_workspace") == 0) {
+        char     *name    = cmd[9] == '\0' ? arg : cmd[9] == '_' ? cmd + 10 : cmd;
+        HMONITOR  focused = zones_get_focused_monitor(active);
+        if (name == cmd) {
+            cmd[4] = '\0'; // next, prev or last
+        }
+        err = show_workspace(name, &focused);
+        ok  = err == nullptr;
+        overlay_show_workspace(focused);
     } else if (_stricmp(cmd, "close") == 0 || _stricmp(cmd, "close_window") == 0) {
         err = zones_close_window(active);
         ok  = err == nullptr;

@@ -52,7 +52,7 @@ size_t ipc_json_append_escaped(char *dst, size_t cap, size_t pos, const char *s)
 void ipc_build_yasb_offline_reply(char *reply, size_t cap) {
     snprintf(reply, cap,
              "{\"online\":false,"
-             "\"monitor\":0,\"monitor_count\":0,\"device\":\"\","
+             "\"monitor\":0,\"monitor_count\":0,\"workspace\":0,\"device\":\"\","
              "\"layout\":\"Offline\",\"layout_short\":\"Off\","
              "\"layout_icon\":\"\xf3\xb0\x96\xad\","
              "\"zones_dots\":\"\xe2\x97\x8b\",\"zones_compact\":\"Offline\","
@@ -71,7 +71,7 @@ int ipc_client_main(int argc, char *argv[]) {
         cmd_idx = 1;
     }
     if (argc <= cmd_idx || strcmp(argv[cmd_idx], "--help") == 0 || strcmp(argv[cmd_idx], "-h") == 0) {
-        fputs("Usage: wmstackc <layout|layout_picker|edit_layout|snap|select_zone|stack_picker|cycle|move|select|swap|last|grow|shrink|reset|float|fullscreen|close|minimize|maximize|always_on_top|title_bar|send_to_monitor|reload|quit|query|yasb|subscribe> [arg] [--window <id>]\n", stderr);
+        fputs("Usage: wmstackc <layout|layout_picker|edit_layout|snap|select_zone|stack_picker|cycle|move|select|swap|last|grow|shrink|reset|float|fullscreen|close|minimize|maximize|always_on_top|title_bar|send_to_monitor|workspace|send_to_workspace|reload|quit|query|yasb|subscribe> [arg] [--window <id>]\n", stderr);
         return (argc > cmd_idx) ? 0 : 1;
     }
 

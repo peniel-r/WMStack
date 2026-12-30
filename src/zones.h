@@ -20,6 +20,7 @@ constexpr size_t MAX_MONITORS         = 16;
 constexpr size_t MAX_ZONES_PER_LAYOUT = 8;
 constexpr size_t MAX_STACK            = 32;
 constexpr size_t MAX_LAYOUTS          = 16;
+constexpr size_t MAX_WORKSPACES       = CONFIG_MAX_WORKSPACES;
 constexpr LONG   UNIWINDOW_PADDING_PX = 20;
 
 typedef enum LayoutId : int {
@@ -46,6 +47,15 @@ typedef struct {
     size_t active_idx;
 } ZoneStack;
 
+// What a monitor remembers of a workspace while another one is shown. The windows are kept separately.
+typedef struct {
+    bool     used;
+    LayoutId layout;
+    size_t   zone_count;
+    size_t   selected_zone;
+    HWND     focused;
+} Workspace;
+
 typedef struct {
     HMONITOR  handle;
     RECT      monitor_area;
@@ -62,6 +72,9 @@ typedef struct {
     bool      has_parked;     // Stacks held while the monitor is unplugged
     ZoneStack parked[MAX_ZONES_PER_LAYOUT];
     ULONGLONG parked_tick;    // When it was unplugged
+    size_t    workspace;      // The one that is shown, from 0. `layout` and `zones` belong to it.
+    size_t    last_workspace;
+    Workspace workspaces[MAX_WORKSPACES];
 } MonitorZones;
 
 void zones_init(void);
@@ -77,6 +90,7 @@ void zones_remove_internal_window(HWND hwnd);
 
 bool zones_is_manageable_window(HWND hwnd);
 HMONITOR zones_get_target_monitor(HWND active_hwnd);
+HMONITOR zones_get_focused_monitor(HWND active_hwnd); // Also of floating and other untiled windows
 MonitorZones *zones_get_monitor(HMONITOR hmon);
 size_t zones_get_monitor_slot_count(void);
 MonitorZones *zones_get_monitor_at(size_t index);
@@ -127,17 +141,29 @@ const char *zones_toggle_title_bar(HWND hwnd);     // Hidden only while the wind
 const char *zones_send_to_monitor(HWND hwnd, HMONITOR hmon); // Tiled windows go to its emptiest zone
 HMONITOR    zones_neighbor_monitor(HMONITOR hmon, int delta); // The next (1) or previous (-1) one, by number
 
+// Workspaces: each monitor has its own, numbered from 0 here and from 1 for the user. Tiled and floating
+// windows belong to one; windows WMStack does not manage stay visible on all of them. These return
+// nullptr, or why nothing was done.
+const char *zones_show_workspace(HMONITOR hmon, size_t index);
+const char *zones_send_to_workspace(HWND hwnd, size_t index); // Of its monitor, without going there
+size_t zones_neighbor_workspace(HMONITOR hmon, int delta);    // The next (1) or previous (-1) with windows
+bool   zones_workspace_in_use(const MonitorZones *mon, size_t index); // Shown, or has windows
+bool   zones_shows_empty_workspace(HMONITOR hmon);
+
 typedef struct {
     HWND     hwnd;
     HMONITOR hmon;
     size_t   zone_idx; // If tiled
+    size_t   workspace;
+    bool     on_all_workspaces;
     bool     tiled;
     bool     floating;
     bool     fullscreen;
     bool     title_bar_hidden;
 } WindowInfo;
 
-// The app windows on the current desktop, including those hidden in stacks, from top to bottom
+// The app windows on the current desktop, including those hidden in stacks and on other workspaces, from
+// top to bottom
 size_t zones_list_windows(WindowInfo *out, size_t cap);
 bool   zones_get_process_name(HWND hwnd, wchar_t *out_name, size_t out_cap); // Such as notepad.exe
 

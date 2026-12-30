@@ -647,7 +647,12 @@ static void draw_zone_card(const MonitorZones *mon, size_t i, bool hovered, UINT
     swprintf(num_buf, 32, L"%zu", i + 1);
     wchar_t sub_buf[128] = {};
     size_t stacked = mon->zones[i].count;
-    swprintf(sub_buf, 128, L"%ls  |  %zu window%ls", zones_layout_name(mon->layout), stacked, stacked == 1 ? L"" : L"s");
+    int    used    = 0;
+    if (mon->workspaces[mon->workspace].used) { // Not before the first switch
+        used = swprintf(sub_buf, 128, L"Workspace %zu  |  ", mon->workspace + 1);
+    }
+    swprintf(sub_buf + used, (size_t)(128 - used), L"%ls  |  %zu window%ls", zones_layout_name(mon->layout), stacked,
+             stacked == 1 ? L"" : L"s");
 
     HFONT title_font = create_overlay_font(28, FW_BOLD, dpi);
     HFONT sub_font   = create_overlay_font(13, FW_SEMIBOLD, dpi);
@@ -1544,6 +1549,16 @@ void overlay_reveal_selection_border(void) {
         reveal_start(&g_border_reveal);
     }
     overlay_update_selection_border();
+}
+
+void overlay_show_workspace(HMONITOR hmon) {
+    overlay_hide_stack_badges(); // Of the workspace before
+    overlay_update_selection_border();
+    if (zones_shows_empty_workspace(hmon)) {
+        overlay_flash_layout(hmon);
+    } else if (g_flashing) {
+        overlay_hide();
+    }
 }
 
 void overlay_on_focus_changed(HWND focused) {

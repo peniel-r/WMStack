@@ -38,6 +38,7 @@ It is a single native executable with no runtime dependencies. It runs from the 
 - **Alt+Tab-friendly stacks** (optional): keep stacked windows behind the active one instead of hiding them.
 - **Keyboard driven**: move windows between zones and across monitors, select zones, snap to a zone by number and switch layouts. Every binding can be changed.
 - **Multi-monitor and per-monitor DPI aware**: each monitor has its own layout. Windows on a monitor you unplug are shown again, and return to their stacks when you plug it back in.
+- **Workspaces**: each monitor has nine, each with its own windows and layout. Switch one monitor and leave the others as they are.
 - **Virtual desktop isolation**: each Windows virtual desktop keeps its own monitor layouts, stacks and zone selection while WMStack runs. Switch desktops without pulling other desktops' windows into view.
 - **Selection border**: a click-through border around the selected zone, in your Windows accent color or any color you choose.
 - **Spring animations**: windows, the border and the zone highlight glide to their place, in step with your display. Follows the Windows "Animation effects" setting.
@@ -102,9 +103,31 @@ This builds a release package, copies it to `%LOCALAPPDATA%\Programs\wmstack`, a
 | <kbd>Win</kbd> + <kbd>Alt</kbd> + <kbd>R</kbd> | Reset zone sizes on the active monitor to the layout preset |
 | <kbd>Win</kbd> + <kbd>Alt</kbd> + <kbd>Q</kbd> | Restore all hidden windows and Windows Snap, then quit |
 
-All of these can be changed in the [`[keybindings]`](#keybindings) section. Closing, minimizing and maximizing a window, keeping it on top and sending it to another monitor have no shortcut until you give them one there.
+All of these can be changed in the [`[keybindings]`](#keybindings) section. Closing, minimizing and maximizing a window, keeping it on top, sending it to another monitor and everything about [workspaces](#workspaces) have no shortcut until you give them one there.
 
 Window movement and zone selection enter the opposite edge zone on the destination monitor, keeping the closest row or column. If there is no monitor in that direction, they wrap on the current monitor as before. Selecting an empty zone leaves the focused window unchanged; selection never moves windows between stacks.
+
+### Workspaces
+
+Each monitor has nine workspaces of its own, and shows the first one until you switch. A workspace keeps its tiled and floating windows, its layout and the window that had the focus. Switching one monitor leaves the others alone.
+
+Choose [shortcuts](#keybindings) for the ones you want to use, or switch with **Workspace (Active Monitor)** in the tray menu or `wmstackc workspace 2`. For example:
+
+```toml
+[keybindings]
+workspace_1         = "Win+Alt+F1"
+workspace_2         = "Win+Alt+F2"
+send_to_workspace_1 = "Win+Shift+F1"
+send_to_workspace_2 = "Win+Shift+F2"
+last_workspace      = "Win+Alt+B"
+```
+
+- `send_to_workspace_N` moves the focused window with its dialogs to another workspace of the same monitor, and stays where you are.
+- `next_workspace` and `prev_workspace` skip empty workspaces. An empty one that you go to shows its zones for a moment.
+- When an app brings one of its windows to the front, for example the browser when you click a link, WMStack shows the workspace of that window.
+- Windows on a workspace that is not shown are hidden, also from the taskbar and <kbd>Alt</kbd>+<kbd>Tab</kbd>. **Restore All Windows** brings all of them to the current workspace, and so does quitting.
+- Windows that WMStack does not manage, such as excluded apps and apps running as administrator, stay visible on every workspace. Minimized windows that are not tiled stay on the taskbar.
+- Each Windows virtual desktop has its own workspaces. The windows of a workspace are not remembered after WMStack quits, but its layout is, with `remember_layouts`.
 
 ### Windows virtual desktops
 
@@ -141,10 +164,11 @@ If Windows cannot report the current desktop, WMStack pauses managed window acti
 Click the tray icon to pick a layout from thumbnails, or double-click it for the next layout. Right-click it for:
 
 - **Layout (Active Monitor)**: choose or edit a layout for the monitor you are working on
+- **Workspace (Active Monitor)**: switch that monitor to another workspace
 - **Override Windows Snap**: turn native Snap suppression on or off
 - **Start with Windows**: add or remove WMStack from `HKCU\...\Run`
 - **Open Config** / **Reload Config**
-- **Restore All Windows**: restore hidden windows from every desktop's stacks without changing focus
+- **Restore All Windows**: restore hidden windows from every desktop's stacks and workspaces without changing focus
 - **Exit WMStack**
 
 ### Command-line options & IPC
@@ -157,7 +181,8 @@ wmstack.exe [options]
                          select_zone [<monitor>:]<1..8>, stack_picker, cycle <prev|next|layout>,
                          move/select/swap/grow/shrink <left|right|up|down>, last,
                          reset, float, fullscreen, close, minimize, maximize, always_on_top, title_bar,
-                         send_to_monitor [<monitor>|next|prev], reload, quit, query, yasb, subscribe)
+                         send_to_monitor [<monitor>|next|prev],
+                         workspace [<monitor>:]<1..9|next|prev|last>, send_to_workspace <1..9>, reload, quit, query, yasb, subscribe)
                         Add --window <id> to use another window than the focused one
   --config <path>       Load a specific wmstack.toml
   --keep-windows-snap   Do not disable native Windows Snap / Win+Arrows
@@ -165,11 +190,11 @@ wmstack.exe [options]
   --help,    -h         Print help (including the config path in use) and exit
 ```
 
-`select_zone 2` selects a zone on the active monitor. Put a monitor in front to select one elsewhere: `primary`, `secondary`, its number or its device name, as in `select_zone secondary:2` or `select_zone \\.\DISPLAY2:2`.
+`select_zone 2` selects a zone on the active monitor. Put a monitor in front to select one elsewhere: `primary`, `secondary`, its number or its device name, as in `select_zone secondary:2` or `select_zone \\.\DISPLAY2:2`. `workspace` works the same way: `workspace secondary:2`.
 
-`snap`, `move`, `send_to_monitor`, `float`, `fullscreen`, `close`, `minimize`, `maximize`, `always_on_top` and `title_bar` act on the focused window, or on the one after `--window`, as in `snap 2 --window 132456`. IDs come from `query`. In your own JSON requests, write `"window": 132456`. The replies to `snap`, `move` and `send_to_monitor` say `"moved": true` or `false`, and every command that fails gives the reason in `error`, for example that the window is floating.
+`snap`, `move`, `send_to_monitor`, `send_to_workspace`, `float`, `fullscreen`, `close`, `minimize`, `maximize`, `always_on_top` and `title_bar` act on the focused window, or on the one after `--window`, as in `snap 2 --window 132456`. IDs come from `query`. In your own JSON requests, write `"window": 132456`. The replies to `snap`, `move`, `send_to_monitor` and `send_to_workspace` say `"moved": true` or `false`, and every command that fails gives the reason in `error`, for example that the window is floating.
 
-`query` prints the monitors, layouts and zones as one line of JSON, and `windows` with every app window on the current virtual desktop, from top to bottom: `id`, `pid`, `process`, `title`, `monitor`, `zone` (0 if it is not tiled) and whether it is `focused`, `hidden` in its stack, `floating`, `minimized`, `maximized`, `fullscreen` or `always_on_top`, and whether its title bar is hidden (`title_bar_hidden`). `yasb [active|primary|secondary|1..16]` prints a flat status-bar JSON payload (layout glyph, short layout name, monochrome zone strip, stack position, float/fullscreen mode and tooltips) and degrades gracefully when WMStack is offline. `subscribe` prints the same line as `query`, but without `windows`, right away and again whenever something changes, until you stop it. Up to 8 programs can subscribe at a time.
+`query` prints the monitors, layouts and zones as one line of JSON, with the shown `workspace` of each monitor and the `workspaces` in use, and `windows` with every app window on the current virtual desktop, from top to bottom: `id`, `pid`, `process`, `title`, `monitor`, `workspace` (0 if it stays visible on all of them), `zone` (0 if it is not tiled) and whether it is `focused`, `hidden` in its stack or on another workspace, `floating`, `minimized`, `maximized`, `fullscreen` or `always_on_top`, and whether its title bar is hidden (`title_bar_hidden`). `yasb [active|primary|secondary|1..16]` prints a flat status-bar JSON payload (layout glyph, short layout name, monochrome zone strip, stack position, float/fullscreen mode and tooltips) and degrades gracefully when WMStack is offline. `subscribe` prints the same line as `query`, but without `windows`, right away and again whenever something changes, until you stop it. Up to 8 programs can subscribe at a time.
 
 A companion console-subsystem client, `wmstackc.exe <cmd> [arg] [--window <id>]`, is built and installed next to `wmstack.exe` for status bars and scripts so background polling with `CREATE_NO_WINDOW` never triggers Windows' GUI app-starting cursor spinner.
 
@@ -343,6 +368,11 @@ toggle_always_on_top = "none"   # ends when WMStack quits
 toggle_title_bar     = "none"   # of a tiled window
 send_to_next_monitor = "none"   # to the emptiest zone there; floating windows keep their place and size
 send_to_prev_monitor = "none"
+workspace_1          = "none"   # up to workspace_9, on the active monitor
+send_to_workspace_1  = "none"   # up to 9; sends the focused window without going there
+next_workspace       = "none"   # the next one that has windows
+prev_workspace       = "none"
+last_workspace       = "none"   # back to the one before
 ```
 
 If you give an action the default shortcut of another one, that other action loses it.
@@ -456,6 +486,7 @@ src/
 - **Window events** (`SetWinEventHook`) report window move/resize start and end, focus changes, window destruction and cloak changes. WMStack uses them to track drags and keep stack membership consistent with Task View transfers. A registry notification reports desktop switches, also when the foreground window stays the same or the desktop is empty. A check once per second catches anything the events miss.
 - A **low-level keyboard hook** catches your configured shortcuts before Explorer does, so <kbd>Win</kbd>+arrow keys reach WMStack instead of Windows Snap. It runs on its own thread, so typing never waits for WMStack to place windows. `RegisterHotKey` is registered as a backup for when an elevated window has focus.
 - **Hidden stack windows** (unless `stacked_windows = "behind"`) are hidden with `ShowWindow(SW_HIDE)` and shown again when you cycle to them on their desktop, explicitly restore them or exit WMStack. Each hidden window is also recorded on disk (handle, process ID and window class), so the next run can show them if WMStack was killed. Recovery shows a window only if its process ID and class still match, because Windows reuses window handles.
+- **Windows on other workspaces** are hidden and recorded in the same way. WMStack has workspaces of its own because Windows offers no public way to move the windows of other apps between virtual desktops.
 - **Hidden title bars** (only with `hide_title_bars`, `hide_title_bar` or `toggle_title_bar`) are taken away by removing the `WS_CAPTION` style. The windows are recorded on disk in the same way, in `title-bars.bin`, so the next run can put the title bars back if WMStack was killed.
 - **Virtual desktop ownership** uses the public Windows virtual desktop API; identifying the current desktop also reads Explorer's desktop ID from the registry, using the Windows 11 global or Windows 10 session value without modifying either. This follows the PowerToys approach and does not use undocumented COM interfaces. Layouts and stacks are kept separately in memory; managed windows are never moved between desktops by WMStack.
 - **Monitor geometry** is cached and refreshed when the display or taskbar changes and when a drag starts, instead of on every 16 ms drag poll.
@@ -468,7 +499,7 @@ src/
 <details>
 <summary><b>Some windows disappeared!</b></summary>
 
-They are probably hidden in a stack. Right-click the tray icon and choose **Restore All Windows**, or quit with <kbd>Win</kbd>+<kbd>Alt</kbd>+<kbd>Q</kbd>. WMStack also shows all hidden windows again if it crashes or when you log off.
+They are probably hidden in a stack or on another workspace. Right-click the tray icon and choose **Restore All Windows**, or quit with <kbd>Win</kbd>+<kbd>Alt</kbd>+<kbd>Q</kbd>. WMStack also shows all hidden windows again if it crashes or when you log off.
 
 If WMStack was ended without a chance to clean up (for example from Task Manager), start it again. It keeps a list of the windows it hid in `%APPDATA%\wmstack\hidden-windows.bin` and shows any that are still hidden when it starts.
 </details>

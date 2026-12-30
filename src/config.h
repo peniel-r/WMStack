@@ -20,6 +20,7 @@ constexpr size_t CONFIG_MAX_ZONES          = 8;
 constexpr size_t CONFIG_MAX_EXCLUSIONS     = 64;
 constexpr size_t CONFIG_EXCLUSION_LEN      = 128;
 constexpr size_t CONFIG_MAX_RULES          = 64;
+constexpr size_t CONFIG_MAX_WORKSPACES     = 9; // Per monitor
 
 typedef enum HotkeyAction : int {
     ACTION_NONE         = 0,
@@ -68,11 +69,21 @@ typedef enum HotkeyAction : int {
     ACTION_SEND_TO_NEXT_MONITOR = 43,
     ACTION_SEND_TO_PREV_MONITOR = 44,
     ACTION_TOGGLE_TITLE_BAR     = 45,
-    ACTION_COUNT                = 46
+    ACTION_WORKSPACE_1          = 46, // Followed by those of the other workspaces
+    ACTION_WORKSPACE_9          = 54,
+    ACTION_SEND_TO_WORKSPACE_1  = 55,
+    ACTION_SEND_TO_WORKSPACE_9  = 63,
+    ACTION_NEXT_WORKSPACE       = 64,
+    ACTION_PREV_WORKSPACE       = 65,
+    ACTION_LAST_WORKSPACE       = 66,
+    ACTION_COUNT                = 67
 } HotkeyAction;
 
 static_assert(ACTION_SNAP_ZONE_8 - ACTION_SNAP_ZONE_1 + 1 == CONFIG_MAX_ZONES,
               "one snap_zone_N action per zone");
+static_assert(ACTION_WORKSPACE_9 - ACTION_WORKSPACE_1 + 1 == CONFIG_MAX_WORKSPACES &&
+                  ACTION_SEND_TO_WORKSPACE_9 - ACTION_SEND_TO_WORKSPACE_1 + 1 == CONFIG_MAX_WORKSPACES,
+              "one workspace_N and one send_to_workspace_N action per workspace");
 
 typedef struct {
     UINT modifiers; // Bitmask of MOD_WIN | MOD_ALT | MOD_CONTROL | MOD_SHIFT

@@ -41,7 +41,11 @@ static const char *TEST_CONFIG =
     "toggle_maximize = \"Ctrl+F16\"\n"
     "minimize_window = \"Ctrl+F17\"\n"
     "close_window = \"Ctrl+F18\"\n"
-    "toggle_title_bar = \"Ctrl+F19\"\n";
+    "toggle_title_bar = \"Ctrl+F19\"\n"
+    "workspace_1 = \"Ctrl+F20\"\n"
+    "workspace_2 = \"Ctrl+F21\"\n"
+    "send_to_workspace_2 = \"Ctrl+F22\"\n"
+    "last_workspace = \"Ctrl+F23\"\n";
 
 typedef struct {
     BOOL  arranging, dock_moving, snap_sizing;
@@ -380,6 +384,63 @@ static void test_killed_with_hung_app(void) {
     stop_owners();
 }
 
+static bool all_hidden(const Owner *owner) {
+    return visible(owner) == 0;
+}
+
+// Every window is hidden, some on a workspace that is not shown and the rest in a stack
+static void test_workspaces_recover(void) {
+    start_app();
+    REQUIRE(WAIT(answers()));
+    Owner *a = start_owner("ws", 3, 200, 200);
+    REQUIRE(WAIT(visible(a) == 1));
+    report(command("workspace", "primary:2") && WAIT(all_hidden(a)), "switching hides every window of the workspace");
+    Owner *b = start_owner("two", 2, 200, 200);
+    REQUIRE(WAIT(visible(b) == 1));
+    report(command("workspace", "primary:3") && WAIT(all_hidden(a) && all_hidden(b)), "on a third one as well");
+    kill_app();
+    settle(200);
+    report(all_hidden(a) && all_hidden(b) && file_exists(g_journal), "killing WMStack leaves five windows hidden");
+    start_app();
+    report(WAIT(visible(a) == 3 && visible(b) == 2), "the next start shows the windows of all workspaces");
+    REQUIRE(WAIT(answers()));
+    report(WAIT(!file_exists(g_journal)), "and removes the journal");
+    stop_owners();
+
+    a = start_owner("ws2", 2, 200, 200);
+    REQUIRE(WAIT(visible(a) == 1));
+    REQUIRE(command("workspace", "primary:2") && WAIT(all_hidden(a)));
+    HANDLE thread = CreateRemoteThread(g_app, nullptr, 0, (LPTHREAD_START_ROUTINE)(uintptr_t)0x10, nullptr, 0, nullptr);
+    REQUIRE(thread != nullptr);
+    CloseHandle(thread);
+    report(WAIT_MS(visible(a) == 2, 8000), "a crash shows the windows of other workspaces");
+    if (!app_exited(3000)) {
+        kill_app();
+    }
+    restore_snap();
+    stop_owners();
+
+    start_app();
+    REQUIRE(WAIT(answers()));
+    Owner *hung = start_owner("wshung", 1, 200, 200);
+    REQUIRE(WAIT(visible(hung) == 1));
+    settle(400);
+    b = start_owner("ws3", 1, 200, 200);
+    REQUIRE(WAIT(visible(b) == 1 && all_hidden(hung)));
+    PostMessageW(hung->hwnd[0], WM_TEST_HANG, 6000, 0);
+    settle(100);
+    ULONGLONG start = GetTickCount64();
+    report(command("workspace", "primary:2") && WAIT_MS(all_hidden(b), 3000) && GetTickCount64() - start < 3000,
+           "an app that does not respond does not hold up switching");
+    report(command("quit", "") && app_exited(5000), "nor quitting");
+    report(WAIT_MS(visible(b) == 1 && visible(hung) == 1, 9000), "and every window is shown");
+    if (g_app != nullptr) {
+        REQUIRE(app_exited(10000));
+    }
+    restore_snap();
+    stop_owners();
+}
+
 static void test_crash(void) {
     start_app();
     REQUIRE(WAIT(answers()));
@@ -628,6 +689,35 @@ static bool fits_any(HWND hwnd, const Screen *m) {
     return fits_zone(hwnd, m, 1) || fits_zone(hwnd, m, 2);
 }
 
+// Expects `hwnd` tiled on the primary monitor and `sw` on the other one, and leaves them there
+static void test_workspaces(const Screen *p, const Screen *s, HWND hwnd, HWND sw) {
+    REQUIRE(WAIT(IsWindowVisible(sw)));
+    report(shortcut(hwnd, VK_F21) && WAIT(!IsWindowVisible(hwnd)), "shortcut: another workspace");
+    report(IsWindowVisible(sw), "the other monitor keeps its own");
+    key(VK_CONTROL, true); // The empty workspace, and so the desktop, has the focus
+    key(VK_F23, true);
+    key(VK_F23, false);
+    key(VK_CONTROL, false);
+    report(WAIT(fits_any(hwnd, p) && GetForegroundWindow() == hwnd), "shortcut: back, with the window in focus");
+    report(shortcut(hwnd, VK_F22) && WAIT(!IsWindowVisible(hwnd)), "shortcut: send to a workspace");
+    ULONGLONG hidden_at = GetTickCount64();
+    bool      left      = WAIT(GetForegroundWindow() != hwnd);
+    wchar_t   name[64]  = {};
+    GetClassNameW(GetForegroundWindow(), name, 64);
+    printf("INFO the focus went to %ls %llu ms after the window was hidden\n", name, GetTickCount64() - hidden_at);
+    report(left, "which takes the focus from it");
+    report(command("workspace", "primary:2") && WAIT(fits_any(hwnd, p)), "where it fits its zone");
+    report(shortcut(hwnd, VK_F20) && WAIT(!IsWindowVisible(hwnd)), "shortcut: the first workspace");
+    char reply[8192] = {};
+    REQUIRE(send("send_to_workspace", "1", hwnd, reply, sizeof(reply)) && WAIT(fits_any(hwnd, p)));
+    char arg[96] = {};
+    snprintf(arg, sizeof(arg), "%s:2", s->device);
+    report(command("workspace", arg) && WAIT(!IsWindowVisible(sw)) && IsWindowVisible(hwnd),
+           "a monitor chosen by name switches alone");
+    snprintf(arg, sizeof(arg), "%s:1", s->device);
+    report(command("workspace", arg) && WAIT(fits_any(sw, s)), "and back, at the other scaling");
+}
+
 // Expects `hwnd` tiled on the primary monitor, and closes it
 static void test_shortcuts(const Screen *p, const Screen *s, HWND hwnd) {
     report(shortcut(hwnd, VK_F13) && WAIT(fits_any(hwnd, s)), "shortcut: send to the next monitor");
@@ -779,6 +869,8 @@ static void test_displays(void) {
     test_unplug(&p, &s, so);
     Owner *last = start_owner("keys", 1, p.work.left + 100, p.work.top + 100);
     REQUIRE(WAIT(fits_any(last->hwnd[0], &p)));
+    HWND front = IsWindowVisible(so->hwnd[0]) ? so->hwnd[0] : so->hwnd[1];
+    test_workspaces(&p, &s, last->hwnd[0], front);
     test_title_bar(&p, &s, last->hwnd[0]);
     test_shortcuts(&p, &s, last->hwnd[0]);
 
@@ -852,6 +944,7 @@ int main(int argc, char *argv[]) {
         test_killed();
         test_crash();
         test_killed_with_hung_app();
+        test_workspaces_recover();
     } else {
         test_displays();
     }
