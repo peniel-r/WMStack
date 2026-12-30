@@ -7,7 +7,7 @@
 [![Platform](https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-0078D6?logo=windows&logoColor=white)](#requirements)
 [![Language](https://img.shields.io/badge/language-C23-A8B9CC?logo=c&logoColor=white)](src)
 [![Build](https://img.shields.io/badge/build-Zig%200.17.1-F7A41D?logo=zig&logoColor=white)](build.zig)
-[![Version](https://img.shields.io/badge/version-0.4.0-blue)](https://github.com/peniel-r/WMStack/releases)
+[![Version](https://img.shields.io/badge/version-0.5.0-blue)](https://github.com/peniel-r/WMStack/releases)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 
 [Features](#features) •
@@ -64,7 +64,7 @@ It is a single native executable with no runtime dependencies. It runs from the 
 1. Download `wmstack-<version>-windows-x86_64.zip` from [Releases](https://github.com/peniel-r/WMStack/releases).
 2. Optionally check it against the `.sha256` file:
    ```powershell
-   (Get-FileHash .\wmstack-0.4.0-windows-x86_64.zip -Algorithm SHA256).Hash
+   (Get-FileHash .\wmstack-0.5.0-windows-x86_64.zip -Algorithm SHA256).Hash
    ```
 3. Extract it anywhere and run `wmstack.exe`. A WMStack icon appears in the system tray.
    The zip also contains `wmstack.example.toml`, a fully commented config you can copy to `wmstack.toml`.
