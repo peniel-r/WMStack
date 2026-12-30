@@ -3,21 +3,24 @@
 
 #include <dwmapi.h>
 #include <math.h>
+#include <shellscalingapi.h>
 #include <stdlib.h>
 
 static const wchar_t *MOTION_CLASS_NAME = L"WMStackMotionClass";
 constexpr UINT   WM_MOTION_FRAME    = WM_APP + 0x60;
 constexpr size_t MAX_MOVING         = 32;
-constexpr double SPRING_RESPONSE_MS = 260.0; // Roughly the time to get there
-constexpr double SPRING_SETTLED_MS  = 340.0; // The rest is below a pixel
+constexpr double SPRING_99          = 6.6384; // rate * time until 99% of the way is done
+constexpr double ARC_LEAD           = 0.6;    // The vertical axis takes this part of the time
+constexpr double SETTLED_PX         = 0.5;
+constexpr double SETTLED_PX_PER_MS  = 0.01;
 constexpr LONG   MIN_TRAVEL_PX      = 4;
 
 typedef struct {
     HWND   hwnd;
-    RECT   from;
+    Spring x, y;
     RECT   target;
     RECT   insets;
-    double start;
+    double last; // When the springs were stepped
 } MovingWindow;
 
 static MovingWindow g_moving[MAX_MOVING] = {};
@@ -40,24 +43,39 @@ double motion_now(void) {
     return (double)now.QuadPart * 1000.0 / (double)frequency.QuadPart;
 }
 
-double motion_spring(double elapsed_ms) {
-    if (elapsed_ms <= 0.0) {
-        return 0.0;
+void spring_aim(Spring *s, double target, double rate) {
+    double way = target - s->value;
+    s->target  = target;
+    s->rate    = rate;
+    if (way == 0.0) {
+        s->velocity = 0.0;
+    } else if (s->velocity / way > rate) {
+        s->rate = s->velocity / way; // Too fast to stop in time otherwise
     }
-    if (elapsed_ms >= SPRING_SETTLED_MS) {
-        return 1.0;
-    }
-    double x = elapsed_ms * 6.283185307179586 / SPRING_RESPONSE_MS;
-    return 1.0 - (1.0 + x) * exp(-x); // Critically damped
 }
 
-RECT motion_lerp(RECT from, RECT to, double t) {
-    return (RECT){
-        .left   = from.left   + (LONG)llround((to.left   - from.left)   * t),
-        .top    = from.top    + (LONG)llround((to.top    - from.top)    * t),
-        .right  = from.right  + (LONG)llround((to.right  - from.right)  * t),
-        .bottom = from.bottom + (LONG)llround((to.bottom - from.bottom) * t),
-    };
+void spring_step(Spring *s, double elapsed_ms) {
+    double away  = s->value - s->target;
+    double push  = s->velocity + s->rate * away;
+    double decay = exp(-s->rate * elapsed_ms);
+    s->value     = s->target + (away + push * elapsed_ms) * decay;
+    s->velocity  = (s->velocity - s->rate * push * elapsed_ms) * decay;
+    if (fabs(s->value - s->target) < SETTLED_PX && fabs(s->velocity) < SETTLED_PX_PER_MS) {
+        s->value    = s->target;
+        s->velocity = 0.0;
+    }
+}
+
+bool spring_settled(const Spring *s) {
+    return s->value == s->target && s->velocity == 0.0;
+}
+
+SpringRates motion_rates(double dx, double dy, UINT dpi) {
+    double way  = hypot(dx, dy) * 96.0 / (dpi > 0 ? dpi : 96);
+    double ms   = fmin(fmax(90.0 + 7.0 * sqrt(way), 120.0), 400.0);
+    double rate = SPRING_99 / ms;
+    bool   both = fabs(dx) >= 1.0 && fabs(dy) >= 1.0;
+    return (SpringRates){ .x = rate, .y = both ? rate / ARC_LEAD : rate };
 }
 
 bool motion_enabled(void) {
@@ -93,21 +111,23 @@ static DWORD WINAPI frame_thread_proc([[maybe_unused]] LPVOID param) {
 }
 
 // Asynchronous, so an unresponsive app cannot stall the animation or the keyboard hook
-static void place_async(const MovingWindow *m, RECT rc) {
-    SetWindowPos(m->hwnd, nullptr, rc.left, rc.top, 0, 0,
+static void place_async(const MovingWindow *m, LONG x, LONG y) {
+    SetWindowPos(m->hwnd, nullptr, x, y, 0, 0,
                  SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
 }
 
 static bool step_windows(void) {
     double now = motion_now();
     for (size_t i = 0; i < g_moving_count;) {
-        const MovingWindow *m = &g_moving[i];
+        MovingWindow *m = &g_moving[i];
         bool usable = IsWindow(m->hwnd) && IsWindowVisible(m->hwnd) && !IsIconic(m->hwnd) && !IsZoomed(m->hwnd);
-        double t    = motion_spring(now - m->start);
+        spring_step(&m->x, now - m->last);
+        spring_step(&m->y, now - m->last);
+        m->last = now;
         if (usable) {
-            place_async(m, motion_lerp(m->from, m->target, t));
+            place_async(m, lround(m->x.value), lround(m->y.value));
         }
-        if (!usable || t >= 1.0) {
+        if (!usable || (spring_settled(&m->x) && spring_settled(&m->y))) {
             g_moving[i] = g_moving[--g_moving_count];
         } else {
             i++;
@@ -177,6 +197,9 @@ bool motion_move_window(HWND hwnd, RECT target, RECT insets) {
     if (m != nullptr && EqualRect(&m->target, &target)) {
         return true; // Already on its way
     }
+    if (m != nullptr) { // The last step may not have arrived yet
+        OffsetRect(&current, lround(m->x.value) - current.left, lround(m->y.value) - current.top);
+    }
 
     LONG width  = target.right - target.left;
     LONG height = target.bottom - target.top;
@@ -190,15 +213,18 @@ bool motion_move_window(HWND hwnd, RECT target, RECT insets) {
     }
 
     if (m == nullptr) {
-        m = &g_moving[g_moving_count++];
+        m  = &g_moving[g_moving_count++];
+        *m = (MovingWindow){ .hwnd = hwnd, .last = motion_now() };
     }
-    *m = (MovingWindow){
-        .hwnd   = hwnd,
-        .from   = { x, y, x + width, y + height },
-        .target = target,
-        .insets = insets,
-        .start  = motion_now(),
-    };
+    m->target  = target;
+    m->insets  = insets;
+    m->x.value = x;
+    m->y.value = y;
+    UINT dpi_x = 96, dpi_y = 96;
+    GetDpiForMonitor(MonitorFromRect(&target, MONITOR_DEFAULTTONEAREST), MDT_EFFECTIVE_DPI, &dpi_x, &dpi_y);
+    SpringRates rates = motion_rates(target.left - x, target.top - y, dpi_x);
+    spring_aim(&m->x, target.left, rates.x);
+    spring_aim(&m->y, target.top, rates.y);
     motion_request_frames();
     return true;
 }
@@ -229,7 +255,7 @@ bool motion_init(void) {
 
 void motion_shutdown(void) {
     for (size_t i = 0; i < g_moving_count; i++) {
-        place_async(&g_moving[i], g_moving[i].target);
+        place_async(&g_moving[i], g_moving[i].target.left, g_moving[i].target.top);
     }
     g_moving_count = 0;
     g_ui_step      = nullptr;

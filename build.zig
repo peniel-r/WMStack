@@ -131,6 +131,26 @@ pub fn build(b: *std.Build) !void {
         test_step.dependOn(&test_run.step);
     }
 
+    const look_test = b.addExecutable(.{
+        .name = "look",
+        .root_module = b.createModule(.{
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+            .sanitize_c = if (sanitize) .full else .off,
+        }),
+    });
+    look_test.subsystem = .console;
+    look_test.root_module.addCSourceFiles(.{
+        .files = &.{ "tests/look.c", "src/motion.c" },
+        .flags = &.{ "-std=c23", "-Wall", "-Wextra", "-pedantic" },
+    });
+    for ([_][]const u8{ "user32", "dwmapi", "shcore" }) |name| {
+        look_test.root_module.linkSystemLibrary(name, .{});
+    }
+    compile_step.dependOn(&look_test.step);
+    b.step("test-look", "Check springs, durations and readable colors; opens no windows").dependOn(&b.addRunArtifact(look_test).step);
+
     const feature_tests = [_]struct {
         name: []const u8,
         step: []const u8,

@@ -279,7 +279,15 @@ static void test_stack_picker(HMONITOR hmon) {
     PostMessageW(panel_get_hwnd(), WM_KEYDOWN, VK_ESCAPE, 0);
     WAIT_FOR(!panel_is_open() && GetForegroundWindow() == active);
 
+    BYTE alpha = 0;
     CHECK(panel_show_stack(hmon, 1));
+    CHECK(GetLayeredWindowAttributes(panel_get_hwnd(), nullptr, &alpha, nullptr) && (alpha < 255) == motion_enabled());
+    WAIT_FOR(GetLayeredWindowAttributes(panel_get_hwnd(), nullptr, &alpha, nullptr) && alpha == 255);
+    panel_close();
+    WAIT_FOR(GetForegroundWindow() == active);
+    puts("PASS the picker fades in");
+
+    CHECK(panel_show_stack(hmon, 1)); // Takes keys from the first frame on
     PostMessageW(panel_get_hwnd(), WM_KEYDOWN, VK_RETURN, 0); // The other one is preselected
     WAIT_FOR(!panel_is_open() && GetForegroundWindow() == other);
     CHECK(z->windows[z->active_idx] == other && !IsWindowVisible(active));
@@ -328,16 +336,32 @@ static void test_painting(void) {
     puts("PASS cards have clean, symmetric rounded corners");
 }
 
-static void test_spring(void) {
-    double last = 0.0;
-    for (double ms = 0.0; ms <= 400.0; ms += 1.0) {
-        double v = motion_spring(ms);
-        CHECK(v >= last && v <= 1.0);
-        CHECK(v - last < 0.05); // No visible jump, also not where it settles
-        last = v;
+// Text of any color over any background, also outside the buffer
+static void test_text_mask(void) {
+    CHECK(ensure_dib_surface(120, 40));
+    const uint32_t back = make_premul_argb(200, 240, 230, 90);
+    HFONT   font = create_overlay_font(28, FW_BOLD, 96);
+    HGDIOBJ prev = SelectObject(g_mem_dc, font);
+    const COLORREF colors[] = { RGB(0, 0, 0), RGB(255, 255, 255), RGB(200, 30, 60) };
+    for (size_t c = 0; c < 3; c++) {
+        for (int i = 0; i < 120 * 40; i++) g_dib_pixels[i] = back;
+        draw_text_over(g_mem_dc, g_dib_pixels, 120, 40, L"8", (RECT){ 20, 0, 100, 40 }, DT_CENTER | DT_SINGLELINE, colors[c]);
+        draw_text_over(g_mem_dc, g_dib_pixels, 120, 40, L"8", (RECT){ -30, -20, 20, 20 }, DT_SINGLELINE, colors[c]);
+        draw_text_over(g_mem_dc, g_dib_pixels, 120, 40, L"8", (RECT){ 200, 0, 300, 40 }, DT_SINGLELINE, colors[c]);
+        uint32_t full = make_premul_argb(255, GetRValue(colors[c]), GetGValue(colors[c]), GetBValue(colors[c]));
+        int inked = 0, plain = 0;
+        for (int i = 0; i < 120 * 40; i++) {
+            uint32_t px = g_dib_pixels[i], a = px >> 24;
+            CHECK(a >= 199 && (px & 0xFF) <= a && ((px >> 8) & 0xFF) <= a && ((px >> 16) & 0xFF) <= a);
+            inked += px == full;
+            plain += px == back;
+        }
+        CHECK(inked > 20 && plain > 2000);
     }
-    CHECK(motion_spring(0.0) == 0.0 && last == 1.0);
-    puts("PASS spring is smooth, never overshoots and settles exactly");
+    SelectObject(g_mem_dc, prev);
+    DeleteObject(font);
+    free_dib_surface();
+    puts("PASS text of any color keeps its color and the background");
 }
 
 static RECT visible_frame(HWND hwnd) {
@@ -380,6 +404,25 @@ static void test_window_motion(WMStackConfig *cfg, HMONITOR hmon, HWND hwnd) {
     printf("     %d distinct positions in %llu ms\n", steps, GetTickCount64() - begin);
     CHECK(steps >= 4);
     puts("PASS a window glides to its zone without going backwards");
+
+    // Turning around: it must first slow down, not stop or jump
+    CHECK(zones_snap_window(hwnd, hmon, mon->zones[0].rect));
+    ULONGLONG turn = GetTickCount64() + 60;
+    while (GetTickCount64() < turn) pump();
+    LONG   before = visible_frame(hwnd).left;
+    CHECK(zones_snap_window(hwnd, hmon, mon->zones[1].rect));
+    LONG   lowest = visible_frame(hwnd).left;
+    CHECK(labs(lowest - before) < 200);
+    turn = GetTickCount64() + 3000;
+    while (!window_on_zone(hwnd, hmon, 1)) {
+        CHECK(GetTickCount64() < turn);
+        pump();
+        LONG left = visible_frame(hwnd).left;
+        lowest    = left < lowest ? left : lowest;
+    }
+    printf("     turned around %ld px further on\n", before - lowest);
+    CHECK(lowest < before);
+    puts("PASS a window that turns around keeps its speed at first");
 
     // Changing direction halfway must not lose track of the invisible borders
     for (int i = 0; i < 6; i++) {
@@ -486,7 +529,7 @@ int main(void) {
 
     test_focus_follows_mouse_setting();
     test_painting();
-    test_spring();
+    test_text_mask();
 
     static WMStackConfig cfg = {};
     config_set_defaults(&cfg);

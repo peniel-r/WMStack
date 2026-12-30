@@ -4,6 +4,7 @@
 #include "hooks.h"
 #include "ipc.h"
 #include "motion.h"
+#include "panel.h"
 #include "style.h"
 #include "zones.h"
 
@@ -84,19 +85,44 @@ static bool fade_step(Fade *f) {
     return f->value != f->to;
 }
 
-// Rectangle that springs to a new position, from wherever it currently is
+// Rectangle whose edges spring to a new position, from wherever they currently are
 typedef struct {
-    RECT   from;
     RECT   to;
     RECT   value;
-    double start;
+    Spring left, top, right, bottom;
+    double last; // When the springs were stepped
 } Glide;
 
-static void glide_to(Glide *g, RECT to) {
+static Glide glide_at(RECT rc) {
+    return (Glide){
+        .to     = rc,
+        .value  = rc,
+        .left   = { .value = rc.left, .target = rc.left },
+        .top    = { .value = rc.top, .target = rc.top },
+        .right  = { .value = rc.right, .target = rc.right },
+        .bottom = { .value = rc.bottom, .target = rc.bottom },
+    };
+}
+
+static double longer(double a, double b) {
+    return fabs(a) > fabs(b) ? a : b;
+}
+
+static void glide_to(Glide *g, RECT to, UINT dpi) {
     if (!motion_enabled()) {
-        *g = (Glide){ .from = to, .to = to, .value = to };
+        *g = glide_at(to);
     } else if (!EqualRect(&g->to, &to)) {
-        *g = (Glide){ .from = g->value, .to = to, .value = g->value, .start = motion_now() };
+        if (EqualRect(&g->value, &g->to)) { // At rest
+            *g      = glide_at(g->value);
+            g->last = motion_now();
+        }
+        g->to = to;
+        SpringRates rates = motion_rates(longer(to.left - g->left.value, to.right - g->right.value),
+                                         longer(to.top - g->top.value, to.bottom - g->bottom.value), dpi);
+        spring_aim(&g->left, to.left, rates.x);
+        spring_aim(&g->right, to.right, rates.x);
+        spring_aim(&g->top, to.top, rates.y);
+        spring_aim(&g->bottom, to.bottom, rates.y);
         motion_request_frames();
     }
 }
@@ -105,7 +131,16 @@ static bool glide_step(Glide *g) {
     if (EqualRect(&g->value, &g->to)) {
         return false;
     }
-    g->value = motion_lerp(g->from, g->to, motion_spring(motion_now() - g->start));
+    double now  = motion_now(), elapsed = now - g->last;
+    g->last     = now;
+    spring_step(&g->left, elapsed);
+    spring_step(&g->top, elapsed);
+    spring_step(&g->right, elapsed);
+    spring_step(&g->bottom, elapsed);
+    g->value = (RECT){ lround(g->left.value), lround(g->top.value), lround(g->right.value), lround(g->bottom.value) };
+    // Edges that turned around at different speeds must not cross
+    if (g->value.right <= g->value.left) g->value.right = g->value.left + 1;
+    if (g->value.bottom <= g->value.top) g->value.bottom = g->value.top + 1;
     return true;
 }
 
@@ -723,10 +758,10 @@ static void move_highlight(const MonitorZones *mon, int zone_idx, UINT dpi) {
         // Grow out of the zone's center
         RECT small = card;
         InflateRect(&small, -(card.right - card.left) / 24, -(card.bottom - card.top) / 24);
-        g_highlight_glide = (Glide){ .from = small, .to = small, .value = small };
+        g_highlight_glide = glide_at(small);
         g_highlight_fade  = (Fade){};
     }
-    glide_to(&g_highlight_glide, card);
+    glide_to(&g_highlight_glide, card, dpi);
     fade_to(&g_highlight_fade, 1.0);
     apply_highlight();
 }
@@ -1103,9 +1138,9 @@ static LRESULT CALLBACK highlight_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, L
     return DefWindowProcW(hwnd, msg, wparam, lparam);
 }
 
-// One frame of everything this file animates; returns true while there is more to come
+// One frame of everything this file and the pickers animate; returns true while there is more to come
 static bool overlay_step(void) {
-    bool more = false;
+    bool more = panel_step();
     if (g_border_visible && glide_step(&g_border_glide)) {
         BorderLook look = g_border_drawn;
         look.rc         = g_border_glide.value;
@@ -1581,9 +1616,9 @@ void overlay_update_selection_border(void) {
 
     // Glide between zones of a monitor; appear in place otherwise
     if (g_border_visible && g_border_hmon == hmon && !g_border_in_place) {
-        glide_to(&g_border_glide, rc);
+        glide_to(&g_border_glide, rc, dpi);
     } else {
-        g_border_glide = (Glide){ .from = rc, .to = rc, .value = rc };
+        g_border_glide = glide_at(rc);
     }
     g_border_hmon = hmon;
     look.rc       = g_border_glide.value;

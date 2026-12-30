@@ -1,5 +1,6 @@
 #include "panel.h"
 #include "hooks.h"
+#include "motion.h"
 #include "overlay.h"
 #include "style.h"
 
@@ -10,6 +11,7 @@
 
 static const wchar_t *PANEL_CLASS_NAME = L"WMStackPanelClass";
 constexpr ULONGLONG   REOPEN_GUARD_MS  = 300;
+constexpr double      FADE_MS          = 120.0;
 
 typedef enum { PANEL_STACK, PANEL_LAYOUTS } PanelKind;
 
@@ -41,6 +43,8 @@ static struct {
     UINT      dpi;
     HWND      previous; // Had the focus before
     POINT     cursor;   // Where the mouse was when the panel opened, or last moved
+    bool      fading;
+    double    fade_start;
 } g_panel = {};
 static ULONGLONG g_closed_tick = 0;
 
@@ -401,6 +405,16 @@ static LRESULT CALLBACK panel_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARA
     return DefWindowProcW(hwnd, msg, wparam, lparam);
 }
 
+bool panel_step(void) {
+    if (g_panel.hwnd == nullptr || !g_panel.fading) {
+        return false;
+    }
+    double p       = (motion_now() - g_panel.fade_start) / FADE_MS;
+    g_panel.fading = p < 1.0 && motion_enabled();
+    SetLayeredWindowAttributes(g_panel.hwnd, 0, g_panel.fading ? (BYTE)(255.0 * p * (2.0 - p)) : 255, LWA_ALPHA);
+    return g_panel.fading;
+}
+
 static bool open_panel(RECT rc) {
     HINSTANCE   hinst = GetModuleHandleW(nullptr);
     WNDCLASSEXW wc    = {
@@ -416,7 +430,7 @@ static bool open_panel(RECT rc) {
     }
     HWND previous = GetForegroundWindow();
     // A new window every time: it belongs to the virtual desktop it is created on
-    HWND hwnd = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST, PANEL_CLASS_NAME,
+    HWND hwnd = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_LAYERED, PANEL_CLASS_NAME,
                                 g_panel.kind == PANEL_STACK ? L"WMStack Stack" : L"WMStack Layouts", WS_POPUP,
                                 rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top, nullptr, nullptr, hinst, nullptr);
     if (hwnd == nullptr) {
@@ -430,6 +444,11 @@ static bool open_panel(RECT rc) {
     g_panel.previous = previous;
     g_panel.hwnd     = hwnd;
     GetCursorPos(&g_panel.cursor);
+    g_panel.fading     = true;
+    g_panel.fade_start = motion_now();
+    if (panel_step()) {
+        motion_request_frames();
+    }
     ShowWindow(hwnd, SW_SHOW);
     SetForegroundWindow(hwnd);
     overlay_request_sync();

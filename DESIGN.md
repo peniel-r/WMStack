@@ -11,7 +11,7 @@ These win over all rules below.
 - **W1 Contrast themes.** While one is on (`SPI_GETHIGHCONTRAST`), take every color from `GetSysColor` and turn off tints, transparency and shadows.
 - **W2 Animations.** If "Animation effects" is off in Windows or `animations = false` is set, everything changes at once. Ask `motion_enabled()` each time something starts to move.
 - **W3 Keyboard.** Everything works without a mouse, and the focus is visible without relying on color alone. Escape closes what opened last and gives the focus back.
-- **W4 Contrast.** At least 4.5:1 for text, 3:1 for icons and for edges that matter. On a see-through surface, check it over black and over white.
+- **W4 Contrast.** At least 4.5:1 for text, 3:1 for icons and for edges that matter. On a see-through surface, check it over black and over white; `style_text_on()` in `src/style.h` does this.
 - **W5 Cost.** What does not move costs nothing: no timer and no frames once everything rests. Do not load a GPU driver only for looks.
 - **W6 Scaling.** Calculate in device-independent pixels for each monitor, then round lines and edges to whole physical pixels.
 - **W7 Fallback.** The plain version is complete. Effects are added to it and may be missing, for example rounded corners on Windows 10.
@@ -39,7 +39,7 @@ Motion shows where something comes from or goes. If it shows neither, leave it o
 - **V1** What moves or grows uses a spring. What only changes color or opacity fades in 100 to 150 ms.
 - **V2** Springs never overshoot.
 - **V3** A new target midway continues from the current position and speed.
-- **V4** A longer way takes longer: about 120 ms for a few pixels, 200 ms for 250 and 400 ms at most.
+- **V4** A longer way takes longer (`motion_rates()`): about 120 ms for a few pixels, 200 ms for 250 and 400 ms at most.
 - **V5** On a diagonal way, the vertical axis arrives first, after about 60% of the time, so the path is a curve.
 - **V6** A surface grows out of what opened it. If a shortcut opened it, it fades in place. Either way it takes clicks and keys from the first frame.
 - **V10** What is dragged follows the pointer directly, without a spring.
@@ -55,13 +55,9 @@ Windows of other apps get their final size at once and then only move, so that t
 
 The code does not follow these yet. Fixing one is welcome; making one worse is not.
 
-- **W1** Contrast themes are not detected anywhere.
-- **W4** The zone number in the overlay is always white, also on a light accent color.
-- **V3** A window or highlight that gets a new target midway starts again at a speed of 0.
-- **V4, V5** Every way takes the same time and is a straight line.
-- **V6** The pickers appear at once.
+- **V6** The layout picker fades in instead of growing out of the tray icon. That needs another way of drawing.
 
-The layout editor is always dark on purpose, because it covers the whole work area.
+The layout editor is always dark on purpose, because it covers the whole work area. Only a contrast theme changes its colors.
 
 ## Before you say it is done
 

@@ -400,6 +400,7 @@ zig build test-desktops   # config parsing, virtual desktops, moving between mon
 zig build test-features   # zone resizing and IPC
 zig build test-events     # minimizing, hiding, maximizing and dragging another program's windows
 zig build test-border     # selection border
+zig build test-look       # springs and readable colors; opens no windows
 zig build test-recovery   # kills and crashes the real wmstack.exe; its windows must come back
 zig build test-displays   # moves windows between monitors and turns one off for a few seconds
 ```
@@ -417,6 +418,7 @@ src/
 ├── hooks.c/h   WinEvent hooks (drag/focus/destroy), low-level keyboard hook, Snap override
 ├── overlay.c/h Drag overlay, layout flash, selection border, stack indicator
 ├── motion.c/h  Spring animation clock, gliding windows
+├── style.h     Contrast themes and readable text colors
 ├── panel.c/h   Stack picker and layout picker
 ├── editor.c/h  Layout editor
 ├── ipc.c/h     Named-pipe commands from other processes

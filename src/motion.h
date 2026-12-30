@@ -19,9 +19,24 @@ bool motion_init(void);
 void motion_shutdown(void); // Puts moving windows at their destination
 bool motion_enabled(void);  // [general] animations, and Windows' own "Animation effects" setting
 
-double motion_now(void);                 // Milliseconds
-double motion_spring(double elapsed_ms); // 0 -> 1 without overshoot; exactly 1 once settled
-RECT   motion_lerp(RECT from, RECT to, double t);
+double motion_now(void); // Milliseconds
+
+// A critically damped spring for one coordinate, in pixels and milliseconds. A new target keeps
+// position and speed, so changing direction midway does not stutter.
+typedef struct {
+    double value, velocity, target, rate;
+} Spring;
+
+void spring_aim(Spring *s, double target, double rate); // Never overshoots, however fast it is
+void spring_step(Spring *s, double elapsed_ms);         // Exactly at the target once settled
+bool spring_settled(const Spring *s);
+
+// The rates for a way of `dx`, `dy` pixels. A longer way takes longer, and on a diagonal one the
+// vertical axis arrives first, so the path is a curve.
+typedef struct {
+    double x, y;
+} SpringRates;
+SpringRates motion_rates(double dx, double dy, UINT dpi);
 
 // `step` advances the overlay's own animations and returns true while it needs more frames
 void motion_set_ui_step(bool (*step)(void));
