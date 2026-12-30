@@ -493,7 +493,8 @@ Issues and pull requests are welcome. Before opening a PR:
 1. Build with `-Optimize Debug` and with `-Sanitize $true` to enable UBSan checks.
 2. Make sure there are no new compiler warnings (`-Wall -Wextra -pedantic`).
 3. Run the [tests](#tests).
-4. If you add a config option, update [`wmstack.toml`](wmstack.toml), this README, and both the defaults and `DEFAULT_TOML_TEMPLATE` in `src/config.c`.
+4. If you change anything the user sees, follow the [design rules](DESIGN.md).
+5. If you add a config option, update [`wmstack.toml`](wmstack.toml), this README, and both the defaults and `DEFAULT_TOML_TEMPLATE` in `src/config.c`.
 
 ## License
 
