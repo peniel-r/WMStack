@@ -229,7 +229,9 @@ static inline bool is_any_mouse_button_down(void) {
            (GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0;
 }
 
-static void suppress_start_menu_trigger(void) {
+// Windows opens the Start menu only if nothing else is pressed together with the Windows key. It also
+// lets a program change the focus if the last input was its own, which any shortcut may need.
+static void send_harmless_key(void) {
     INPUT inputs[2] = {
         {
             .type = INPUT_KEYBOARD,
@@ -316,10 +318,7 @@ static LRESULT CALLBACK low_level_kbd_proc(int code, WPARAM wparam, LPARAM lpara
             if (action != ACTION_NONE) {
                 if (!g_swallowed_vk[vk]) {
                     g_swallowed_vk[vk] = true;
-                    if ((active_mods & MOD_WIN) != 0) {
-                        suppress_start_menu_trigger();
-                    }
-
+                    send_harmless_key();
                     InterlockedExchange(&g_kbd_repeat_pending, 0);
                     PostMessageW(g_kbd_target, WM_WMSTACK_HOTKEY, (WPARAM)action, 0);
                 } else if (repeats_while_held(action) && InterlockedExchange(&g_kbd_repeat_pending, 1) == 0) {
