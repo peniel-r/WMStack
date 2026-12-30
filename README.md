@@ -49,6 +49,7 @@ It is a single native executable with no runtime dependencies. It runs from the 
 - **Takes over Windows Snap** (optional): turns off Aero Snap and the Windows 11 Snap bar while WMStack runs and turns them back on when it exits.
 - **Follows your windows**: minimizing a window or closing it to the tray reveals the next one in its stack; bringing it back returns it to its zone.
 - **Safe exit**: hidden windows and Snap settings are restored on quit, crash, logoff or from the tray menu.
+- **Session restore** (optional): after WMStack restarts, windows go back to their zones, stacks and workspaces.
 - **Live reload**: saving `wmstack.toml` applies it right away. A notification names unknown settings and values that can't be used.
 - **Start with Windows**: a tray menu option. No installer or service needed.
 
@@ -128,15 +129,30 @@ last_workspace      = "Win+Alt+B"
 - When an app brings one of its windows to the front, for example the browser when you click a link, WMStack shows the workspace of that window.
 - Windows on a workspace that is not shown are hidden, also from the taskbar and <kbd>Alt</kbd>+<kbd>Tab</kbd>. **Restore All Windows** brings all of them to the current workspace, and so does quitting.
 - Windows that WMStack does not manage, such as excluded apps and apps running as administrator, stay visible on every workspace. Minimized windows that are not tiled stay on the taskbar.
-- Each Windows virtual desktop has its own workspaces. The windows of a workspace are not remembered after WMStack quits, but its layout is, with `remember_layouts`.
+- Each Windows virtual desktop has its own workspaces. With `restore_session` they come back when WMStack starts again, windows included (see [Session restore](#session-restore)). Without it, the windows of a workspace are not remembered after WMStack quits, but its layout is, with `remember_layouts`.
 
 ### Windows virtual desktops
 
-Virtual desktop isolation is enabled by default. Switch desktops with Task View or <kbd>Win</kbd>+<kbd>Ctrl</kbd>+<kbd>←</kbd> / <kbd>→</kbd>: WMStack keeps a separate set of layouts, window stacks and selected zones for each desktop. Returning to a desktop restores its state, including the active window in each stack. These desktop states last only until WMStack exits; they are not saved across restarts.
+Virtual desktop isolation is enabled by default. Switch desktops with Task View or <kbd>Win</kbd>+<kbd>Ctrl</kbd>+<kbd>←</kbd> / <kbd>→</kbd>: WMStack keeps a separate set of layouts, window stacks and selected zones for each desktop. Returning to a desktop restores its state, including the active window in each stack. Without `restore_session`, these desktop states last only until WMStack exits. With it, each desktop gets its state back the first time you switch to it after WMStack starts again.
 
 Normal tiling, cycling and selection act only on the current desktop. Windows hidden by Windows on another desktop remain tracked, and WMStack does not show, focus or reposition them during a desktop switch. Moving a window to another desktop in Task View detaches it from its old stack: with `auto_arrange = true` it can join the destination desktop's layout; otherwise it stays floating at its native position. Deleting a desktop likewise leaves Windows' reassignment in place rather than pulling those windows back into their old stacks.
 
 Set `[general] virtual_desktops = false` to use one shared layout and stack state instead. Reloading after changing this option restores hidden windows without activating them, clears stack memberships and starts from the configured default layout. It does not migrate stacks between the two modes.
+
+### Session restore
+
+Set `[general] restore_session = "running"` and WMStack remembers where your windows are: their virtual desktop, monitor, workspace, zone and place in the stack, which window is in front of each stack, which windows float and which title bars you hid. When WMStack starts again while the apps are still open, after you quit it, it crashed, you ended it in Task Manager or you installed a new version, every window goes back where it was. Windows that WMStack does not know are then arranged as before.
+
+- The places are in `%APPDATA%\wmstack\session.toml`, written a moment after something changes and once more when WMStack quits. After a crash, the last written state comes back.
+- A window counts only if it is still the same one: the same handle, process and window class. Windows reuses handles, so a window of another app is never put in the wrong place.
+- WMStack never moves a window to another virtual desktop. Other desktops get their places back the first time you switch to them.
+- A monitor that is not connected, a layout that no longer exists or a zone that is past the end of a layout leaves no window hidden: the windows are arranged on what there is.
+- What a window was last given wins over the `zone`, `monitor` and `layout` of a rule. A rule with `float = true` always wins.
+- **Restore All Windows** in the tray menu does not change the file, so the next start can still put the windows back.
+
+`restore_session = "reopened"` also waits for windows that apps open again after you sign out or restart the PC, for `restore_session_wait` seconds (120 by default). A window that opens goes to the place of a window of the same app and kind; the window title decides between several, then the order they were in. That is a guess, and it can be wrong for apps with many alike windows, such as browsers, Explorer or terminals. To be able to tell windows apart, this setting also saves window titles, which can contain document names or mail subjects. WMStack never starts apps itself.
+
+`wmstack msg session save` writes the file right away. `wmstack msg session forget` deletes it, and nothing is written again until WMStack restarts or you save.
 
 If Windows cannot report the current desktop, WMStack pauses managed window actions until it can identify the desktop again, preserving the saved desktop states. If the required Windows desktop service cannot initialize with isolation enabled, WMStack refuses to start rather than managing the wrong desktop. **Restore All Windows** and quitting intentionally restore hidden windows from every desktop without changing focus; Windows still controls which desktop is visible.
 
@@ -195,7 +211,8 @@ wmstack.exe [options]
                          move/select/swap/grow/shrink <left|right|up|down>, last,
                          reset, float, fullscreen, close, minimize, maximize, always_on_top, title_bar,
                          send_to_monitor [<monitor>|next|prev],
-                         workspace [<monitor>:]<1..9|next|prev|last>, send_to_workspace <1..9>, reload, quit, query, yasb, subscribe)
+                         workspace [<monitor>:]<1..9|next|prev|last>, send_to_workspace <1..9>,
+                         session <save|forget>, reload, quit, query, yasb, subscribe)
                         Add --window <id> to use another window than the focused one
   --config <path>       Load a specific wmstack.toml
   --keep-windows-snap   Do not disable native Windows Snap / Win+Arrows
@@ -244,6 +261,8 @@ auto_arrange          = true           # arrange existing windows on startup/lay
 auto_tile_new         = true           # tile newly opened windows
 watch_config          = true           # apply this file whenever it is saved
 remember_layouts      = true           # keep each monitor's layout and zone sizes across restarts
+restore_session       = "off"          # "off" | "running" | "reopened": put windows back after a restart
+restore_session_wait  = 120            # 0..600 seconds to wait for reopened windows ("reopened" only)
 virtual_desktops      = true           # separate layouts/stacks/selection per Windows desktop
 animations            = true           # spring motion; also off when Windows' "Animation effects" are off
 corner_radius         = "auto"         # border and overlay corners: "auto" (like Windows) or 0..32
@@ -519,6 +538,12 @@ src/
 They are probably hidden in a stack or on another workspace. Right-click the tray icon and choose **Restore All Windows**, or quit with <kbd>Win</kbd>+<kbd>Alt</kbd>+<kbd>Q</kbd>. WMStack also shows all hidden windows again if it crashes or when you log off.
 
 If WMStack was ended without a chance to clean up (for example from Task Manager), start it again. It keeps a list of the windows it hid in `%APPDATA%\wmstack\hidden-windows.bin` and shows any that are still hidden when it starts.
+</details>
+
+<details>
+<summary><b>Windows went back to the wrong place after WMStack started again.</b></summary>
+
+With `restore_session`, WMStack puts windows back from `%APPDATA%\wmstack\session.toml`. To start from scratch, run `wmstack msg session forget`, or quit WMStack and delete that file. A file that cannot be read is ignored, and windows are then arranged as without it. With `"reopened"`, apps that open several alike windows can be matched to the wrong places; `"running"` only puts back windows that stayed open.
 </details>
 
 <details>

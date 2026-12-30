@@ -30,6 +30,13 @@ watch_config = true
 # Remember each monitor's layout across restarts in %APPDATA%\wmstack\state.toml
 remember_layouts = true
 
+# Put windows back in their zones, stacks and workspaces when WMStack starts again:
+#   "off", "running" (windows that stayed open while WMStack was stopped), or
+#   "reopened" (also windows that apps open again after a sign-out or restart; saves their titles)
+restore_session = "off"
+# Seconds to wait for reopened windows after the start, with "reopened"
+restore_session_wait = 120
+
 # Automatically tile newly opened windows
 auto_tile_new = true
 

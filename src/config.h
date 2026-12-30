@@ -134,6 +134,15 @@ typedef enum DragRelease : int {
     DRAG_RELEASE_IGNORE    = 2,
 } DragRelease;
 
+// What WMStack puts back when it starts (%APPDATA%\wmstack\session.toml)
+typedef enum RestoreSession : int {
+    RESTORE_SESSION_OFF      = 0, // Windows are arranged by their order on screen, as before 0.6.0
+    RESTORE_SESSION_RUNNING  = 1, // Windows that are still open go back to their zones, stacks and workspaces
+    RESTORE_SESSION_REOPENED = 2, // Also windows that apps open again after a sign-out or restart
+} RestoreSession;
+
+constexpr UINT CONFIG_MAX_RESTORE_WAIT_S = 600;
+
 typedef struct {
     bool                enabled;
     bool                autohide; // Fade out after a moment; otherwise stay on the selected zone
@@ -192,6 +201,8 @@ typedef struct {
     bool                  auto_arrange;
     bool                  watch_config;
     bool                  remember_layouts;
+    RestoreSession        restore_session;
+    UINT                  restore_session_wait_s; // How long reopened windows are waited for
     bool                  auto_tile_new;
     bool                  animations;
     int                   corner_radius; // 96-DPI pixels; -1 matches the Windows version

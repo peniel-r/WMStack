@@ -6,6 +6,9 @@
 
 #include <ctype.h>
 #include <dwmapi.h>
+#include <objbase.h>
+#include <propsys.h>
+#include <shellapi.h>
 #include <math.h>
 #include <shellscalingapi.h>
 #include <stdio.h>
@@ -288,6 +291,23 @@ static bool remove_window_from_all_zones_ex(HWND hwnd, bool focus_replacement);
 static void settle_tiles(void);
 static UINT monitor_dpi(HMONITOR hmon);
 static double tiles_aspect(const MonitorZones *mon);
+static size_t restore_session_here(LayoutId targets[static MAX_MONITORS], bool has_target[static MAX_MONITORS],
+                                   HMONITOR *selected_hmon, size_t *selected_zone);
+static bool reopen_from_session(HWND hwnd, bool *stacked);
+
+// The session that session.c offered (see "Session restore" further down)
+typedef enum : uint8_t {
+    OFFER_WAITING = 0, // Its desktop has not been shown yet
+    OFFER_USED,
+    OFFER_REOPEN,      // Not found; an app may open it again
+    OFFER_DROPPED,
+} OfferState;
+
+static const Session *g_offer = nullptr;
+static OfferState     g_offer_state[SESSION_MAX_WINDOWS];
+static bool           g_offer_monitor_done[SESSION_MAX_MONITORS];
+static ULONGLONG      g_offer_until      = 0; // Reopened windows are matched until then
+static size_t         g_session_restored = 0;
 
 bool zones_layout_is_dynamic(LayoutId layout) {
     return layout == LAYOUT_MASTER_STACK || layout == LAYOUT_BSP;
@@ -461,6 +481,11 @@ static GUID         g_hidden_desktops[MAX_HIDDEN] = {};
 // is only about windows that are not visible
 static JournalEntry g_bare[MAX_HIDDEN] = {};
 static size_t       g_bare_count       = 0;
+
+// Shown again by zones_recover_orphaned_windows() at the start. The shell may not know their desktop for a
+// moment, so session restore needs to know that they were hidden by WMStack.
+static JournalEntry g_recovered[MAX_HIDDEN] = {};
+static size_t       g_recovered_count       = 0;
 
 static bool update_title_bar(HWND hwnd);
 
@@ -1407,11 +1432,13 @@ static void restore_title_bars(void) {
 
 size_t zones_recover_orphaned_windows(void) {
     size_t restored = 0;
+    g_recovered_count = 0;
     size_t count    = journal_read(HIDDEN_JOURNAL, g_hidden);
     for (size_t i = 0; i < count; i++) {
         HWND hwnd = (HWND)(uintptr_t)g_hidden[i].hwnd;
         if (journal_entry_is_current(&g_hidden[i]) && !IsWindowVisible(hwnd)) {
             show_without_waiting(hwnd, SW_SHOWNA);
+            g_recovered[g_recovered_count++] = g_hidden[i]; // Kept for the session, not cleared by zones_init()
             restored++;
         }
     }
@@ -1896,12 +1923,14 @@ bool zones_sync_virtual_desktop(void) {
     bool recovered = !g_desktop_ready;
     bool switched = g_active_desktop == nullptr ||
         memcmp(&id, &g_active_desktop->id, sizeof(id)) != 0;
+    bool fresh = false; // A desktop that WMStack has not shown before
     if (switched) {
         DesktopState *next = get_desktop_state(&id);
         if (next == nullptr) {
             g_desktop_ready = false;
             return true;
         }
+        fresh = next->monitor_count == 0 && next != g_active_desktop;
         if (g_active_desktop != nullptr) {
             memcpy(g_active_desktop->monitors, g_monitors, sizeof(g_monitors));
             g_active_desktop->monitor_count = g_monitor_count;
@@ -1930,10 +1959,20 @@ bool zones_sync_virtual_desktop(void) {
         HMONITOR selected_hmon = g_selected_hmon;
         size_t selected_zone = g_selected_zone_idx;
         bool had_selection = g_has_selection;
+        LayoutId session_layouts[MAX_MONITORS] = {};
+        bool     has_session_layout[MAX_MONITORS] = {};
+        HMONITOR session_hmon = nullptr;
+        if (fresh) {
+            g_session_restored += restore_session_here(session_layouts, has_session_layout, &session_hmon,
+                                                       &selected_zone);
+            selected_hmon = session_hmon != nullptr ? session_hmon : selected_hmon;
+            had_selection |= session_hmon != nullptr;
+        }
         // Reapply only this desktop's layouts, including any config geometry changes.
         for (size_t m = 0; m < g_monitor_count; m++) {
             if (g_monitors[m].connected) {
-                zones_set_layout_ex(g_monitors[m].handle, g_monitors[m].layout, false);
+                zones_set_layout_ex(g_monitors[m].handle,
+                                    has_session_layout[m] ? session_layouts[m] : g_monitors[m].layout, false);
             }
         }
         if (had_selection) {
@@ -2057,12 +2096,23 @@ void zones_apply_config(const WMStackConfig *cfg, bool apply_default_to_existing
 
     g_default_layout = resolve_layout_by_name(cfg->default_layout);
 
+    // At the start, the session puts windows back first; zones_arrange_existing_windows() takes the rest
+    LayoutId session_layouts[MAX_MONITORS] = {};
+    bool     has_session_layout[MAX_MONITORS] = {};
+    HMONITOR session_hmon = nullptr;
+    size_t   session_zone = 0;
+    if (apply_default_to_existing && !mode_changed) {
+        g_session_restored += restore_session_here(session_layouts, has_session_layout, &session_hmon, &session_zone);
+    }
+
     for (size_t m = 0; m < g_monitor_count; m++) {
         if (!g_monitors[m].connected) {
             continue;
         }
         LayoutId target = g_monitors[m].layout;
-        if (mode_changed) {
+        if (has_session_layout[m]) {
+            target = session_layouts[m]; // It wins over state.toml: it is what was last shown
+        } else if (mode_changed) {
             target = g_default_layout;
         } else if (apply_default_to_existing) {
             LayoutId saved = g_default_layout;
@@ -2076,6 +2126,9 @@ void zones_apply_config(const WMStackConfig *cfg, bool apply_default_to_existing
             target = g_default_layout;
         }
         zones_set_layout_ex(g_monitors[m].handle, target, false);
+    }
+    if (session_hmon != nullptr) {
+        zones_set_selected_zone(session_hmon, session_zone);
     }
     zones_sync_title_bars();
 }
@@ -4314,6 +4367,12 @@ bool zones_on_window_shown(HWND hwnd) {
         }
     }
 
+    // A window that its app opened again after a sign-out or restart goes back to where the one before was
+    bool stacked = false;
+    if (reopen_from_session(hwnd, &stacked)) {
+        return stacked;
+    }
+
     const WMStackConfig *cfg = config_get();
     const ConfigRule *rule   = find_matching_rule(hwnd, cfg, false);
     if (rule == nullptr && !cfg->auto_tile_new) {
@@ -5644,6 +5703,746 @@ size_t zones_list_windows(WindowInfo *out, size_t cap) {
     return count;
 }
 
+// ---------------------------------------------------------------------------
+// Session restore
+//
+// session.c reads %APPDATA%\wmstack\session.toml and offers it here. At the start, and on the first switch
+// to each other virtual desktop, the windows that are still the same go back to their stacks before the
+// layouts are applied; whatever is left is then arranged by its order on screen as before. With
+// restore_session = "reopened", windows that apps open again are matched for a while as well.
+// ---------------------------------------------------------------------------
+
+
+static bool was_recovered(HWND hwnd) {
+    for (size_t i = 0; i < g_recovered_count; i++) {
+        if (g_recovered[i].hwnd == (uint64_t)(uintptr_t)hwnd && journal_entry_is_current(&g_recovered[i])) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void zones_session_offer(const Session *session) {
+    g_offer = session;
+    memset(g_offer_state, 0, sizeof(g_offer_state));
+    memset(g_offer_monitor_done, 0, sizeof(g_offer_monitor_done));
+    g_offer_until      = GetTickCount64() + (ULONGLONG)config_get()->restore_session_wait_s * 1000;
+    g_session_restored = 0;
+}
+
+size_t zones_session_restored(void) {
+    return g_session_restored;
+}
+
+static void window_aumid(HWND hwnd, wchar_t *out, size_t cap) {
+    out[0] = L'\0';
+    IPropertyStore *store = nullptr;
+    if (FAILED(SHGetPropertyStoreForWindow(hwnd, &IID_IPropertyStore, (void **)&store)) || store == nullptr) {
+        return;
+    }
+    // PKEY_AppUserModel_ID
+    static const PROPERTYKEY AUMID_KEY = {
+        { 0x9F4C2855, 0x9F79, 0x4B39, { 0xA8, 0xD0, 0xE1, 0xD4, 0x2D, 0xE1, 0xD5, 0xF3 } }, 5
+    };
+    PROPVARIANT value = {};
+    if (SUCCEEDED(store->lpVtbl->GetValue(store, &AUMID_KEY, &value)) && value.vt == VT_LPWSTR &&
+        value.pwszVal != nullptr) {
+        wcsncpy(out, value.pwszVal, cap - 1);
+        out[cap - 1] = L'\0';
+    }
+    PropVariantClear(&value);
+    store->lpVtbl->Release(store);
+}
+
+// Windows of elevated apps reject every placement. The same check as in zones_is_manageable_window().
+static bool is_elevated_window(HWND hwnd) {
+    return !SetWindowPos(hwnd, nullptr, 0, 0, 0, 0,
+                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_NOACTIVATE |
+                             SWP_NOSENDCHANGING | SWP_ASYNCWINDOWPOS) &&
+           GetLastError() == ERROR_ACCESS_DENIED;
+}
+
+// ---- Saving
+
+typedef struct {
+    Session *s;
+    bool     titles;
+    bool     has_desktop;
+    GUID     desktop;
+} Capture;
+
+static bool captured(const Session *s, HWND hwnd) {
+    for (size_t i = 0; i < s->window_count; i++) {
+        if (s->windows[i].hwnd == (uint64_t)(uintptr_t)hwnd) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static SessionWindow *capture_window(Capture *c, HWND hwnd, size_t monitor, size_t workspace, size_t zone) {
+    wchar_t class_name[128] = {};
+    Session *s = c->s;
+    if (s->window_count >= SESSION_MAX_WINDOWS || hwnd == nullptr || !IsWindow(hwnd) ||
+        !is_app_window(hwnd, class_name) || is_elevated_window(hwnd) || captured(s, hwnd)) {
+        return nullptr;
+    }
+    SessionWindow *w = &s->windows[s->window_count++];
+    DWORD pid = 0;
+    GetWindowThreadProcessId(hwnd, &pid);
+    *w = (SessionWindow){
+        .hwnd = (uint64_t)(uintptr_t)hwnd, .pid = pid, .monitor = monitor, .workspace = workspace, .zone = zone,
+    };
+    GetClassNameW(hwnd, w->class_name, (int)JOURNAL_CLASS_LEN); // As the journal has it
+    zones_get_process_name(hwnd, w->process, sizeof(w->process) / sizeof(w->process[0]));
+    if (c->titles) {
+        window_aumid(hwnd, w->aumid, sizeof(w->aumid) / sizeof(w->aumid[0]));
+        GetWindowTextW(hwnd, w->title, (int)(sizeof(w->title) / sizeof(w->title[0])));
+    }
+    const WindowState *st = find_window_state(hwnd);
+    if (st != nullptr) {
+        w->floating = st->is_floating;
+        w->has_rect = st->is_floating && st->has_original_rect;
+        w->rect     = st->original_rect;
+        if (st->title_bar_fixed && st->title_bar != TITLE_BAR_UNDECIDED) {
+            w->title_bar = st->title_bar == TITLE_BAR_HIDE ? SESSION_TITLE_BAR_HIDDEN : SESSION_TITLE_BAR_SHOWN;
+        }
+    }
+    return w;
+}
+
+static bool on_captured_desktop(const Capture *c, HWND hwnd) {
+    if (!c->has_desktop) {
+        return true;
+    }
+    if (g_active_desktop != nullptr && memcmp(&c->desktop, &g_active_desktop->id, sizeof(GUID)) == 0) {
+        return window_on_active_desktop(hwnd);
+    }
+    GUID id = {};
+    return desktops_get_window_id(hwnd, &id) && memcmp(&id, &c->desktop, sizeof(GUID)) == 0;
+}
+
+static void capture_monitor(Capture *c, const MonitorZones *mon, size_t slot, bool active_desktop, bool selected,
+                            size_t selected_zone) {
+    Session *s = c->s;
+    if (!mon->connected || mon->zone_count == 0 || s->monitor_count >= SESSION_MAX_MONITORS) {
+        return;
+    }
+    size_t index = s->monitor_count++;
+    SessionMonitor *sm = &s->monitors[index];
+    *sm = (SessionMonitor){
+        .has_desktop = c->has_desktop, .desktop = c->desktop, .workspace = mon->workspace,
+        .selected = selected, .selected_zone = selected_zone,
+    };
+    wcsncpy(sm->monitor_id, mon->monitor_id, 255);
+    wcsncpy(sm->device_name, mon->device_name, 31);
+
+    HWND fg = active_desktop ? GetForegroundWindow() : nullptr;
+    fg      = fg != nullptr ? GetAncestor(fg, GA_ROOT) : nullptr;
+    for (size_t ws = 0; ws < MAX_WORKSPACES && s->workspace_count < SESSION_MAX_WORKSPACES; ws++) {
+        bool shown = ws == mon->workspace;
+        const Workspace *w = &mon->workspaces[ws];
+        if (!shown && !w->used) {
+            continue;
+        }
+        LayoutId layout  = shown ? mon->layout : w->layout;
+        size_t   count   = shown ? mon->zone_count : w->zone_count;
+        SessionWorkspace *out = &s->workspaces[s->workspace_count++];
+        *out = (SessionWorkspace){
+            .monitor = index, .workspace = ws, .zone_count = count > SESSION_MAX_ZONES ? SESSION_MAX_ZONES : count,
+            .selected_zone = shown && selected ? selected_zone : w->selected_zone,
+            .focused = (uint64_t)(uintptr_t)(shown ? nullptr : w->focused),
+            .has_rects = zones_layout_is_dynamic(layout),
+        };
+        if (shown && fg != nullptr && find_stack((MonitorZones *)mon, 1, fg, nullptr, nullptr) != nullptr) {
+            out->focused = (uint64_t)(uintptr_t)fg;
+        }
+        WideCharToMultiByte(CP_UTF8, 0, zones_layout_name(layout), -1, out->layout, sizeof(out->layout), nullptr,
+                            nullptr);
+        for (size_t z = 0; out->has_rects && z < out->zone_count; z++) {
+            Zone r = shown ? mon->zones[z].rect : w->rects[z];
+            out->rects[z] = (SessionRect){ r.x, r.y, r.w, r.h };
+        }
+        if (out->zone_count == 0) {
+            s->workspace_count--; // Nothing that could be put back
+        }
+    }
+
+    for (size_t z = 0; z < mon->zone_count; z++) {
+        const ZoneStack *zs = &mon->zones[z];
+        for (size_t i = 0; i < zs->count; i++) {
+            SessionWindow *w = capture_window(c, zs->windows[i], index, mon->workspace, z);
+            if (w != nullptr) {
+                w->position = i;
+                w->active   = i == zs->active_idx;
+            }
+        }
+    }
+
+    // The windows of the other workspaces, in the order of their stacks
+    for (size_t i = 0; i < g_away_count; i++) {
+        const AwayWindow *a = &g_away[i];
+        if (a->parked || a->slot != slot || !(c->has_desktop ? memcmp(&a->desktop, &c->desktop, sizeof(GUID)) == 0
+                                                             : true)) {
+            continue;
+        }
+        size_t position = 0;
+        for (size_t k = 0; k < i; k++) {
+            const AwayWindow *b = &g_away[k];
+            position += !b->parked && b->slot == a->slot && b->workspace == a->workspace && b->zone == a->zone &&
+                        memcmp(&b->desktop, &a->desktop, sizeof(GUID)) == 0;
+        }
+        SessionWindow *w = capture_window(c, a->hwnd, index, a->workspace, a->zone == NO_ZONE ? SESSION_NO_ZONE : a->zone);
+        if (w != nullptr && w->zone != SESSION_NO_ZONE) {
+            w->position = position;
+            w->active   = a->active;
+        }
+    }
+
+    // Floating windows of the shown workspace, and windows that wait to go back to a zone
+    for (size_t i = 0; i < g_win_state_count; i++) {
+        const WindowState *st = &g_win_states[i];
+        HWND hwnd = st->hwnd;
+        if (!IsWindow(hwnd) || find_away(hwnd) != nullptr ||
+            find_stack(g_monitors, g_monitor_count, hwnd, nullptr, nullptr) != nullptr) {
+            continue;
+        }
+        if (st->is_floating && IsWindowVisible(hwnd) &&
+            MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) == mon->handle && on_captured_desktop(c, hwnd)) {
+            capture_window(c, hwnd, index, mon->workspace, SESSION_NO_ZONE);
+        } else if (st->detached && st->has_last_zone && st->last_hmon == mon->handle &&
+                   (!c->has_desktop ||
+                    (st->has_last_desktop && memcmp(&st->last_desktop_id, &c->desktop, sizeof(GUID)) == 0))) {
+            SessionWindow *w = capture_window(c, hwnd, index, st->last_workspace, st->last_zone_idx);
+            if (w != nullptr) {
+                w->detached = true;
+                w->position = SESSION_MAX_WINDOWS - 1; // After the others
+            }
+        }
+    }
+}
+
+bool zones_session_capture(Session *out, bool with_titles) {
+    memset(out, 0, sizeof(*out));
+    if (!g_desktop_ready || (g_virtual_desktops && g_active_desktop == nullptr)) {
+        return false; // Nothing reliable to say, so the file stays as it is
+    }
+    Capture c = { .s = out, .titles = with_titles, .has_desktop = g_virtual_desktops, .desktop = active_desktop_id() };
+    for (size_t m = 0; m < g_monitor_count; m++) {
+        bool selected = g_has_selection && g_selected_hmon == g_monitors[m].handle;
+        capture_monitor(&c, &g_monitors[m], m, true, selected, selected ? g_selected_zone_idx : 0);
+    }
+    for (DesktopState *state = g_desktops; g_virtual_desktops && state != nullptr; state = state->next) {
+        if (state == g_active_desktop) {
+            continue;
+        }
+        c.desktop = state->id;
+        for (size_t m = 0; m < state->monitor_count; m++) {
+            bool selected = state->has_selection && state->selected_hmon == state->monitors[m].handle;
+            capture_monitor(&c, &state->monitors[m], m, false, selected, selected ? state->selected_zone_idx : 0);
+        }
+    }
+    // Places still waiting for a reopened window are kept, in case WMStack starts again meanwhile
+    bool waiting = g_offer != nullptr && config_get()->restore_session == RESTORE_SESSION_REOPENED &&
+                   GetTickCount64() <= g_offer_until;
+    for (size_t k = 0; waiting && k < g_offer->window_count && out->window_count < SESSION_MAX_WINDOWS; k++) {
+        const SessionWindow  *w  = &g_offer->windows[k];
+        const SessionMonitor *sm = &g_offer->monitors[w->monitor];
+        for (size_t m = 0; g_offer_state[k] == OFFER_REOPEN && m < out->monitor_count; m++) {
+            const SessionMonitor *now = &out->monitors[m];
+            if (now->has_desktop == sm->has_desktop && memcmp(&now->desktop, &sm->desktop, sizeof(GUID)) == 0 &&
+                _wcsicmp(now->monitor_id, sm->monitor_id) == 0 && !captured(out, (HWND)(uintptr_t)w->hwnd)) {
+                out->windows[out->window_count] = *w;
+                out->windows[out->window_count++].monitor = m;
+                break;
+            }
+        }
+    }
+
+    // A desktop that has not been shown since the start still has what the file said about it
+    for (size_t i = 0; g_offer != nullptr && i < g_offer->monitor_count; i++) {
+        const SessionMonitor *sm = &g_offer->monitors[i];
+        if (g_offer_monitor_done[i] || out->monitor_count >= SESSION_MAX_MONITORS) {
+            continue;
+        }
+        size_t index = out->monitor_count++;
+        out->monitors[index] = *sm;
+        for (size_t k = 0; k < g_offer->workspace_count && out->workspace_count < SESSION_MAX_WORKSPACES; k++) {
+            if (g_offer->workspaces[k].monitor == i) {
+                out->workspaces[out->workspace_count] = g_offer->workspaces[k];
+                out->workspaces[out->workspace_count++].monitor = index;
+            }
+        }
+        for (size_t k = 0; k < g_offer->window_count && out->window_count < SESSION_MAX_WINDOWS; k++) {
+            const SessionWindow *w = &g_offer->windows[k];
+            if (w->monitor == i && g_offer_state[k] == OFFER_WAITING && IsWindow((HWND)(uintptr_t)w->hwnd) &&
+                !captured(out, (HWND)(uintptr_t)w->hwnd)) {
+                out->windows[out->window_count] = *w;
+                out->windows[out->window_count++].monitor = index;
+            }
+        }
+    }
+    return true;
+}
+
+// ---- Putting back
+
+static bool offer_is_here(const SessionMonitor *sm) {
+    if (!g_virtual_desktops) {
+        return !sm->has_desktop;
+    }
+    return g_active_desktop != nullptr && sm->has_desktop &&
+           memcmp(&sm->desktop, &g_active_desktop->id, sizeof(GUID)) == 0;
+}
+
+// The window of an entry, if it is still the same one and on this desktop
+static HWND offered_window(const SessionWindow *w) {
+    HWND hwnd = (HWND)(uintptr_t)w->hwnd;
+    JournalEntry saved = { .hwnd = w->hwnd, .pid = w->pid };
+    wcsncpy(saved.class_name, w->class_name, JOURNAL_CLASS_LEN - 1);
+    wchar_t class_name[128] = {};
+    if (!journal_entry_is_current(&saved) || !is_app_window(hwnd, class_name) || find_away(hwnd) != nullptr ||
+        find_stack(g_monitors, g_monitor_count, hwnd, nullptr, nullptr) != nullptr) {
+        return nullptr; // Closed, its handle reused, or already placed
+    }
+    if (g_virtual_desktops) {
+        GUID id = {};
+        if (desktops_get_window_id(hwnd, &id)) {
+            if (memcmp(&id, &g_active_desktop->id, sizeof(GUID)) != 0) {
+                return nullptr; // WMStack never moves a window to another desktop
+            }
+        } else if (was_recovered(hwnd) && IsWindowVisible(hwnd) && !window_is_cloaked(hwnd)) {
+            remember_just_shown(hwnd, g_active_desktop->id); // Hidden on this desktop by the last run
+        } else if (!w->detached) {
+            return nullptr;
+        }
+    }
+    return hwnd;
+}
+
+static void restore_float(HWND hwnd, const SessionWindow *w) {
+    WindowState *st = get_or_create_window_state(hwnd);
+    if (st == nullptr) {
+        return;
+    }
+    st->is_floating   = true;
+    st->is_fullscreen = false;
+    if (w->has_rect) {
+        st->original_rect     = w->rect;
+        st->has_original_rect = true;
+    }
+}
+
+static void restore_title_bar_choice(HWND hwnd, const SessionWindow *w) {
+    WindowState *st = w->title_bar != SESSION_TITLE_BAR_CONFIG ? get_or_create_window_state(hwnd) : nullptr;
+    if (st != nullptr) {
+        st->title_bar       = w->title_bar == SESSION_TITLE_BAR_HIDDEN ? TITLE_BAR_HIDE : TITLE_BAR_SHOW;
+        st->title_bar_fixed = true;
+        g_title_bar_toggled |= st->title_bar == TITLE_BAR_HIDE; // Or title bars would not be looked at
+    }
+}
+
+// Waits to go back to `zone` of `workspace` on `mon` when its app shows it again
+static void restore_detached(HWND hwnd, MonitorZones *mon, size_t zone, size_t workspace, bool here) {
+    WindowState *st = get_or_create_window_state(hwnd);
+    if (st == nullptr) {
+        return;
+    }
+    st->detached         = true;
+    st->is_floating      = false;
+    st->last_hmon        = mon->handle;
+    st->last_zone_idx    = zone;
+    st->has_last_zone    = true;
+    st->has_last_desktop = g_active_desktop != nullptr;
+    st->last_desktop_id  = active_desktop_id();
+    st->last_workspace   = workspace;
+    st->last_rect        = here && zone < mon->zone_count ? mon->zones[zone].rect : (Zone){ .w = 1.0, .h = 1.0 };
+    st->last_space       = st->last_rect;
+    st->last_alone       = true;
+    st->crowded          = false;
+}
+
+static bool float_rule(HWND hwnd) {
+    const ConfigRule *rule = find_matching_rule(hwnd, config_get(), false);
+    return rule != nullptr && rule->has_float && rule->float_window;
+}
+
+// Dynamic layouts keep no tree, so saved zones are only used if they can still be cut apart as tiles.h does
+static bool rects_can_be_cut(const Zone *zones, uint32_t set, double aspect) {
+    if (tiles_is_single(set)) {
+        return true;
+    }
+    bool     horizontal = false;
+    uint32_t first      = 0;
+    if (!tiles_find_cut(zones, set, aspect, &horizontal, &first)) {
+        return false;
+    }
+    uint32_t a = set & first, b = set & ~first;
+    return a != 0 && b != 0 && rects_can_be_cut(zones, a, aspect) && rects_can_be_cut(zones, b, aspect);
+}
+
+static bool session_rects_tile(const SessionRect *rects, size_t count, double aspect, Zone out[MAX_ZONES_PER_LAYOUT]) {
+    if (count == 0 || count > MAX_ZONES_PER_LAYOUT) {
+        return false;
+    }
+    double area = 0.0;
+    for (size_t i = 0; i < count; i++) {
+        const SessionRect *r = &rects[i];
+        if (!(r->x >= -TILE_EPS && r->y >= -TILE_EPS && r->w >= MIN_TILE_DIM - TILE_EPS &&
+              r->h >= MIN_TILE_DIM - TILE_EPS && r->x + r->w <= 1.0 + TILE_EPS && r->y + r->h <= 1.0 + TILE_EPS)) {
+            return false; // Also NaN
+        }
+        out[i] = (Zone){ .x = r->x, .y = r->y, .w = r->w, .h = r->h };
+        area += r->w * r->h;
+        for (size_t k = 0; k < i; k++) {
+            double ox = fmin(out[i].x + out[i].w, out[k].x + out[k].w) - fmax(out[i].x, out[k].x);
+            double oy = fmin(out[i].y + out[i].h, out[k].y + out[k].h) - fmax(out[i].y, out[k].y);
+            if (ox > TILE_EPS && oy > TILE_EPS) {
+                return false;
+            }
+        }
+    }
+    return fabs(area - 1.0) < 1e-3 && rects_can_be_cut(out, (1u << count) - 1, aspect);
+}
+
+static bool away_in_zone(const MonitorZones *mon, size_t workspace, size_t zone) {
+    for (size_t i = 0; i < g_away_count; i++) {
+        if (!g_away[i].parked && g_away[i].workspace == workspace && g_away[i].zone == zone &&
+            is_away_from(&g_away[i], mon)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static LayoutId offered_layout(const MonitorZones *mon, const char *name, size_t workspace) {
+    LayoutId layout = g_default_layout;
+    if (!try_resolve_layout_by_name(name, &layout) &&
+        !(config_get()->remember_layouts && lookup_saved_layout(mon, workspace, &layout))) {
+        layout = g_default_layout; // Removed or renamed since
+    }
+    return (size_t)layout < g_layout_count ? layout : LAYOUT_SPLIT_50_50;
+}
+
+// Sorts entries by workspace, zone and position, so stacks are filled in their order
+static int compare_offered(const void *a, const void *b) {
+    const SessionWindow *x = &g_offer->windows[*(const size_t *)a], *y = &g_offer->windows[*(const size_t *)b];
+    if (x->workspace != y->workspace) return x->workspace < y->workspace ? -1 : 1;
+    if (x->zone != y->zone) return x->zone < y->zone ? -1 : 1;
+    if (x->position != y->position) return x->position < y->position ? -1 : 1;
+    return *(const size_t *)a < *(const size_t *)b ? -1 : 1;
+}
+
+// Fills the stacks and workspaces of one monitor that has no windows yet. Its layouts are applied
+// afterwards by the caller, with `target` for the shown workspace.
+static size_t restore_session_monitor(MonitorZones *mon, size_t saved_index, LayoutId *target, size_t *selected) {
+    const Session        *s     = g_offer;
+    const SessionMonitor *saved = &s->monitors[saved_index];
+    *target   = mon->layout;
+    *selected = SIZE_MAX;
+    for (size_t z = 0; z < MAX_ZONES_PER_LAYOUT; z++) {
+        if (mon->zones[z].count > 0) {
+            return 0; // Only into a monitor that WMStack has not filled yet
+        }
+    }
+    for (size_t i = 0; i < g_away_count; i++) {
+        if (is_away_from(&g_away[i], mon)) {
+            return 0;
+        }
+    }
+
+    // The workspaces that are not shown, then the shown one
+    size_t shown = saved->workspace < MAX_WORKSPACES ? saved->workspace : 0;
+    const SessionWorkspace *shown_saved = nullptr;
+    for (size_t i = 0; i < s->workspace_count; i++) {
+        const SessionWorkspace *ws = &s->workspaces[i];
+        if (ws->monitor != saved_index || ws->workspace >= MAX_WORKSPACES) {
+            continue;
+        }
+        if (ws->workspace == shown) {
+            shown_saved = ws;
+            continue;
+        }
+        LayoutId   layout = offered_layout(mon, ws->layout, ws->workspace);
+        Workspace *w      = &mon->workspaces[ws->workspace];
+        *w = (Workspace){ .used = true, .layout = layout, .zone_count = g_layouts[layout].zone_count };
+        if (zones_layout_is_dynamic(layout)) {
+            Zone   rects[MAX_ZONES_PER_LAYOUT] = {};
+            size_t count = ws->zone_count < MAX_ZONES_PER_LAYOUT ? ws->zone_count : MAX_ZONES_PER_LAYOUT;
+            if (ws->has_rects && session_rects_tile(ws->rects, count, tiles_aspect(mon), rects)) {
+                w->zone_count = count;
+                memcpy(w->rects, rects, sizeof(rects));
+            } else { // As many zones as before, cut as they would be for new windows
+                w->zone_count = 1;
+                w->rects[0]   = (Zone){ .w = 1.0, .h = 1.0 };
+                while (w->zone_count < count && open_away_tile(mon, ws->workspace) != NO_ZONE) {
+                }
+            }
+        }
+        w->selected_zone = ws->selected_zone < w->zone_count ? ws->selected_zone : 0;
+    }
+
+    LayoutId layout  = shown_saved != nullptr ? offered_layout(mon, shown_saved->layout, shown) : mon->layout;
+    bool     dynamic = zones_layout_is_dynamic(layout);
+    memset(mon->zones, 0, sizeof(mon->zones));
+    mon->workspace = shown;
+    apply_layout_geometry(mon, layout);
+    if (dynamic && shown_saved != nullptr) {
+        Zone   rects[MAX_ZONES_PER_LAYOUT] = {};
+        size_t count = shown_saved->zone_count < MAX_ZONES_PER_LAYOUT ? shown_saved->zone_count : MAX_ZONES_PER_LAYOUT;
+        bool   fits  = shown_saved->has_rects && session_rects_tile(shown_saved->rects, count, tiles_aspect(mon), rects);
+        mon->zone_count = count;
+        for (size_t z = 0; z < count; z++) {
+            mon->zones[z].rect = fits ? rects[z] : (Zone){ .w = 1.0, .h = 1.0 };
+        }
+        if (!fits) {
+            // Any other layout: apply_layout() then gathers the windows and joins them in this order
+            mon->layout = LAYOUT_SPLIT_50_50;
+        }
+    }
+    *target   = layout;
+    *selected = saved->selected ? saved->selected_zone : SIZE_MAX;
+
+    // The windows, in the order of their stacks
+    static size_t order[SESSION_MAX_WINDOWS];
+    size_t count = 0;
+    for (size_t i = 0; i < s->window_count; i++) {
+        if (s->windows[i].monitor == saved_index && g_offer_state[i] == OFFER_WAITING) {
+            order[count++] = i;
+        }
+    }
+    qsort(order, count, sizeof(order[0]), compare_offered);
+
+    bool   reopen   = config_get()->restore_session == RESTORE_SESSION_REOPENED;
+    size_t restored = 0;
+    for (size_t k = 0; k < count; k++) {
+        size_t               i    = order[k];
+        const SessionWindow *w    = &s->windows[i];
+        HWND                 hwnd = offered_window(w);
+        g_offer_state[i]          = OFFER_DROPPED;
+        if (hwnd == nullptr) {
+            g_offer_state[i] = reopen ? OFFER_REOPEN : OFFER_DROPPED;
+            continue;
+        }
+        size_t ws_index = w->workspace < MAX_WORKSPACES ? w->workspace : shown;
+        bool   here     = ws_index == shown;
+        if (float_rule(hwnd) || w->floating) { // A rule that floats it always wins
+            restore_float(hwnd, w);
+            if (!here) {
+                put_away(hwnd, mon, ws_index, NO_ZONE, false);
+            }
+        } else if (w->zone != SESSION_NO_ZONE && (w->detached || IsIconic(hwnd))) {
+            restore_detached(hwnd, mon, w->zone, ws_index, here); // Also if it was minimized meanwhile
+        } else if (w->detached) {
+            continue;
+        } else if (w->zone == SESSION_NO_ZONE) {
+            if (!here) { // A dialog of a window there, or a window that was not tiled
+                put_away(hwnd, mon, ws_index, NO_ZONE, false);
+            } else {
+                continue; // Stays where it is
+            }
+        } else {
+            if (!zones_is_manageable_window(hwnd) || IsWindowVisible(hwnd) == 0) {
+                continue; // Excluded since, or hidden by its app
+            }
+            remember_original_rect(hwnd);
+            WindowState *st = find_window_state(hwnd);
+            if (st != nullptr) {
+                st->detached = false;
+            }
+            if (here) {
+                ZoneStack *z = &mon->zones[w->zone < mon->zone_count ? w->zone : mon->zone_count - 1];
+                if (z->count >= MAX_STACK) {
+                    continue; // Arranged as a new window
+                }
+                if (w->active || z->count == 0) {
+                    z->active_idx = z->count;
+                }
+                z->windows[z->count++] = hwnd;
+            } else {
+                Workspace *ws = &mon->workspaces[ws_index];
+                if (!ws->used) {
+                    prepare_workspace(mon, ws_index);
+                }
+                size_t zone = w->zone < ws->zone_count ? w->zone : ws->zone_count - 1;
+                put_away(hwnd, mon, ws_index, zone, w->active || !away_in_zone(mon, ws_index, zone));
+                if (w->active) { // Only one in front
+                    for (size_t a = 0; a + 1 < g_away_count; a++) {
+                        if (g_away[a].workspace == ws_index && g_away[a].zone == zone && is_away_from(&g_away[a], mon)) {
+                            g_away[a].active = false;
+                        }
+                    }
+                }
+            }
+        }
+        restore_title_bar_choice(hwnd, w);
+        g_offer_state[i] = OFFER_USED;
+        restored++;
+    }
+
+    // The window that had the focus on each workspace, if it is back there
+    for (size_t i = 0; i < s->workspace_count; i++) {
+        const SessionWorkspace *ws = &s->workspaces[i];
+        if (ws->monitor != saved_index || ws->workspace >= MAX_WORKSPACES || ws->workspace == shown) {
+            continue;
+        }
+        const AwayWindow *a = find_away((HWND)(uintptr_t)ws->focused);
+        mon->workspaces[ws->workspace].focused =
+            a != nullptr && a->workspace == ws->workspace && is_away_from(a, mon) ? a->hwnd : nullptr;
+    }
+    return restored;
+}
+
+// Puts the windows of the current desktop back before its layouts are applied: `targets` gets the layout of
+// each monitor slot that the session knew. Returns how many windows went back.
+static size_t restore_session_here(LayoutId targets[static MAX_MONITORS], bool has_target[static MAX_MONITORS],
+                                   HMONITOR *selected_hmon, size_t *selected_zone) {
+    *selected_hmon = nullptr;
+    if (g_offer == nullptr || config_get()->restore_session == RESTORE_SESSION_OFF || !g_desktop_ready ||
+        (g_virtual_desktops && g_active_desktop == nullptr)) {
+        return 0;
+    }
+    const Session *s       = g_offer;
+    bool           taken[SESSION_MAX_MONITORS] = {};
+    size_t         restored = 0;
+    for (size_t m = 0; m < g_monitor_count; m++) {
+        MonitorZones *mon = &g_monitors[m];
+        if (!mon->connected) {
+            continue;
+        }
+        size_t found = SIZE_MAX;
+        for (int by_name = 0; by_name < 2 && found == SIZE_MAX; by_name++) { // The ID, else the device name
+            for (size_t i = 0; i < s->monitor_count && found == SIZE_MAX; i++) {
+                const SessionMonitor *sm = &s->monitors[i];
+                const wchar_t *saved = by_name ? sm->device_name : sm->monitor_id;
+                const wchar_t *now   = by_name ? mon->device_name : mon->monitor_id;
+                if (!taken[i] && !g_offer_monitor_done[i] && offer_is_here(sm) && saved[0] != L'\0' &&
+                    _wcsicmp(saved, now) == 0) {
+                    found = i;
+                }
+            }
+        }
+        if (found == SIZE_MAX) {
+            continue;
+        }
+        taken[found] = true;
+        size_t selected = SIZE_MAX;
+        restored += restore_session_monitor(mon, found, &targets[m], &selected);
+        has_target[m] = true;
+        if (selected != SIZE_MAX) {
+            *selected_hmon = mon->handle;
+            *selected_zone = selected;
+        }
+    }
+
+    // Everything of this desktop has had its chance; monitors that are not connected are arranged as before
+    bool reopen = config_get()->restore_session == RESTORE_SESSION_REOPENED;
+    for (size_t i = 0; i < s->monitor_count; i++) {
+        if (!offer_is_here(&s->monitors[i])) {
+            continue;
+        }
+        g_offer_monitor_done[i] = true;
+        for (size_t k = 0; k < s->window_count; k++) {
+            if (s->windows[k].monitor == i && g_offer_state[k] == OFFER_WAITING) {
+                g_offer_state[k] = reopen && taken[i] ? OFFER_REOPEN : OFFER_DROPPED;
+            }
+        }
+    }
+    hide_away_windows(); // The journal is written before any of them is hidden
+    return restored;
+}
+
+// A window that an app has opened again: back to where the session had the window it replaces. Returns
+// true if it took care of it.
+static bool reopen_from_session(HWND hwnd, bool *stacked) {
+    *stacked = false;
+    if (g_offer == nullptr || config_get()->restore_session != RESTORE_SESSION_REOPENED) {
+        return false;
+    }
+    const Session *s = g_offer;
+    if (GetTickCount64() > g_offer_until) {
+        for (size_t i = 0; i < s->window_count; i++) {
+            g_offer_state[i] = g_offer_state[i] == OFFER_REOPEN ? OFFER_DROPPED : g_offer_state[i];
+        }
+        return false;
+    }
+    bool waiting = false;
+    for (size_t i = 0; i < s->window_count && !waiting; i++) {
+        waiting = g_offer_state[i] == OFFER_REOPEN;
+    }
+    wchar_t process[64] = {}, class_name[64] = {}, aumid[128] = {}, title[128] = {};
+    if (!waiting || !zones_get_process_name(hwnd, process, 64)) {
+        return false;
+    }
+    GetClassNameW(hwnd, class_name, 64);
+    window_aumid(hwnd, aumid, 128);
+    GetWindowTextW(hwnd, title, 128);
+
+    // Same app and kind of window; of several, the title decides, then the order they were in
+    size_t best = SIZE_MAX;
+    int    best_score = -1;
+    for (size_t i = 0; i < s->window_count; i++) {
+        const SessionWindow *w = &s->windows[i];
+        if (g_offer_state[i] != OFFER_REOPEN || !offer_is_here(&s->monitors[w->monitor]) ||
+            _wcsicmp(w->process, process) != 0 || wcscmp(w->class_name, class_name) != 0 ||
+            _wcsicmp(w->aumid, aumid) != 0) {
+            continue;
+        }
+        int score = 0;
+        if (w->title[0] != L'\0' && title[0] != L'\0') {
+            score = wcscmp(w->title, title) == 0                               ? 2
+                  : wcsstr(w->title, title) != nullptr || wcsstr(title, w->title) != nullptr ? 1
+                                                                               : 0;
+        }
+        if (score > best_score) {
+            best       = i;
+            best_score = score;
+        }
+    }
+    if (best == SIZE_MAX) {
+        return false;
+    }
+    g_offer_state[best] = OFFER_USED;
+    const SessionWindow  *w  = &s->windows[best];
+    const SessionMonitor *sm = &s->monitors[w->monitor];
+    MonitorZones *mon = nullptr;
+    for (int by_name = 0; by_name < 2 && mon == nullptr; by_name++) {
+        for (size_t m = 0; m < g_monitor_count && mon == nullptr; m++) {
+            const wchar_t *saved = by_name ? sm->device_name : sm->monitor_id;
+            const wchar_t *now   = by_name ? g_monitors[m].device_name : g_monitors[m].monitor_id;
+            if (g_monitors[m].connected && saved[0] != L'\0' && _wcsicmp(saved, now) == 0) {
+                mon = &g_monitors[m];
+            }
+        }
+    }
+    if (mon == nullptr || mon->zone_count == 0 || float_rule(hwnd) || (w->zone == SESSION_NO_ZONE && !w->floating)) {
+        return false; // Placed as any new window
+    }
+    restore_title_bar_choice(hwnd, w);
+    if (w->floating) {
+        restore_float(hwnd, w); // Where its app opened it
+        return true;
+    }
+    size_t index = w->workspace < MAX_WORKSPACES ? w->workspace : mon->workspace;
+    if (index == mon->workspace) {
+        *stacked = zones_layout_is_dynamic(mon->layout)
+                       ? tile_new_window(mon, hwnd)
+                       : zones_add_window(mon->handle, w->zone < mon->zone_count ? w->zone : mon->zone_count - 1, hwnd);
+        return true;
+    }
+    prepare_workspace(mon, index);
+    Workspace *ws   = &mon->workspaces[index];
+    size_t     zone = w->zone < ws->zone_count ? w->zone : ws->zone_count - 1;
+    if (zones_layout_is_dynamic(ws->layout) && (ws->zone_count > 1 || away_in_zone(mon, index, 0))) {
+        zone = open_away_tile(mon, index);
+        zone = zone != NO_ZONE ? zone : ws->zone_count - 1;
+    }
+    remember_original_rect(hwnd);
+    put_away(hwnd, mon, index, zone, !away_in_zone(mon, index, zone));
+    hide_away_windows();
+    return true;
+}
+
 void zones_shutdown(void) {
     restore_all_windows();
     for (size_t i = 0; i < g_win_state_count; i++) {
@@ -5671,4 +6470,5 @@ void zones_shutdown(void) {
     g_saved_layouts_loaded = false;
     g_saved_layout_count = 0;
     g_saved_override_count = 0;
+    g_offer = nullptr; // What is left of it applies to a desktop state that is gone
 }

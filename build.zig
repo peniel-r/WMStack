@@ -51,6 +51,7 @@ pub fn build(b: *std.Build) !void {
             "src/ipc_client.c",
             "src/panel.c",
             "src/editor.c",
+            "src/session.c",
         },
         .flags = &.{ "-std=c23", "-O2", "-Wall", "-Wextra", "-pedantic" },
     });
@@ -190,6 +191,29 @@ pub fn build(b: *std.Build) !void {
     compile_step.dependOn(&dynamic_test.step);
     b.step("test-dynamic", "Check dynamic layouts with windows on an invisible desktop").dependOn(&b.addRunArtifact(dynamic_test).step);
 
+    // Session restore, also on an invisible desktop, with its own %APPDATA%
+    const session_test = b.addExecutable(.{
+        .name = "session",
+        .root_module = b.createModule(.{
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+            .sanitize_c = if (sanitize) .full else .off,
+        }),
+    });
+    session_test.subsystem = .console;
+    session_test.root_module.addIncludePath(b.path("src"));
+    session_test.root_module.addCSourceFiles(.{
+        .files = &.{ "tests/session.c", "src/session.c", "src/motion.c" },
+        .flags = &.{ "-std=c23", "-Wall", "-Wextra", "-pedantic" },
+    });
+    session_test.root_module.linkLibrary(toml_lib);
+    for ([_][]const u8{ "user32", "gdi32", "dwmapi", "shell32", "advapi32", "ole32", "uuid", "shcore" }) |name| {
+        session_test.root_module.linkSystemLibrary(name, .{});
+    }
+    compile_step.dependOn(&session_test.step);
+    b.step("test-session", "Save and restore stacks, workspaces and floats with windows on an invisible desktop").dependOn(&b.addRunArtifact(session_test).step);
+
     const feature_tests = [_]struct {
         name: []const u8,
         step: []const u8,
@@ -224,6 +248,7 @@ pub fn build(b: *std.Build) !void {
                 "src/ipc_client.c",
                 "src/panel.c",
                 "src/editor.c",
+                "src/session.c",
             },
             .flags = &.{ "-std=c23", "-Wall", "-Wextra", "-pedantic" },
         });
@@ -262,16 +287,18 @@ pub fn build(b: *std.Build) !void {
         live_test.root_module.linkSystemLibrary(name, .{});
     }
     compile_step.dependOn(&live_test.step);
-    for ([_][2][]const u8{
-        .{ "recovery", "Kill and crash the real wmstack.exe and check that its windows come back" },
-        .{ "displays", "Move windows between monitors and turn one off for a few seconds" },
-        .{ "tiling", "Open, close, resize and swap windows in dynamic layouts" },
+    for ([_][3][]const u8{
+        .{ "recovery", "test-recovery", "Kill and crash the real wmstack.exe and check that its windows come back" },
+        .{ "displays", "test-displays", "Move windows between monitors and turn one off for a few seconds" },
+        .{ "tiling", "test-tiling", "Open, close, resize and swap windows in dynamic layouts" },
+        // test-session is taken by tests/session.c
+        .{ "session", "test-restart", "Quit, kill and restart the real wmstack.exe and check that windows go back to their places" },
     }) |live| {
         const live_run = b.addRunArtifact(live_test);
         live_run.addArtifactArg(exe);
         live_run.addArg(live[0]);
         live_run.has_side_effects = true;
-        b.step(b.fmt("test-{s}", .{live[0]}), live[1]).dependOn(&live_run.step);
+        b.step(live[1], live[2]).dependOn(&live_run.step);
     }
 
     const run = b.addRunArtifact(exe);

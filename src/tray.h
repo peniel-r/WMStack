@@ -19,6 +19,7 @@ typedef struct {
     void (*on_reload_config)(void);
     void (*on_auto_reload_config)(void);
     void (*on_emergency_restore)(void);
+    void (*on_end_session)(void); // Windows signs out or shuts down; on_emergency_restore if not set
 } TrayCallbacks;
 
 bool tray_init(HINSTANCE hinstance, const char *version, TrayCallbacks callbacks);

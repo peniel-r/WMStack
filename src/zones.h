@@ -15,6 +15,7 @@
 #include <stddef.h>
 
 #include "config.h"
+#include "session.h"
 
 constexpr size_t MAX_MONITORS         = 16;
 constexpr size_t MAX_ZONES_PER_LAYOUT = 8;
@@ -202,6 +203,13 @@ bool zones_on_window_restored(HWND hwnd); // Un-minimized; returns true if it jo
 bool zones_window_overrides_zone(HWND hwnd, const MonitorZones *mon, size_t zone_idx);
 
 void restore_all_windows(void);
+
+// Session restore. session.c reads and writes the file; these turn the stacks into a Session and back.
+// The offered session is used by the next zones_apply_config(cfg, true) for the current virtual desktop and
+// on the first switch to each other one. `session` must stay valid until zones_shutdown().
+void   zones_session_offer(const Session *session);
+bool   zones_session_capture(Session *out, bool with_titles); // False if the state cannot be known now
+size_t zones_session_restored(void);                          // Windows put back since the offer
 
 // Show windows that a previous WMStack process hid but never restored (it was killed or lost
 // power). Reads and deletes %APPDATA%\wmstack\hidden-windows.bin. Returns how many were shown.

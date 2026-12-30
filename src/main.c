@@ -20,6 +20,7 @@
 #include "ipc.h"
 #include "overlay.h"
 #include "panel.h"
+#include "session.h"
 #include "tray.h"
 #include "zones.h"
 
@@ -39,6 +40,7 @@ static wchar_t g_watcher_dir[MAX_PATH]  = {};
 static wchar_t g_watcher_file[MAX_PATH] = {};
 
 static void emergency_restore_all(void) {
+    session_hold(); // What comes next has no workspaces; the last save stays, as after a kill
     restore_all_windows();
     hooks_restore_windows_snap();
     hooks_restore_focus_follows_mouse();
@@ -64,6 +66,12 @@ static BOOL WINAPI console_ctrl_handler(DWORD ctrl_type) {
         default:
             return FALSE;
     }
+}
+
+// Signing out or shutting down: the session is written while the workspaces are still known
+static void end_session(void) {
+    session_finish();
+    emergency_restore_all();
 }
 
 static LONG WINAPI unhandled_exception_filter([[maybe_unused]] EXCEPTION_POINTERS *exception_info) {
@@ -811,6 +819,7 @@ int main(int argc, char *argv[]) {
         .on_reload_config      = reload_config_live,
         .on_auto_reload_config = reload_config_auto,
         .on_emergency_restore  = emergency_restore_all,
+        .on_end_session        = end_session,
     };
     if (!tray_init(hinst, WMSTACK_VERSION, tray_cbs)) {
         goto shutdown;
@@ -818,9 +827,12 @@ int main(int argc, char *argv[]) {
     editor_init(on_layout_saved);
     config_watcher_sync(&cfg);
 
-    // Apply config & auto-arrange existing windows after internal windows are registered
+    // Apply config & auto-arrange existing windows after internal windows are registered. Windows that
+    // the session knows go back to their places first.
     hooks_sync_virtual_desktop();
+    session_load();
     zones_apply_config(&cfg, true);
+    size_t put_back = zones_session_restored();
 
     bool effective_override = g_cli_keep_win_snap ? false : cfg.override_windows_snap;
     if (!hooks_init(effective_override, cfg.drag_modifier_vk)) {
@@ -853,6 +865,11 @@ int main(int argc, char *argv[]) {
         swprintf(msg, 128, L"Showed %zu window%ls left hidden when WMStack last stopped unexpectedly.",
                  recovered, recovered == 1 ? L"" : L"s");
         tray_notify(L"WMStack", msg, false);
+    } else if (put_back > 0) {
+        wchar_t msg[128] = {};
+        swprintf(msg, 128, L"Put %zu window%ls back where %ls.", put_back, put_back == 1 ? L"" : L"s",
+                 put_back == 1 ? L"it was" : L"they were");
+        tray_notify(L"WMStack", msg, false);
     } else {
         notify_hotkey_failures(&cfg, hotkey_failures);
     }
@@ -876,6 +893,8 @@ int main(int argc, char *argv[]) {
         }
     }
 
+    // Before anything is restored, which empties the workspaces
+    session_finish();
     exit_code = 0;
 
 shutdown:

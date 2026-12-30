@@ -4,6 +4,7 @@
 //   live_app <wmstack.exe> recovery
 //   live_app <wmstack.exe> displays     Turns one monitor off for a few seconds and moves the mouse
 //   live_app <wmstack.exe> tiling       Moves the mouse
+//   live_app <wmstack.exe> session      Quits, kills and starts WMStack again; closes and reopens windows
 //
 // WMStack runs with its own config and %APPDATA% and only tiles the windows of this test.
 #include "../src/ipc.h"
@@ -60,7 +61,7 @@ typedef struct {
 } Owner;
 
 static wchar_t g_app_path[MAX_PATH];
-static wchar_t g_dir[MAX_PATH], g_config[MAX_PATH], g_journal[MAX_PATH], g_bars[MAX_PATH];
+static wchar_t g_dir[MAX_PATH], g_config[MAX_PATH], g_journal[MAX_PATH], g_bars[MAX_PATH], g_session[MAX_PATH];
 static HANDLE  g_app;
 static Owner   g_owners[MAX_OWNERS];
 static size_t  g_owner_count;
@@ -329,6 +330,89 @@ static bool file_exists(const wchar_t *path) {
     return GetFileAttributesW(path) != INVALID_FILE_ATTRIBUTES;
 }
 
+// TEST_CONFIG with `general` added to its [general] table, such as a restore_session line
+static void write_config(const char *general) {
+    const char *rest = strstr(TEST_CONFIG, "[general]\n");
+    REQUIRE(rest != nullptr);
+    rest += strlen("[general]\n");
+    char text[4096] = {};
+    snprintf(text, sizeof(text), "[general]\n%s%s", general, rest);
+    HANDLE f = CreateFileW(g_config, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    DWORD written = 0;
+    REQUIRE(f != INVALID_HANDLE_VALUE);
+    REQUIRE(WriteFile(f, text, (DWORD)strlen(text), &written, nullptr));
+    CloseHandle(f);
+}
+
+// Where WMStack says a window is, from `query`
+typedef struct {
+    int  workspace;
+    int  zone;
+    bool hidden;
+    bool floating;
+} Place;
+
+static char g_query[256 * 1024];
+
+static bool read_places(HWND *windows, size_t count, Place *out) {
+    if (!send("query", "", nullptr, g_query, sizeof(g_query))) {
+        return false;
+    }
+    for (size_t i = 0; i < count; i++) {
+        char key[48] = {};
+        snprintf(key, sizeof(key), "{\"id\":%u,", (unsigned)(uintptr_t)windows[i]);
+        const char *p   = strstr(g_query, key);
+        const char *end = p != nullptr ? strstr(p, "\"title_bar_hidden\"") : nullptr;
+        const char *w = p != nullptr ? strstr(p, "\"workspace\":") : nullptr, *z = p != nullptr ? strstr(p, "\"zone\":") : nullptr;
+        const char *h = p != nullptr ? strstr(p, "\"hidden\":") : nullptr, *f = p != nullptr ? strstr(p, "\"floating\":") : nullptr;
+        if (end == nullptr || w == nullptr || z == nullptr || h == nullptr || f == nullptr || w > end || z > end ||
+            h > end || f > end) {
+            return false;
+        }
+        out[i] = (Place){ atoi(w + 12), atoi(z + 7), strncmp(h + 9, "true", 4) == 0, strncmp(f + 11, "true", 4) == 0 };
+    }
+    return true;
+}
+
+static bool places_are(HWND *windows, size_t count, const Place *want) {
+    Place now[16] = {};
+    if (count > 16 || !read_places(windows, count, now)) {
+        return false;
+    }
+    for (size_t i = 0; i < count; i++) {
+        if (now[i].workspace != want[i].workspace || now[i].zone != want[i].zone || now[i].hidden != want[i].hidden ||
+            now[i].floating != want[i].floating) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static void show_places(HWND *windows, size_t count, const Place *want) {
+    Place now[16] = {};
+    if (count <= 16 && read_places(windows, count, now)) {
+        for (size_t i = 0; i < count; i++) {
+            printf("INFO window %zu: workspace %d zone %d hidden %d floating %d, wanted %d %d %d %d\n", i, now[i].workspace,
+                   now[i].zone, now[i].hidden, now[i].floating, want[i].workspace, want[i].zone, want[i].hidden,
+                   want[i].floating);
+        }
+    }
+}
+
+static bool check_places(HWND *windows, size_t count, const Place *want, const char *what) {
+    bool ok = report(WAIT(places_are(windows, count, want)), what);
+    if (!ok) {
+        show_places(windows, count, want);
+    }
+    return ok;
+}
+
+// session.toml is written about 2 s after the last change
+static void wait_for_session_save(void) {
+    REQUIRE(WAIT(file_exists(g_session)));
+    settle(2600);
+}
+
 // ---------------------------------------------------------------- Recovery
 
 static void test_killed(void) {
@@ -397,6 +481,30 @@ static void test_killed_with_hung_app(void) {
 
 static bool all_hidden(const Owner *owner) {
     return visible(owner) == 0;
+}
+
+// With restore_session, the windows that the next start shows go back into their stack as well
+static void test_killed_puts_back(void) {
+    DeleteFileW(g_session);
+    write_config("restore_session = \"running\"\n");
+    start_app();
+    REQUIRE(WAIT(answers()));
+    Owner *a = start_owner("rk", 3, 200, 200);
+    REQUIRE(WAIT(visible(a) == 1));
+    Place before[4] = {};
+    REQUIRE(read_places(a->hwnd, 3, before));
+    wait_for_session_save();
+    kill_app();
+    settle(200);
+    REQUIRE(visible(a) == 1 && file_exists(g_journal));
+    start_app();
+    REQUIRE(WAIT(answers()));
+    check_places(a->hwnd, 3, before, "after a kill, the next start shows the hidden windows and puts them back in their stack");
+    report(visible(a) == 1, "with one of them in front");
+    report(command("quit", "") && app_exited(5000), "WMStack quits");
+    restore_snap();
+    stop_owners();
+    write_config("");
 }
 
 // Every window is hidden, some on a workspace that is not shown and the rest in a stack
@@ -470,6 +578,86 @@ static void test_crash(void) {
     }
     restore_snap();
     stop_owners();
+}
+
+// ---------------------------------------------------------------- Session restore
+
+// Stacks in two zones, a window on another workspace and a floating one
+static size_t build_session(Owner **out_a, Owner **out_b, Owner **out_c, HWND *windows) {
+    Owner *a = start_owner("sa", 3, 200, 200); // The rule puts them in zone 1
+    REQUIRE(WAIT(visible(a) == 1));
+    REQUIRE(moves("snap", "2", a->hwnd[0]));
+    Owner *b = start_owner("sb", 2, 260, 260);
+    REQUIRE(WAIT(visible(b) == 1));
+    REQUIRE(moves("send_to_workspace", "2", b->hwnd[1]) && WAIT(!IsWindowVisible(b->hwnd[1]))); // The front one
+    Owner *c = start_owner("sc", 1, 320, 320);
+    REQUIRE(WAIT(IsWindowVisible(c->hwnd[0])));
+    char reply[8192] = {};
+    REQUIRE(send("float", "", c->hwnd[0], reply, sizeof(reply)) && strstr(reply, "\"ok\":true") != nullptr);
+    *out_a = a;
+    *out_b = b;
+    *out_c = c;
+    HWND all[] = { a->hwnd[0], a->hwnd[1], a->hwnd[2], b->hwnd[0], b->hwnd[1], c->hwnd[0] };
+    memcpy(windows, all, sizeof(all));
+    return sizeof(all) / sizeof(all[0]);
+}
+
+static void test_session(void) {
+    DeleteFileW(g_session);
+    write_config("restore_session = \"running\"\n");
+    start_app();
+    REQUIRE(WAIT(answers()));
+    Owner *a = nullptr, *b = nullptr, *c = nullptr;
+    HWND   windows[8] = {};
+    size_t count = build_session(&a, &b, &c, windows);
+    Place  before[8] = {};
+    REQUIRE(read_places(windows, count, before));
+    REQUIRE(before[4].workspace == 2 && before[5].floating);
+    wait_for_session_save();
+
+    report(command("quit", "") && app_exited(5000), "WMStack quits");
+    report(WAIT(IsWindowVisible(b->hwnd[1])), "quitting shows the window of the other workspace");
+    start_app();
+    REQUIRE(WAIT(answers()));
+    check_places(windows, count, before, "after quitting and starting again, every window is in its zone, stack and workspace");
+
+    kill_app();
+    settle(200);
+    start_app();
+    REQUIRE(WAIT(answers()));
+    check_places(windows, count, before, "the same after WMStack was ended in Task Manager, from the last save");
+    report(command("workspace", "primary:2") && WAIT(IsWindowVisible(b->hwnd[1])), "the other workspace shows its window");
+    REQUIRE(command("workspace", "primary:1") && WAIT(!IsWindowVisible(b->hwnd[1])));
+
+    report(command("session", "forget") && WAIT(!file_exists(g_session)), "session forget deletes session.toml");
+    report(command("quit", "") && app_exited(5000) && !file_exists(g_session), "and quitting does not write it again");
+    restore_snap();
+    stop_owners();
+
+    // The apps are gone and open their windows again, as after a sign-out
+    write_config("restore_session = \"reopened\"\nrestore_session_wait = 6\n");
+    start_app();
+    REQUIRE(WAIT(answers()));
+    count = build_session(&a, &b, &c, windows);
+    REQUIRE(read_places(windows, count, before));
+    report(command("session", "save") && file_exists(g_session), "session save writes session.toml");
+    report(command("quit", "") && app_exited(5000), "WMStack quits");
+    restore_snap();
+    stop_owners();
+    start_app();
+    REQUIRE(WAIT(answers()));
+    Owner *a2 = start_owner("sa", 3, 600, 200);
+    Owner *b2 = start_owner("sb", 2, 660, 260);
+    HWND again[] = { a2->hwnd[0], a2->hwnd[1], a2->hwnd[2], b2->hwnd[0], b2->hwnd[1] };
+    check_places(again, 5, before, "reopened windows go back to their zones and workspace, told apart by their titles");
+    settle(6500); // restore_session_wait; the floating window's place is still waiting
+    Owner *late = start_owner("late", 1, 700, 300);
+    Place tiled[1] = { { 1, 1, false, false } };
+    check_places(late->hwnd, 1, tiled, "a window opened after the wait is tiled as any new one");
+    report(command("quit", "") && app_exited(5000), "WMStack quits");
+    restore_snap();
+    stop_owners();
+    write_config("");
 }
 
 // ---------------------------------------------------------------- Several monitors
@@ -855,6 +1043,31 @@ static void test_unplug(const Screen *p, const Screen *s, const Owner *own) {
     check_fit(a, &s2, 1, "cycling shows the other one in the same zone");
 }
 
+// Killed with a stack on the other monitor, which is off when WMStack starts again: nothing stays hidden
+static void test_restart_unplugged(const Screen *s) {
+    DeleteFileW(g_session);
+    write_config("restore_session = \"running\"\n");
+    start_app();
+    REQUIRE(WAIT(answers()));
+    Owner *own = start_owner("su", 2, s->work.left + 100, s->work.top + 100);
+    REQUIRE(WAIT(visible(own) == 1));
+    REQUIRE(command("session", "save"));
+    kill_app();
+    REQUIRE(read_displays());
+    size_t before = get_screens().count;
+    REQUIRE(only_primary());
+    REQUIRE(WAIT_MS(get_screens().count == 1, 10000));
+    start_app();
+    REQUIRE(WAIT(answers()));
+    report(WAIT(visible(own) == 2), "starting again without the monitor of a saved stack leaves none of its windows hidden");
+    report(command("quit", "") && app_exited(5000), "WMStack quits");
+    REQUIRE(all_displays());
+    REQUIRE(WAIT_MS(get_screens().count == before, 15000));
+    restore_snap();
+    stop_owners();
+    write_config("");
+}
+
 static void test_displays(void) {
     Screen p = {}, s = {};
     if (!find_screens(&p, &s)) {
@@ -887,6 +1100,7 @@ static void test_displays(void) {
 
     report(command("quit", "") && app_exited(5000), "WMStack quits");
     stop_owners();
+    test_restart_unplugged(&s);
 }
 
 // ---------------------------------------------------------------- Dynamic layouts
@@ -1010,7 +1224,8 @@ static void cleanup(void) {
     if (g_dir[0] != L'\0') {
         const wchar_t *files[] = { L"\\wmstack\\hidden-windows.bin", L"\\wmstack\\hidden-windows.bin.tmp",
                                    L"\\wmstack\\title-bars.bin", L"\\wmstack\\title-bars.bin.tmp",
-                                   L"\\wmstack\\state.toml", L"\\wmstack", L"\\test.toml", L"" };
+                                   L"\\wmstack\\state.toml", L"\\wmstack\\session.toml", L"\\wmstack\\session.toml.tmp",
+                                   L"\\wmstack", L"\\test.toml", L"" };
         for (size_t i = 0; i < sizeof(files) / sizeof(files[0]); i++) {
             wchar_t path[MAX_PATH] = {};
             swprintf(path, MAX_PATH, L"%ls%ls", g_dir, files[i]);
@@ -1035,11 +1250,8 @@ static void prepare(const char *app) {
     swprintf(g_config, MAX_PATH, L"%ls\\test.toml", g_dir);
     swprintf(g_journal, MAX_PATH, L"%ls\\wmstack\\hidden-windows.bin", g_dir);
     swprintf(g_bars, MAX_PATH, L"%ls\\wmstack\\title-bars.bin", g_dir);
-    HANDLE f = CreateFileW(g_config, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-    DWORD written = 0;
-    REQUIRE(f != INVALID_HANDLE_VALUE);
-    REQUIRE(WriteFile(f, TEST_CONFIG, (DWORD)strlen(TEST_CONFIG), &written, nullptr));
-    CloseHandle(f);
+    swprintf(g_session, MAX_PATH, L"%ls\\wmstack\\session.toml", g_dir);
+    write_config("");
 }
 
 int main(int argc, char *argv[]) {
@@ -1048,8 +1260,8 @@ int main(int argc, char *argv[]) {
         return owner_main(argv);
     }
     if (argc != 3 || (strcmp(argv[2], "recovery") != 0 && strcmp(argv[2], "displays") != 0 &&
-                      strcmp(argv[2], "tiling") != 0)) {
-        fputs("Usage: live_app <wmstack.exe> recovery|displays|tiling\n", stderr);
+                      strcmp(argv[2], "tiling") != 0 && strcmp(argv[2], "session") != 0)) {
+        fputs("Usage: live_app <wmstack.exe> recovery|displays|tiling|session\n", stderr);
         return 2;
     }
     if (wmstack_running()) {
@@ -1063,6 +1275,9 @@ int main(int argc, char *argv[]) {
         test_crash();
         test_killed_with_hung_app();
         test_workspaces_recover();
+        test_killed_puts_back();
+    } else if (strcmp(argv[2], "session") == 0) {
+        test_session();
     } else if (strcmp(argv[2], "tiling") == 0) {
         test_dynamic();
     } else {

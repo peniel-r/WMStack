@@ -792,6 +792,16 @@ static void dispatch_request(IpcRequest *req, void (*on_reload)(void)) {
         return;
     }
 
+    // For scripts and tests: write session.toml now, or delete it
+    if (_stricmp(cmd, "session") == 0) {
+        const char *error = _stricmp(arg, "save") == 0   ? (session_save_now() ? nullptr : "could not write session.toml")
+                          : _stricmp(arg, "forget") == 0 ? (session_forget() ? nullptr : "could not delete session.toml")
+                                                         : "session expects save or forget";
+        snprintf(req->reply, sizeof(req->reply), error == nullptr ? "{\"ok\":true}\n" : "{\"ok\":false,\"error\":\"%s\"}\n",
+                 error);
+        return;
+    }
+
     HWND     active = chosen != nullptr ? chosen : GetForegroundWindow();
     HMONITOR hmon   = zones_get_target_monitor(active);
     if (chosen != nullptr) {

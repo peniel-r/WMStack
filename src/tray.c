@@ -324,6 +324,7 @@ static void handle_menu_command(UINT cmd_id) {
             break;
 
         case IDM_RESTORE_ALL:
+            session_hold(); // So the next start can still put them back
             restore_all_windows();
             tray_notify(L"WMStack", L"Restored all hidden windows.", false);
             break;
@@ -453,7 +454,9 @@ static LRESULT CALLBACK tray_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM
             return TRUE;
 
         case WM_ENDSESSION:
-            if (wparam != 0 && g_callbacks.on_emergency_restore != nullptr) {
+            if (wparam != 0 && g_callbacks.on_end_session != nullptr) {
+                g_callbacks.on_end_session();
+            } else if (wparam != 0 && g_callbacks.on_emergency_restore != nullptr) {
                 g_callbacks.on_emergency_restore();
             }
             return 0;

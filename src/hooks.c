@@ -873,6 +873,7 @@ void hooks_end_work(void) {
     } while (g_busy == 1 && zones_sync_title_bars());
     if (--g_busy == 0) {
         g_deferred_count = 0;
+        session_note_change(); // Whatever moved is written to session.toml a moment later
     }
 }
 

@@ -1,6 +1,6 @@
 # WMStack Roadmap
 
-Everything on this list is implemented, except #14, which is planned for 0.6.0. Sections 1–9 keep the original reason and design sketch of each feature, so they describe WMStack as it was before; where the result differs, a note says so. The [README](README.md) describes how WMStack works now.
+Everything on this list is implemented. #14 is built for 0.6.0 but not yet tested on Windows; see its section and "Testing still owed". Sections 1–9 keep the original reason and design sketch of each feature, so they describe WMStack as it was before; where the result differs, a note says so. The [README](README.md) describes how WMStack works now.
 
 | # | Feature | Effort | Depends on |
 | --- | --- | --- | --- |
@@ -17,7 +17,7 @@ Everything on this list is implemented, except #14, which is planned for 0.6.0. 
 | 11 | [Mouse and stacks (implemented)](#11-mouse-and-stacks) | — | — |
 | 12 | [Pickers, tray and layout editor (implemented)](#12-pickers-tray-and-layout-editor) | — | — |
 | 13 | [Responsiveness and diagnostics (implemented)](#13-responsiveness-and-diagnostics) | — | — |
-| 14 | [Session restore (planned for 0.6.0)](#14-session-restore) | — | #4, #9 |
+| 14 | [Session restore (implemented, testing owed)](#14-session-restore) | — | #4, #9 |
 
 ---
 
@@ -270,6 +270,13 @@ restore_session_wait = 120        # seconds to wait for reopened windows, case 2
 
 ### Open questions
 
+Chosen for now, each easy to change, until the questions below are answered:
+
+- **1:** case 2 is in, but only with `restore_session = "reopened"`.
+- **2:** the default is `"off"` (`config_set_defaults()` and the config template).
+- **3:** titles and AUMIDs are written only with `"reopened"`.
+- **4:** the session wins over a rule's `zone`, `monitor` and `layout`; `float = true` still wins. The check is `float_rule()` in `zones.c`.
+
 1. **Reopened windows (case 2):** in 0.6.0 as opt-in, or later? It needs titles on disk and will sometimes guess wrong for apps with many alike windows (browsers, Explorer, terminals).
 2. **Default:** `"running"` on by default, or `"off"` until it has been used for a while?
 3. **Titles on disk:** window titles can hold document names or mail subjects. Save them only with `"reopened"`, and otherwise keep only handle, process ID, class and process name?
@@ -320,6 +327,7 @@ These have not been tested by hand in the running app:
 - [ ] **`stacked_windows = "behind"`:** switch to a stacked window with Alt+Tab and from the taskbar.
 - [ ] **Pickers, tabs, tray and editor:** use them with the mouse and with the keyboard.
 - [ ] **Administrator windows:** they should stay untiled, and the backup hotkeys should work while one has focus.
+- [ ] **Session restore (#14):** run `zig build test-session`, `test-restart` (the new `live_app session` mode), `test-recovery` and `test-displays`, then the checks by hand listed in section 14. None of it has run yet.
 
 Tested automatically, with the real `wmstack.exe` on Windows 11:
 

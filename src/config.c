@@ -38,6 +38,13 @@ static const char *DEFAULT_TOML_TEMPLATE =
     "# Remember each monitor's layout across restarts in %APPDATA%\\wmstack\\state.toml\n"
     "remember_layouts = true\n"
     "\n"
+    "# Put windows back in their zones, stacks and workspaces when WMStack starts again:\n"
+    "#   \"off\", \"running\" (windows that stayed open while WMStack was stopped), or\n"
+    "#   \"reopened\" (also windows that apps open again after a sign-out or restart; saves their titles)\n"
+    "restore_session = \"off\"\n"
+    "# Seconds to wait for reopened windows after the start, with \"reopened\"\n"
+    "restore_session_wait = 120\n"
+    "\n"
     "# Automatically tile newly opened windows\n"
     "auto_tile_new = true\n"
     "\n"
@@ -537,6 +544,8 @@ void config_set_defaults(WMStackConfig *cfg) {
         .auto_arrange           = true,
         .watch_config           = true,
         .remember_layouts       = true,
+        .restore_session        = RESTORE_SESSION_OFF,
+        .restore_session_wait_s = 120,
         .auto_tile_new          = true,
         .animations             = true,
         .corner_radius          = -1,
@@ -646,6 +655,24 @@ static void parse_general_section(toml_datum_t root, WMStackConfig *cfg) {
     d = toml_seek(root, "general.remember_layouts");
     if (d.type == TOML_BOOLEAN) {
         cfg->remember_layouts = d.u.boolean;
+    }
+
+    d = toml_seek(root, "general.restore_session");
+    if (d.type == TOML_STRING && d.u.s != nullptr) {
+        if (ascii_iequals(d.u.s, "off")) {
+            cfg->restore_session = RESTORE_SESSION_OFF;
+        } else if (ascii_iequals(d.u.s, "running")) {
+            cfg->restore_session = RESTORE_SESSION_RUNNING;
+        } else if (ascii_iequals(d.u.s, "reopened")) {
+            cfg->restore_session = RESTORE_SESSION_REOPENED;
+        }
+    } else if (d.type == TOML_BOOLEAN) {
+        cfg->restore_session = d.u.boolean ? RESTORE_SESSION_RUNNING : RESTORE_SESSION_OFF;
+    }
+
+    d = toml_seek(root, "general.restore_session_wait");
+    if (d.type == TOML_INT64 && d.u.int64 >= 0 && d.u.int64 <= CONFIG_MAX_RESTORE_WAIT_S) {
+        cfg->restore_session_wait_s = (UINT)d.u.int64;
     }
 
     d = toml_seek(root, "general.auto_tile_new");
@@ -1165,6 +1192,7 @@ typedef enum {
     KEY_LIST,
     KEY_PADDING,
     KEY_RADIUS,
+    KEY_SESSION, // One of the choices, or true or false
 } KeyKind;
 
 typedef struct {
@@ -1182,6 +1210,8 @@ static const KnownKey g_known_keys[] = {
     { "general.auto_arrange",                 KEY_BOOL,   0, 0, nullptr },
     { "general.watch_config",                 KEY_BOOL,   0, 0, nullptr },
     { "general.remember_layouts",             KEY_BOOL,   0, 0, nullptr },
+    { "general.restore_session",              KEY_SESSION, 0, 0, "off|running|reopened" },
+    { "general.restore_session_wait",         KEY_INT,    0, 600, nullptr },
     { "general.auto_tile_new",                KEY_BOOL,   0, 0, nullptr },
     { "general.animations",                   KEY_BOOL,   0, 0, nullptr },
     { "general.corner_radius",                KEY_RADIUS, 0, 32, nullptr },
@@ -1240,6 +1270,7 @@ static bool usable_value(const KnownKey *key, toml_datum_t d) {
         case KEY_NUMBER:  return read_toml_number(d, &number) && number >= key->min && number <= key->max;
         case KEY_TEXT:    return d.type == TOML_STRING;
         case KEY_CHOICE:  return d.type == TOML_STRING && in_choices(d.u.s, key->choices);
+        case KEY_SESSION: return d.type == TOML_BOOLEAN || (d.type == TOML_STRING && in_choices(d.u.s, key->choices));
         case KEY_COLOR:   return d.type == TOML_STRING && parse_hex_rgb(d.u.s, &r, &g, &b);
         case KEY_COLOR_OR_ACCENT:
             return d.type == TOML_STRING && (in_choices(d.u.s, "accent|system") || parse_hex_rgb(d.u.s, &r, &g, &b));
