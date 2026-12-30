@@ -972,6 +972,17 @@ static void stack_show(HWND hwnd, int show_cmd) {
     }
 }
 
+// ShowWindow waits for the app that owns the window. One that does not respond must not hold up the
+// others, so its window is shown as soon as it responds again.
+static void show_without_waiting(HWND hwnd, int show_cmd) {
+    DWORD_PTR result = 0;
+    if (SendMessageTimeoutW(hwnd, WM_NULL, 0, 0, SMTO_ABORTIFHUNG | SMTO_BLOCK, 250, &result) != 0) {
+        ShowWindow(hwnd, show_cmd);
+    } else {
+        ShowWindowAsync(hwnd, show_cmd);
+    }
+}
+
 size_t zones_recover_orphaned_windows(void) {
     wchar_t path[MAX_PATH] = {};
     if (!journal_path(path, MAX_PATH, false)) {
@@ -1010,7 +1021,7 @@ size_t zones_recover_orphaned_windows(void) {
                 continue;
             }
 
-            ShowWindow(hwnd, SW_SHOWNA);
+            show_without_waiting(hwnd, SW_SHOWNA);
             restored++;
         }
     }
@@ -1084,6 +1095,22 @@ static void prune_dead_windows(MonitorZones *mon, size_t zone_idx, bool reveal_o
     }
 }
 
+// The slot of a monitor that comes back. Windows may have numbered the displays differently since, so
+// the name only counts if no slot has the same ID.
+static MonitorZones *find_disconnected_slot(const wchar_t *monitor_id, const wchar_t *device_name) {
+    for (size_t i = 0; i < g_monitor_count && monitor_id[0] != L'\0'; i++) {
+        if (!g_monitors[i].connected && wcscmp(g_monitors[i].monitor_id, monitor_id) == 0) {
+            return &g_monitors[i];
+        }
+    }
+    for (size_t i = 0; i < g_monitor_count; i++) {
+        if (!g_monitors[i].connected && wcscmp(g_monitors[i].device_name, device_name) == 0) {
+            return &g_monitors[i];
+        }
+    }
+    return nullptr;
+}
+
 static BOOL CALLBACK enum_monitors_proc(
     HMONITOR hmon,
     [[maybe_unused]] HDC hdc,
@@ -1117,15 +1144,7 @@ static BOOL CALLBACK enum_monitors_proc(
     wchar_t mon_id[256] = {};
     get_monitor_storage_key(mi.szDevice, mon_id, 256);
 
-    MonitorZones *slot = nullptr;
-    for (size_t i = 0; i < g_monitor_count; i++) {
-        if (!g_monitors[i].connected &&
-            ((mon_id[0] != L'\0' && wcscmp(g_monitors[i].monitor_id, mon_id) == 0) ||
-             wcscmp(g_monitors[i].device_name, mi.szDevice) == 0)) {
-            slot = &g_monitors[i];
-            break;
-        }
-    }
+    MonitorZones *slot = find_disconnected_slot(mon_id, mi.szDevice);
     bool newly_allocated = false;
     if (slot == nullptr) {
         if (g_monitor_count >= MAX_MONITORS) {
@@ -1180,6 +1199,8 @@ static BOOL CALLBACK enum_monitors_proc(
     return TRUE;
 }
 
+constexpr ULONGLONG PARK_SETTLE_MS = 2000; // The show events come within a moment
+
 void zones_refresh_monitors(void) {
     for (size_t i = 0; i < g_monitor_count; i++) {
         g_monitors[i].connected = false;
@@ -1197,7 +1218,8 @@ void zones_refresh_monitors(void) {
             }
             if (occupied) {
                 memcpy(g_monitors[i].parked, g_monitors[i].zones, sizeof(g_monitors[i].parked));
-                g_monitors[i].has_parked = true;
+                g_monitors[i].has_parked  = true;
+                g_monitors[i].parked_tick = GetTickCount64();
             }
             for (size_t z_idx = 0; z_idx < MAX_ZONES_PER_LAYOUT; z_idx++) {
                 ZoneStack *z = &g_monitors[i].zones[z_idx];
@@ -1228,6 +1250,24 @@ static void unpark_window(HWND hwnd) {
             }
         }
     }
+}
+
+// Unplugging a monitor shows the windows of its stacks. They are not new windows.
+static bool was_just_parked(HWND hwnd) {
+    for (size_t m = 0; m < g_monitor_count; m++) {
+        const MonitorZones *mon = &g_monitors[m];
+        if (!mon->has_parked || GetTickCount64() - mon->parked_tick > PARK_SETTLE_MS) {
+            continue;
+        }
+        for (size_t z_idx = 0; z_idx < MAX_ZONES_PER_LAYOUT; z_idx++) {
+            for (size_t i = 0; i < mon->parked[z_idx].count; i++) {
+                if (mon->parked[z_idx].windows[i] == hwnd) {
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
 }
 
 // Refill the stacks of monitors that were unplugged and are connected again
@@ -3232,7 +3272,7 @@ bool zones_on_window_shown(HWND hwnd) {
     if (zones_find_window(hwnd, nullptr, nullptr, nullptr)) {
         return false;
     }
-    if (!zones_is_manageable_window(hwnd)) {
+    if (was_just_parked(hwnd) || !zones_is_manageable_window(hwnd)) {
         return false;
     }
 
@@ -3489,7 +3529,7 @@ static void restore_monitor_windows(MonitorZones *monitors, size_t count) {
             for (size_t i = 0; i < w_limit; i++) {
                 HWND h = z->windows[i];
                 if (h != nullptr && IsWindow(h)) {
-                    ShowWindow(h, SW_SHOWNOACTIVATE);
+                    show_without_waiting(h, SW_SHOWNOACTIVATE);
                 }
             }
         }
@@ -3508,7 +3548,7 @@ void restore_all_windows(void) {
     for (size_t i = 0; i < g_hidden_count; i++) {
         HWND h = (HWND)(uintptr_t)g_hidden[i].hwnd;
         if (IsWindow(h) && !IsWindowVisible(h)) {
-            ShowWindow(h, SW_SHOWNOACTIVATE);
+            show_without_waiting(h, SW_SHOWNOACTIVATE);
         }
     }
     g_hidden_count     = 0;

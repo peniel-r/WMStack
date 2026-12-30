@@ -394,12 +394,14 @@ static LRESULT CALLBACK tray_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM
             break;
 
         case WM_REFRESH_MONITORS:
+            hooks_begin_work();
             if (hooks_sync_virtual_desktop()) {
                 zones_on_display_changed();
                 overlay_hide();
                 overlay_invalidate_cache();
                 overlay_update_selection_border();
             }
+            hooks_end_work();
             return 0;
 
         case WM_WMSTACK_CONFIG_CHANGED:

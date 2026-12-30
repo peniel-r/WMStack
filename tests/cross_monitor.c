@@ -157,6 +157,23 @@ static void test_geometry(void) {
     puts("PASS single-monitor wrap and unsplit-axis no-op");
 }
 
+// Windows can number the displays differently when they come back. The monitor ID says which is which.
+static void test_reconnected_slots(void) {
+    reset_geometry(2);
+    const wchar_t *ids[] = { L"monitor-a", L"monitor-b" }, *names[] = { L"\\\\.\\DISPLAY1", L"\\\\.\\DISPLAY2" };
+    for (size_t i = 0; i < 2; i++) {
+        wcscpy(g_monitors[i].monitor_id, ids[i]);
+        wcscpy(g_monitors[i].device_name, names[i]);
+    }
+    CHECK(find_disconnected_slot(ids[1], names[0]) == &g_monitors[1]);
+    CHECK(find_disconnected_slot(ids[0], names[1]) == &g_monitors[0]);
+    CHECK(find_disconnected_slot(L"", names[1]) == &g_monitors[1]);
+    CHECK(find_disconnected_slot(L"monitor-c", L"\\\\.\\DISPLAY3") == nullptr);
+    g_monitors[1].connected = true;
+    CHECK(find_disconnected_slot(ids[1], names[1]) == nullptr);
+    puts("PASS a reconnected monitor is recognized by its ID before its display number");
+}
+
 static HWND create_test_window(void) {
     HWND hwnd = CreateWindowExW(0, L"STATIC", L"WMStack cross-monitor regression",
         WS_OVERLAPPEDWINDOW, 0, 0, 400, 300, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
@@ -345,6 +362,7 @@ int main(void) {
     zones_initialized = true;
     CHECK(g_monitor_count > 0);
     test_geometry();
+    test_reconnected_slots();
     test_live_stack_cycling();
     test_full_destination();
     test_live_movement();

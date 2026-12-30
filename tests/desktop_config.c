@@ -30,6 +30,8 @@ static void cleanup(void) {
         wchar_t path[MAX_PATH];
         swprintf(path, MAX_PATH, L"%ls\\wmstack\\wmstack.toml", temp_appdata);
         DeleteFileW(path);
+        swprintf(path, MAX_PATH, L"%ls\\wmstack\\shortcut-conflicts.txt", temp_appdata);
+        DeleteFileW(path);
         swprintf(path, MAX_PATH, L"%ls\\wmstack", temp_appdata);
         RemoveDirectoryW(path);
         RemoveDirectoryW(temp_appdata);
@@ -159,6 +161,26 @@ static void test_append_layout(void) {
     puts("PASS a saved layout is added without touching the rest of the file");
 }
 
+static void test_conflicts_are_reported_once(void) {
+    WMStackConfig cfg = {};
+    config_set_defaults(&cfg);
+    bool found[ACTION_COUNT] = { [ACTION_SNAP_ZONE_1] = true, [ACTION_CYCLE_NEXT] = true };
+    CHECK(config_keep_new_conflicts(&cfg, found) && found[ACTION_SNAP_ZONE_1] && found[ACTION_CYCLE_NEXT]);
+    CHECK(!config_keep_new_conflicts(&cfg, found)); // The next start
+    CHECK(!found[ACTION_SNAP_ZONE_1] && !found[ACTION_CYCLE_NEXT]);
+
+    memset(found, 0, sizeof(found));
+    CHECK(!config_keep_new_conflicts(&cfg, found));
+    found[ACTION_CYCLE_NEXT] = found[ACTION_QUIT] = true; // One known, one new
+    CHECK(config_keep_new_conflicts(&cfg, found) && !found[ACTION_CYCLE_NEXT] && found[ACTION_QUIT]);
+
+    found[ACTION_QUIT] = true;
+    cfg.keybindings[ACTION_QUIT].vk = VK_F9; // Other keys, so a new conflict
+    CHECK(config_keep_new_conflicts(&cfg, found) && found[ACTION_QUIT]);
+    CHECK(!config_keep_new_conflicts(&cfg, found));
+    puts("PASS a shortcut conflict is reported once, and again only for other keys");
+}
+
 int main(void) {
     CHECK(atexit(cleanup) == 0);
     isolate_config();
@@ -199,6 +221,7 @@ int main(void) {
     CHECK(fresh.keybindings[ACTION_SWAP_LEFT].vk == 'J' && fresh.diagnostic_count == 0);
     test_diagnostics();
     test_shortcut_conflicts();
+    test_conflicts_are_reported_once();
     test_append_layout();
     puts("PASS all real desktop configuration regressions");
     return 0;

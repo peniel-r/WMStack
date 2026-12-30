@@ -56,6 +56,18 @@ static size_t            g_pending_show_count             = 0;
 static UINT_PTR          g_pending_timer_id               = 0;
 static UINT_PTR          g_minimize_timer_id              = 0;
 
+// Waiting for another app or for the desktop service lets window events in. One that is handled halfway
+// through placing a window would change the same stack, so it waits until that is done.
+typedef struct {
+    DWORD event;
+    HWND  hwnd;
+} DeferredEvent;
+
+constexpr size_t     MAX_DEFERRED             = 128;
+static DeferredEvent g_deferred[MAX_DEFERRED] = {};
+static size_t        g_deferred_count         = 0;
+static int           g_busy                   = 0;
+
 static bool g_override_win_snap = true;
 static UINT g_drag_modifier_vk  = VK_SHIFT;
 static bool g_swallowed_vk[256] = {};
@@ -73,6 +85,17 @@ static unsigned g_drag_edges = 0;     // Edges the user has moved while resizing
 static bool     g_drag_tiled = false; // In a zone when the drag began
 static bool     g_drag_sizes_zone = false;
 
+// The user's own setting. WMStack only ever changes the running session, never the registry.
+static BOOL stored_desktop_flag(const wchar_t *name) {
+    wchar_t value[8] = {};
+    DWORD   size     = sizeof(value);
+    if (RegGetValueW(HKEY_CURRENT_USER, L"Control Panel\\Desktop", name, RRF_RT_REG_SZ, nullptr, value, &size) !=
+        ERROR_SUCCESS) {
+        return TRUE; // The Windows default
+    }
+    return value[0] != L'0';
+}
+
 void hooks_disable_windows_snap(void) {
     if (InterlockedCompareExchange(&g_saved_snap.active, 1, 0) != 0) {
         return;
@@ -85,6 +108,13 @@ void hooks_disable_windows_snap(void) {
     SystemParametersInfoW(SPI_GETWINARRANGING, 0, &g_saved_snap.arranging, 0);
     SystemParametersInfoW(SPI_GETDOCKMOVING,   0, &g_saved_snap.dock_moving, 0);
     SystemParametersInfoW(SPI_GETSNAPSIZING,   0, &g_saved_snap.snap_sizing, 0);
+
+    // All off is what a WMStack that was killed leaves behind. Saving that would keep Snap off for good.
+    if (!g_saved_snap.arranging && !g_saved_snap.dock_moving && !g_saved_snap.snap_sizing) {
+        g_saved_snap.arranging   = stored_desktop_flag(L"WindowArrangementActive");
+        g_saved_snap.dock_moving = stored_desktop_flag(L"DockMoving");
+        g_saved_snap.snap_sizing = stored_desktop_flag(L"SnapSizing");
+    }
 
     // fWinIni = 0 modifies live kernel session state without writing permanent registry dirt
     SystemParametersInfoW(SPI_SETWINARRANGING, FALSE, nullptr, 0);
@@ -157,6 +187,20 @@ bool hooks_set_focus_follows_mouse(bool enable, UINT delay_ms) {
         if (!SystemParametersInfoW(SPI_GETACTIVEWINDOWTRACKING, 0, &g_saved_tracking.tracking, 0) ||
             !SystemParametersInfoW(SPI_GETACTIVEWNDTRKTIMEOUT,  0, &g_saved_tracking.delay_ms, 0)) {
             return false;
+        }
+        // On now but off in the user's settings: left behind by a WMStack that was killed
+        BYTE  mask[8] = {};
+        DWORD size    = sizeof(mask);
+        if (g_saved_tracking.tracking &&
+            RegGetValueW(HKEY_CURRENT_USER, L"Control Panel\\Desktop", L"UserPreferencesMask", RRF_RT_REG_BINARY,
+                         nullptr, mask, &size) == ERROR_SUCCESS &&
+            size > 0 && (mask[0] & 1) == 0) {
+            DWORD stored = 0;
+            size         = sizeof(stored);
+            RegGetValueW(HKEY_CURRENT_USER, L"Control Panel\\Desktop", L"ActiveWndTrkTimeout", RRF_RT_REG_DWORD,
+                         nullptr, &stored, &size);
+            g_saved_tracking.tracking = FALSE;
+            g_saved_tracking.delay_ms = stored;
         }
         InterlockedExchange(&g_saved_tracking.active, 1);
     }
@@ -387,7 +431,12 @@ static VOID CALLBACK pending_show_timer_proc(
     [[maybe_unused]] UINT_PTR timer_id,
     [[maybe_unused]] DWORD tick_ms
 ) {
+    if (g_busy > 0) {
+        return; // The timer keeps running
+    }
+    hooks_begin_work();
     if (!hooks_sync_virtual_desktop()) {
+        hooks_end_work();
         return;
     }
 
@@ -421,6 +470,7 @@ static VOID CALLBACK pending_show_timer_proc(
         KillTimer(nullptr, g_pending_timer_id);
         g_pending_timer_id = 0;
     }
+    hooks_end_work();
 }
 
 static void stop_minimize_timer(void) {
@@ -436,17 +486,27 @@ static VOID CALLBACK minimize_timer_proc(
     [[maybe_unused]] UINT_PTR timer_id,
     [[maybe_unused]] DWORD tick_ms
 ) {
+    if (g_busy > 0) {
+        return; // The timer keeps running
+    }
     stop_minimize_timer();
+    hooks_begin_work();
     if (hooks_sync_virtual_desktop() && zones_process_minimized()) {
         overlay_update_selection_border();
     }
+    hooks_end_work();
 }
 
 static void enqueue_pending_show(HWND hwnd) {
-    if (hwnd == nullptr || zones_find_window(hwnd, nullptr, nullptr, nullptr)) {
+    // Only skip what is never tiled. Whether the window can be managed is asked when it is due: right
+    // after it appears, Windows does not know yet which virtual desktop it is on.
+    if (hwnd == nullptr || GetAncestor(hwnd, GA_ROOT) != hwnd || !IsWindowVisible(hwnd)) {
         return;
     }
-    if (!zones_is_manageable_window(hwnd)) {
+    LONG_PTR exstyle = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+    if ((exstyle & WS_EX_NOACTIVATE) != 0 ||
+        ((exstyle & WS_EX_TOOLWINDOW) != 0 && (exstyle & WS_EX_APPWINDOW) == 0) ||
+        zones_find_window(hwnd, nullptr, nullptr, nullptr)) {
         return;
     }
 
@@ -691,24 +751,7 @@ static void watch_focused_window(HWND hwnd) {
     }
 }
 
-static VOID CALLBACK win_event_proc(
-    [[maybe_unused]] HWINEVENTHOOK hook,
-    DWORD event,
-    HWND hwnd,
-    LONG id_object,
-    LONG id_child,
-    [[maybe_unused]] DWORD event_thread,
-    [[maybe_unused]] DWORD event_time_ms
-) {
-    if (hwnd == nullptr || id_object != OBJID_WINDOW || id_child != CHILDID_SELF) {
-        return;
-    }
-
-    // Most hide events are tooltips and menus; skip them before the desktop query
-    if ((event == EVENT_OBJECT_HIDE || event == EVENT_SYSTEM_MINIMIZESTART) && !zones_tracks_window(hwnd)) {
-        return;
-    }
-
+static void handle_window_event(DWORD event, HWND hwnd) {
     bool ready = hooks_sync_virtual_desktop();
     switch (event) {
         case EVENT_OBJECT_HIDE:
@@ -787,6 +830,10 @@ static VOID CALLBACK win_event_proc(
             if (!ready) {
                 break;
             }
+            HWND now = GetForegroundWindow();
+            if (now != nullptr && now != hwnd) {
+                break; // Out of date: the focus has moved on, and that has its own event
+            }
             HWND root = GetAncestor(hwnd, GA_ROOT);
             if (root != nullptr) {
                 hwnd = root;
@@ -799,6 +846,47 @@ static VOID CALLBACK win_event_proc(
         default:
             break;
     }
+}
+
+void hooks_begin_work(void) {
+    g_busy++;
+}
+
+void hooks_end_work(void) {
+    // Still busy meanwhile, so what these lead to is added to the end of the list
+    for (size_t i = 0; g_busy == 1 && i < g_deferred_count; i++) {
+        handle_window_event(g_deferred[i].event, g_deferred[i].hwnd);
+    }
+    if (--g_busy == 0) {
+        g_deferred_count = 0;
+    }
+}
+
+static VOID CALLBACK win_event_proc(
+    [[maybe_unused]] HWINEVENTHOOK hook,
+    DWORD event,
+    HWND hwnd,
+    LONG id_object,
+    LONG id_child,
+    [[maybe_unused]] DWORD event_thread,
+    [[maybe_unused]] DWORD event_time_ms
+) {
+    if (hwnd == nullptr || id_object != OBJID_WINDOW || id_child != CHILDID_SELF) {
+        return;
+    }
+
+    // Most hide events are tooltips and menus; skip them before the desktop query
+    if ((event == EVENT_OBJECT_HIDE || event == EVENT_SYSTEM_MINIMIZESTART) && !zones_tracks_window(hwnd)) {
+        return;
+    }
+
+    if (g_busy > 0 && g_deferred_count < MAX_DEFERRED) {
+        g_deferred[g_deferred_count++] = (DeferredEvent){ event, hwnd };
+        return;
+    }
+    hooks_begin_work();
+    handle_window_event(event, hwnd);
+    hooks_end_work();
 }
 
 bool hooks_init(bool override_windows_snap, UINT drag_modifier_vk) {

@@ -36,4 +36,8 @@ void hooks_repeat_done(void);
 bool hooks_sync_virtual_desktop(void);
 void hooks_cancel_drag(void);
 
+// Around anything that places windows: window events that arrive in between are handled at the end
+void hooks_begin_work(void);
+void hooks_end_work(void);
+
 #endif // WMSTACK_HOOKS_H

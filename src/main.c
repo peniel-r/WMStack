@@ -86,18 +86,10 @@ static bool is_reserved_win_arrow(KeyChord kc) {
 
 // Register non-conflicting fallback hotkeys from TOML so keybindings like quit/layout
 // continue working even when an elevated (UAC Admin) window has foreground focus.
-// Writes a comma-separated list of unexpected failures to `failed` (empty if none).
-static void register_fallback_hotkeys(const WMStackConfig *cfg, wchar_t *failed, size_t failed_cap) {
+// Marks the unexpected failures in `failed`.
+static void register_fallback_hotkeys(const WMStackConfig *cfg, bool failed[static ACTION_COUNT]) {
     unregister_all_hotkeys();
-    if (failed != nullptr && failed_cap > 0) {
-        failed[0] = L'\0';
-    }
-    if (cfg == nullptr) {
-        return;
-    }
-
-    size_t used      = 0;
-    bool   list_full = false;
+    memset(failed, 0, ACTION_COUNT * sizeof(failed[0]));
     for (int i = 1; i < (int)ACTION_COUNT; i++) {
         KeyChord kc = cfg->keybindings[i];
         if (!kc.bound || kc.vk == 0) {
@@ -107,36 +99,37 @@ static void register_fallback_hotkeys(const WMStackConfig *cfg, wchar_t *failed,
             continue;
         }
         DWORD err = GetLastError();
-
-        const char *name = config_action_name((HotkeyAction)i);
         wchar_t line[128] = {};
         swprintf(line, 128, L"WMStack: fallback hotkey for %hs not registered (error %lu)\n",
-                 name, err);
+                 config_action_name((HotkeyAction)i), err);
         OutputDebugStringW(line);
-
-        if (failed == nullptr || list_full || is_reserved_win_arrow(kc)) {
-            continue;
-        }
-        int n = swprintf(failed + used, failed_cap - used, L"%ls%hs", used > 0 ? L", " : L"", name);
-        if (n < 0) {
-            failed[used] = L'\0'; // List full; keep what fits but keep registering
-            list_full    = true;
-            continue;
-        }
-        used += (size_t)n;
+        failed[i] = !is_reserved_win_arrow(kc);
     }
 }
 
-static void notify_hotkey_failures(const wchar_t *failed) {
-    if (failed == nullptr || failed[0] == L'\0') {
-        return;
+// Each conflict is reported once, not on every start. Returns false if there is nothing new.
+static bool notify_hotkey_failures(const WMStackConfig *cfg, bool failed[static ACTION_COUNT]) {
+    if (!config_keep_new_conflicts(cfg, failed)) {
+        return false;
     }
     wchar_t msg[256] = {};
-    swprintf(msg, 256,
-             L"In use by Windows or another app: %ls. "
-             L"These still work, except while an administrator window is focused.",
-             failed);
-    tray_notify(L"WMStack: some shortcuts are limited", msg, true);
+    size_t  used     = (size_t)swprintf(msg, 256, L"Your shortcuts work, except while an administrator window is "
+                                                  L"focused. Also used by Windows or another app: ");
+    const wchar_t *separator = L"";
+    for (int i = 1; i < (int)ACTION_COUNT; i++) {
+        if (!failed[i]) {
+            continue;
+        }
+        int n = swprintf(msg + used, 252 - used, L"%ls%hs", separator, config_action_name((HotkeyAction)i));
+        if (n < 0) {
+            wcscpy(msg + used, L"\u2026"); // The rest does not fit
+            break;
+        }
+        used     += (size_t)n;
+        separator = L", ";
+    }
+    tray_notify(L"WMStack: some shortcuts are shared", msg, false);
+    return true;
 }
 
 // Settings that were ignored, so a typo does not go unnoticed. Returns false if there are none.
@@ -371,17 +364,15 @@ static void reload_config_live_ex(bool from_watcher) {
     hooks_set_drag_modifier(next_cfg.drag_modifier_vk);
     hooks_set_override_windows_snap(g_cli_keep_win_snap ? false : next_cfg.override_windows_snap);
     hooks_set_focus_follows_mouse(next_cfg.focus_follows_mouse, next_cfg.focus_follows_mouse_delay_ms);
-    wchar_t failed[160] = {};
-    register_fallback_hotkeys(&next_cfg, failed, 160);
+    bool failed[ACTION_COUNT] = {};
+    register_fallback_hotkeys(&next_cfg, failed);
     overlay_invalidate_cache();
     overlay_reveal_selection_border();
 
     if (notify_config_problems(&next_cfg)) {
         return;
     }
-    if (failed[0] != L'\0') {
-        notify_hotkey_failures(failed);
-    } else if (!from_watcher) { // Saving the file is routine; the change itself is the feedback
+    if (!notify_hotkey_failures(&next_cfg, failed) && !from_watcher) { // Saving the file is routine; the change itself is the feedback
         tray_notify(L"WMStack", L"Configuration reloaded from wmstack.toml.", false);
     }
 }
@@ -777,8 +768,8 @@ int main(int argc, char *argv[]) {
 
     ipc_init(g_main_thread_id);
 
-    wchar_t hotkey_failures[160] = {};
-    register_fallback_hotkeys(&cfg, hotkey_failures, 160);
+    bool hotkey_failures[ACTION_COUNT] = {};
+    register_fallback_hotkeys(&cfg, hotkey_failures);
 
     // Ensure selection border is shown on the active monitor's selected zone
     if (hooks_sync_virtual_desktop() && !zones_get_selected_zone(nullptr, nullptr, nullptr)) {
@@ -800,18 +791,22 @@ int main(int argc, char *argv[]) {
                  recovered, recovered == 1 ? L"" : L"s");
         tray_notify(L"WMStack", msg, false);
     } else {
-        notify_hotkey_failures(hotkey_failures);
+        notify_hotkey_failures(&cfg, hotkey_failures);
     }
 
     MSG msg = {};
     while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
         if (msg.message == WM_HOTKEY || msg.message == WM_WMSTACK_HOTKEY) {
+            hooks_begin_work();
             handle_hotkey(msg.wParam);
+            hooks_end_work();
             if (msg.message == WM_WMSTACK_HOTKEY && msg.lParam != 0) {
                 hooks_repeat_done();
             }
         } else if (msg.message == WM_WMSTACK_IPC) {
+            hooks_begin_work();
             ipc_dispatch_request((IpcRequest *)msg.wParam, reload_config_live);
+            hooks_end_work();
         } else {
             TranslateMessage(&msg);
             DispatchMessageW(&msg);

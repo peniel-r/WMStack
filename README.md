@@ -321,7 +321,7 @@ quit         = "Win+Alt+Q"
 
 If you give an action the default shortcut of another one, that other action loses it.
 
-If a shortcut can't be registered as a backup hotkey because Windows or another app already uses it, WMStack shows a notification listing it. The shortcut still works, except while an administrator window is focused.
+If a shortcut can't be registered as a backup hotkey because Windows or another app already uses it, WMStack shows a notification listing it, once per shortcut. The shortcut still works, except while an administrator window is focused. To see the notification again, delete `%APPDATA%\wmstack\shortcut-conflicts.txt`.
 </details>
 
 <details>
@@ -400,6 +400,8 @@ zig build test-desktops   # config parsing, virtual desktops, moving between mon
 zig build test-features   # zone resizing and IPC
 zig build test-events     # minimizing, hiding, maximizing and dragging another program's windows
 zig build test-border     # selection border
+zig build test-recovery   # kills and crashes the real wmstack.exe; its windows must come back
+zig build test-displays   # moves windows between monitors and turns one off for a few seconds
 ```
 
 Most tests open real windows and need the keyboard focus. Quit WMStack first, run them one at a time and leave the mouse and keyboard alone meanwhile. Checks that need a second monitor are skipped if there is only one.
@@ -452,6 +454,12 @@ By default WMStack hides the windows of a stack that are not active. Set `[gener
 <summary><b>A window jumps back when I drag it.</b></summary>
 
 Tiled windows return to their zone unless you hold <kbd>Shift</kbd> (`drag_modifier`) to drop them into another one. Set `[general] drag_without_modifier = "float"` to leave them where you drop them, or press <kbd>Win</kbd>+<kbd>Alt</kbd>+<kbd>F</kbd> to float a single window.
+</details>
+
+<details>
+<summary><b>A window ends up somewhere else after I drop it, or opens on the wrong monitor.</b></summary>
+
+PowerToys FancyZones also reacts to <kbd>Shift</kbd>+drag, and can move new windows to their last zone. Turn FancyZones off, or give WMStack another key with `[general] drag_modifier = "ctrl"` and turn off **Move newly created windows to their last known zone** in FancyZones.
 </details>
 
 <details>

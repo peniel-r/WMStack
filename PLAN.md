@@ -207,7 +207,7 @@ Set `virtual_desktops = false` for the shared-state behavior. Reloading a change
 
 These have not been tested by hand in the running app:
 
-- [ ] **Recovering hidden windows:** put two windows in one zone, end `wmstack.exe` in Task Manager, start it again. The hidden window should reappear with a "Showed 1 window…" notification, and `%APPDATA%\wmstack\hidden-windows.bin` should be gone.
+- [ ] **Recovery notification:** after WMStack was ended in Task Manager, the next start should say "Showed 1 window…". That the windows come back is tested (see below).
 - [ ] **Start menu shortcut:** run `build.ps1 -Install`. A **WMStack** entry should appear in the Start menu, and `-NoShortcut` should skip it.
 - [ ] **Hotkey failure notification:** bind a shortcut that another app has already registered and check that the notification names it.
 - [ ] **Work-area refresh:** move or resize the taskbar, then drag a window with <kbd>Shift</kbd>. The zone overlay should match the new work area.
@@ -215,6 +215,11 @@ These have not been tested by hand in the running app:
 - [ ] **Edge and plain drags:** drag edges and title bars of everyday apps, including ones with a minimum size.
 - [ ] **`stacked_windows = "behind"`:** switch to a stacked window with Alt+Tab and from the taskbar.
 - [ ] **Pickers, tabs, tray and editor:** use them with the mouse and with the keyboard.
-- [ ] **Several monitors:** drag, swap and edit layouts with monitors that use different scaling, and unplug one.
 - [ ] **Administrator windows:** they should stay untiled, and the backup hotkeys should work while one has focus.
-- [ ] **Windows 10.**
+
+Tested automatically, with the real `wmstack.exe` on Windows 11:
+
+- **Recovery** (`zig build test-recovery`): ended in Task Manager, crashed, and with an app that does not respond. Windows and Windows Snap come back.
+- **Several monitors** (`zig build test-displays`): new windows, swapping, dragging, the layout editor and turning a monitor off and on, with monitors at 100% and 200%.
+
+Not planned for now: testing on Windows 10, and CI. Releases are built and published locally with `build.ps1 -Release`.

@@ -184,6 +184,36 @@ pub fn build(b: *std.Build) !void {
         b.step(feature_test.step, feature_test.description).dependOn(&feat_run.step);
     }
 
+    // Drives the real wmstack.exe, so it must not be running already
+    const live_test = b.addExecutable(.{
+        .name = "live_app",
+        .root_module = b.createModule(.{
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+            .sanitize_c = if (sanitize) .full else .off,
+        }),
+    });
+    live_test.subsystem = .console;
+    live_test.root_module.addCSourceFiles(.{
+        .files = &.{ "tests/live_app.c", "src/ipc_client.c" },
+        .flags = &.{ "-std=gnu23", "-Wall", "-Wextra" },
+    });
+    for ([_][]const u8{ "user32", "gdi32", "dwmapi", "shcore" }) |name| {
+        live_test.root_module.linkSystemLibrary(name, .{});
+    }
+    compile_step.dependOn(&live_test.step);
+    for ([_][2][]const u8{
+        .{ "recovery", "Kill and crash the real wmstack.exe and check that its windows come back" },
+        .{ "displays", "Move windows between monitors and turn one off for a few seconds" },
+    }) |live| {
+        const live_run = b.addRunArtifact(live_test);
+        live_run.addArtifactArg(exe);
+        live_run.addArg(live[0]);
+        live_run.has_side_effects = true;
+        b.step(b.fmt("test-{s}", .{live[0]}), live[1]).dependOn(&live_run.step);
+    }
+
     const run = b.addRunArtifact(exe);
     run.step.dependOn(b.getInstallStep());
     run.addPassthruArgs();

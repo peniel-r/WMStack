@@ -941,6 +941,51 @@ const char *config_action_name(HotkeyAction action) {
     return "unknown";
 }
 
+bool config_keep_new_conflicts(const WMStackConfig *cfg, bool conflicts[static ACTION_COUNT]) {
+    wchar_t appdata[MAX_PATH] = {}, path[MAX_PATH] = {};
+    DWORD   len  = GetEnvironmentVariableW(L"APPDATA", appdata, MAX_PATH);
+    HANDLE  file = INVALID_HANDLE_VALUE;
+    if (len > 0 && len < MAX_PATH && swprintf(path, MAX_PATH, L"%ls\\wmstack", appdata) > 0) {
+        CreateDirectoryW(path, nullptr); // Fails harmlessly if it already exists
+        if (swprintf(path, MAX_PATH, L"%ls\\wmstack\\shortcut-conflicts.txt", appdata) > 0) {
+            file = CreateFileW(path, GENERIC_READ | FILE_APPEND_DATA, FILE_SHARE_READ, nullptr, OPEN_ALWAYS,
+                               FILE_ATTRIBUTE_NORMAL, nullptr);
+        }
+    }
+
+    // One line per shortcut, starting with a line break so that whole lines can be compared
+    static char known[16384];
+    DWORD size = 0;
+    if (file == INVALID_HANDLE_VALUE || !ReadFile(file, known, sizeof(known) - 1, &size, nullptr)) {
+        size = 0;
+    }
+    known[size] = '\0';
+
+    bool any = false;
+    for (int i = 1; i < (int)ACTION_COUNT; i++) {
+        if (!conflicts[i]) {
+            continue;
+        }
+        // With the keys, because another shortcut for the same action is news again
+        char line[96] = {};
+        int  n = snprintf(line, sizeof(line), "\n%s %X+%X;", config_action_name((HotkeyAction)i),
+                          cfg->keybindings[i].modifiers, cfg->keybindings[i].vk);
+        if (strstr(known, line) != nullptr) {
+            conflicts[i] = false;
+            continue;
+        }
+        any = true;
+        DWORD written = 0;
+        if (file != INVALID_HANDLE_VALUE) {
+            WriteFile(file, line, (DWORD)n, &written, nullptr);
+        }
+    }
+    if (file != INVALID_HANDLE_VALUE) {
+        CloseHandle(file);
+    }
+    return any;
+}
+
 // Diagnostics: a typo would otherwise be ignored without a word
 static void add_diagnostic(WMStackConfig *cfg, int line, const char *fmt, ...) {
     constexpr size_t MAX_SHOWN = 3;

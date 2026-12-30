@@ -61,6 +61,7 @@ typedef struct {
     bool      needs_relayout; // Work area changed since the windows were last placed
     bool      has_parked;     // Stacks held while the monitor is unplugged
     ZoneStack parked[MAX_ZONES_PER_LAYOUT];
+    ULONGLONG parked_tick;    // When it was unplugged
 } MonitorZones;
 
 void zones_init(void);

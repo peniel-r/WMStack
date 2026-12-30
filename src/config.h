@@ -206,6 +206,10 @@ typedef struct {
 void config_set_defaults(WMStackConfig *cfg);
 bool config_parse_keychord(const char *str, KeyChord *out_chord);
 const char *config_action_name(HotkeyAction action); // TOML key, e.g. "cycle_layout"
+
+// Keeps only the conflicts the user has not been told about yet and remembers them in
+// %APPDATA%\wmstack\shortcut-conflicts.txt. Returns whether any are left.
+bool config_keep_new_conflicts(const WMStackConfig *cfg, bool conflicts[static ACTION_COUNT]);
 bool config_load(const wchar_t *explicit_path, WMStackConfig *out_cfg, char *err_buf, size_t err_cap);
 
 // Adds a [[layouts]] entry to the end of the config file under a new name, which is stored in

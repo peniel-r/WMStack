@@ -1,0 +1,710 @@
+// End-to-end checks of the real wmstack.exe: recovery after it is killed or crashes, and monitors
+// with different scaling, including one that is unplugged.
+//
+//   live_app <wmstack.exe> recovery
+//   live_app <wmstack.exe> displays     Turns one monitor off for a few seconds and moves the mouse
+//
+// WMStack runs with its own config and %APPDATA% and only tiles the windows of this test.
+#include "../src/ipc.h"
+
+#include <dwmapi.h>
+#include <math.h>
+#include <shellscalingapi.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static const wchar_t *OWNER_CLASS = L"WMStackLiveTestOwner";
+constexpr UINT  WM_TEST_HANG = WM_APP + 1; // wparam: milliseconds without answering messages
+constexpr DWORD HANG_MS      = 9000;
+constexpr size_t MAX_OWNERS  = 8;
+
+static const char *TEST_CONFIG =
+    "[general]\n"
+    "default_layout = \"split_50_50\"\n"
+    "auto_arrange = false\n" // Never touch the user's own windows
+    "auto_tile_new = false\n"
+    "remember_layouts = false\n"
+    "animations = false\n"
+    "drag_modifier = \"ctrl\"\n" // PowerToys FancyZones reacts to Shift by default
+    "[spacing]\n"
+    "zone_gap_px = 0\n"
+    "[selection_border]\n"
+    "enabled = false\n"
+    "[[rules]]\n"
+    "class = \"WMStackLiveTestOwner\"\n"
+    "zone = 1\n";
+
+typedef struct {
+    BOOL  arranging, dock_moving, snap_sizing;
+} Snap;
+
+typedef struct {
+    HANDLE process;
+    size_t count;
+    HWND   hwnd[4];
+} Owner;
+
+static wchar_t g_app_path[MAX_PATH];
+static wchar_t g_dir[MAX_PATH], g_config[MAX_PATH], g_journal[MAX_PATH];
+static HANDLE  g_app;
+static Owner   g_owners[MAX_OWNERS];
+static size_t  g_owner_count;
+static Snap    g_snap;
+static bool    g_snap_saved, g_mouse_down, g_modifier_down;
+static int     g_failures;
+
+static DISPLAYCONFIG_PATH_INFO g_paths[16];
+static DISPLAYCONFIG_MODE_INFO g_modes[32];
+static UINT32 g_path_count, g_mode_count;
+static bool   g_detached;
+
+#define REQUIRE(expr) do { \
+    if (!(expr)) { \
+        fprintf(stderr, "ABORT line %d: %s (Win32 %lu)\n", __LINE__, #expr, GetLastError()); \
+        exit(1); \
+    } \
+} while (0)
+
+static bool report(bool ok, const char *what) {
+    printf("%s %s\n", ok ? "PASS" : "FAIL", what);
+    fflush(stdout);
+    g_failures += !ok;
+    return ok;
+}
+
+static void settle(DWORD ms) {
+    for (ULONGLONG end = GetTickCount64() + ms; GetTickCount64() < end;) {
+        MSG msg = {};
+        while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+            DispatchMessageW(&msg);
+        }
+        Sleep(10);
+    }
+}
+
+#define WAIT_MS(expr, ms) ({ \
+    ULONGLONG end_ = GetTickCount64() + (ms); \
+    bool ok_ = false; \
+    while (!(ok_ = (expr)) && GetTickCount64() < end_) settle(20); \
+    ok_; \
+})
+#define WAIT(expr) WAIT_MS(expr, 5000)
+
+// ---------------------------------------------------------------- Windows of another program
+
+static LRESULT CALLBACK owner_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
+    if (msg == WM_TEST_HANG) {
+        Sleep((DWORD)wparam);
+        return 0;
+    }
+    if (msg == WM_DPICHANGED) { // As Windows asks of every per-monitor DPI aware app
+        const RECT *rc = (const RECT *)lparam;
+        SetWindowPos(hwnd, nullptr, rc->left, rc->top, rc->right - rc->left, rc->bottom - rc->top,
+                     SWP_NOZORDER | SWP_NOACTIVATE);
+        return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wparam, lparam);
+}
+
+static void owner_title(wchar_t *out, size_t cap, const char *name, size_t i) {
+    swprintf(out, cap, L"wmstack-live-%hs-%zu", name, i);
+}
+
+static int owner_main(char *argv[]) {
+    WNDCLASSW wc = { .lpfnWndProc = owner_proc, .hInstance = GetModuleHandleW(nullptr),
+                     .hbrBackground = (HBRUSH)(COLOR_WINDOW + 1), .lpszClassName = OWNER_CLASS };
+    RegisterClassW(&wc);
+    int count = atoi(argv[3]), x = atoi(argv[4]), y = atoi(argv[5]);
+    for (int i = 0; i < count; i++) {
+        wchar_t title[64] = {};
+        owner_title(title, 64, argv[2], (size_t)i);
+        CreateWindowExW(0, OWNER_CLASS, title, WS_OVERLAPPEDWINDOW | WS_VISIBLE, x + 40 * i, y + 40 * i, 500, 350,
+                        nullptr, nullptr, wc.hInstance, nullptr);
+    }
+    UINT_PTR expiry = SetTimer(nullptr, 0, 120000, nullptr); // Never outlive a crashed test for long
+    MSG msg = {};
+    while (GetMessageW(&msg, nullptr, 0, 0) > 0 &&
+           !(msg.message == WM_TIMER && msg.hwnd == nullptr && msg.wParam == expiry)) {
+        DispatchMessageW(&msg);
+    }
+    return 0;
+}
+
+static HANDLE launch(wchar_t *cmd) {
+    STARTUPINFOW si = { .cb = sizeof(si) };
+    PROCESS_INFORMATION pi = {};
+    REQUIRE(CreateProcessW(nullptr, cmd, nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi));
+    CloseHandle(pi.hThread);
+    return pi.hProcess;
+}
+
+static Owner *start_owner(const char *name, size_t count, int x, int y) {
+    REQUIRE(g_owner_count < MAX_OWNERS && count <= 4);
+    wchar_t self[MAX_PATH] = {}, cmd[MAX_PATH + 80] = {};
+    REQUIRE(GetModuleFileNameW(nullptr, self, MAX_PATH) > 0);
+    swprintf(cmd, MAX_PATH + 80, L"\"%ls\" owner %hs %zu %d %d", self, name, count, x, y);
+    Owner *owner   = &g_owners[g_owner_count++];
+    owner->process = launch(cmd);
+    owner->count   = count;
+    for (size_t i = 0; i < count; i++) {
+        wchar_t title[64] = {};
+        owner_title(title, 64, name, i);
+        REQUIRE(WAIT((owner->hwnd[i] = FindWindowW(OWNER_CLASS, title)) != nullptr));
+    }
+    return owner;
+}
+
+static void stop_owners(void) {
+    for (size_t i = 0; i < g_owner_count; i++) {
+        TerminateProcess(g_owners[i].process, 0);
+        WaitForSingleObject(g_owners[i].process, 2000);
+        CloseHandle(g_owners[i].process);
+    }
+    g_owner_count = 0;
+}
+
+static size_t visible(const Owner *owner) {
+    size_t n = 0;
+    for (size_t i = 0; i < owner->count; i++) {
+        n += IsWindowVisible(owner->hwnd[i]) != 0;
+    }
+    return n;
+}
+
+// ---------------------------------------------------------------- WMStack
+
+static bool wmstack_running(void) {
+    HANDLE mutex = OpenMutexW(SYNCHRONIZE, FALSE, L"Local\\WMStackSingleInstanceMutex");
+    if (mutex != nullptr) {
+        CloseHandle(mutex);
+    }
+    return mutex != nullptr;
+}
+
+static bool send(const char *cmd, const char *arg, char *reply, size_t cap) {
+    wchar_t name[64] = {};
+    ipc_get_pipe_name(name, 64);
+    char   payload[512] = {};
+    size_t pos = (size_t)snprintf(payload, sizeof(payload), "{\"cmd\":\"%s\",\"arg\":", cmd);
+    pos = ipc_json_append_escaped(payload, sizeof(payload), pos, arg);
+    snprintf(payload + pos, sizeof(payload) - pos, "}\n");
+
+    AllowSetForegroundWindow(ASFW_ANY);
+    HANDLE pipe = CreateFileW(name, GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (pipe == INVALID_HANDLE_VALUE) {
+        return false;
+    }
+    DWORD  done  = 0;
+    size_t total = 0;
+    bool   ok    = WriteFile(pipe, payload, (DWORD)strlen(payload), &done, nullptr) != 0;
+    while (ok && total + 1 < cap && memchr(reply, '\n', total) == nullptr &&
+           ReadFile(pipe, reply + total, (DWORD)(cap - 1 - total), &done, nullptr) && done > 0) {
+        total += done;
+    }
+    reply[total] = '\0';
+    CloseHandle(pipe);
+    return total > 0;
+}
+
+static bool command(const char *cmd, const char *arg) {
+    char reply[8192] = {};
+    return send(cmd, arg, reply, sizeof(reply)) && strstr(reply, "\"ok\":true") != nullptr;
+}
+
+static bool answers(void) {
+    char reply[8192] = {};
+    return send("query", "", reply, sizeof(reply)) && strstr(reply, "\"monitors\"") != nullptr;
+}
+
+// Zones on `device`, or 0 if WMStack does not list it
+static size_t zone_count(const char *device) {
+    char reply[8192] = {}, key[128] = {};
+    ipc_json_append_escaped(key, sizeof(key), 0, device);
+    if (!send("query", "", reply, sizeof(reply))) {
+        return 0;
+    }
+    const char *p = strstr(reply, key);
+    const char *next = p != nullptr ? strstr(p + 1, "{\"device\"") : nullptr;
+    size_t n = 0;
+    while (p != nullptr && (p = strstr(p, "{\"count\"")) != nullptr && (next == nullptr || p < next)) {
+        n++;
+        p++;
+    }
+    return n;
+}
+
+static void start_app(void) {
+    wchar_t cmd[2 * MAX_PATH + 32] = {};
+    swprintf(cmd, 2 * MAX_PATH + 32, L"\"%ls\" --config \"%ls\"", g_app_path, g_config);
+    g_app = launch(cmd);
+}
+
+static bool app_exited(DWORD ms) {
+    if (WaitForSingleObject(g_app, ms) != WAIT_OBJECT_0) {
+        return false;
+    }
+    CloseHandle(g_app);
+    g_app = nullptr;
+    return true;
+}
+
+static void kill_app(void) { // As from Task Manager
+    REQUIRE(TerminateProcess(g_app, 1));
+    REQUIRE(app_exited(5000));
+}
+
+static Snap read_snap(void) {
+    Snap s = {};
+    SystemParametersInfoW(SPI_GETWINARRANGING, 0, &s.arranging, 0);
+    SystemParametersInfoW(SPI_GETDOCKMOVING, 0, &s.dock_moving, 0);
+    SystemParametersInfoW(SPI_GETSNAPSIZING, 0, &s.snap_sizing, 0);
+    return s;
+}
+
+static bool snap_is_original(void) {
+    Snap s = read_snap();
+    return s.arranging == g_snap.arranging && s.dock_moving == g_snap.dock_moving &&
+           s.snap_sizing == g_snap.snap_sizing;
+}
+
+static void restore_snap(void) {
+    if (g_snap_saved && !snap_is_original()) {
+        SystemParametersInfoW(SPI_SETWINARRANGING, (UINT)g_snap.arranging, nullptr, 0);
+        SystemParametersInfoW(SPI_SETDOCKMOVING, (UINT)g_snap.dock_moving, nullptr, 0);
+        SystemParametersInfoW(SPI_SETSNAPSIZING, (UINT)g_snap.snap_sizing, nullptr, 0);
+    }
+}
+
+static bool file_exists(const wchar_t *path) {
+    return GetFileAttributesW(path) != INVALID_FILE_ATTRIBUTES;
+}
+
+// ---------------------------------------------------------------- Recovery
+
+static void test_killed(void) {
+    start_app();
+    REQUIRE(WAIT(answers()));
+    Owner *a = start_owner("a", 3, 200, 200);
+    REQUIRE(WAIT(visible(a) == 1 && file_exists(g_journal)));
+
+    kill_app();
+    settle(200);
+    report(visible(a) == 1 && file_exists(g_journal), "killing WMStack leaves two windows hidden and a journal");
+
+    start_app();
+    report(WAIT(visible(a) == 3), "the next start shows them again");
+    REQUIRE(WAIT(answers()));
+    report(WAIT(!file_exists(g_journal)), "and removes the journal");
+    report(command("quit", "") && app_exited(5000), "WMStack quits");
+    report(WAIT(snap_is_original()), "quitting after a kill and restart turns Windows Snap back on");
+    restore_snap();
+    stop_owners();
+}
+
+static void test_killed_with_hung_app(void) {
+    start_app();
+    REQUIRE(WAIT(answers()));
+    Owner *hung = start_owner("hung", 1, 200, 200);
+    settle(400); // Tiled first, so it is also recovered first
+    Owner *b = start_owner("b", 2, 200, 200);
+    REQUIRE(WAIT(visible(hung) == 0 && visible(b) == 1));
+
+    PostMessageW(hung->hwnd[0], WM_TEST_HANG, HANG_MS, 0);
+    ULONGLONG hung_until = GetTickCount64() + HANG_MS;
+    settle(100);
+    kill_app();
+    start_app();
+    bool shown = WAIT_MS(visible(b) == 2, 3000);
+    bool alive = WAIT_MS(answers(), 1500);
+    bool in_time = GetTickCount64() < hung_until;
+    report(shown && in_time, "an app that does not respond does not hold up the other windows");
+    report(alive && in_time, "or the start of WMStack");
+    report(WAIT_MS(visible(hung) == 1, HANG_MS + 3000), "its own window comes back once it responds");
+    REQUIRE(WAIT(answers()));
+
+    // The same when quitting: the hidden window belongs to an app that does not respond
+    Owner *c = start_owner("c", 1, 200, 200);
+    Owner *d = start_owner("d", 1, 200, 200);
+    REQUIRE(WAIT(visible(c) + visible(d) == 1));
+    Owner *hidden = visible(c) == 0 ? c : d;
+    PostMessageW(hidden->hwnd[0], WM_TEST_HANG, 6000, 0);
+    settle(100);
+    report(command("quit", "") && app_exited(3000), "nor does it hold up quitting");
+    report(WAIT_MS(visible(hidden) == 1, 9000), "and its window is shown once it responds");
+    if (g_app != nullptr) {
+        REQUIRE(app_exited(10000));
+    }
+    restore_snap();
+    stop_owners();
+}
+
+static void test_crash(void) {
+    start_app();
+    REQUIRE(WAIT(answers()));
+    Owner *a = start_owner("crash", 3, 200, 200);
+    REQUIRE(WAIT(visible(a) == 1));
+    // An access violation: a thread of WMStack that starts at an address without code
+    HANDLE thread = CreateRemoteThread(g_app, nullptr, 0, (LPTHREAD_START_ROUTINE)(uintptr_t)0x10, nullptr, 0, nullptr);
+    REQUIRE(thread != nullptr);
+    CloseHandle(thread);
+    report(WAIT_MS(visible(a) == 3, 8000), "a crash shows the hidden windows without a restart");
+    report(WAIT(snap_is_original()), "and turns Windows Snap back on");
+    if (!app_exited(3000)) {
+        kill_app(); // Held by Windows Error Reporting
+    }
+    restore_snap();
+    stop_owners();
+}
+
+// ---------------------------------------------------------------- Several monitors
+
+typedef struct {
+    HMONITOR handle;
+    RECT     work;
+    UINT     dpi;
+    bool     primary;
+    char     device[64];
+} Screen;
+
+typedef struct {
+    Screen at[8];
+    size_t count;
+} Screens;
+
+static BOOL CALLBACK add_screen(HMONITOR hmon, [[maybe_unused]] HDC dc, [[maybe_unused]] LPRECT rc, LPARAM lparam) {
+    Screens *s = (Screens *)lparam;
+    MONITORINFOEXW mi = {};
+    mi.cbSize = sizeof(mi);
+    if (s->count < 8 && GetMonitorInfoW(hmon, (MONITORINFO *)&mi)) {
+        Screen *m = &s->at[s->count++];
+        UINT dpi_y = 0;
+        *m = (Screen){ .handle = hmon, .work = mi.rcWork, .primary = (mi.dwFlags & MONITORINFOF_PRIMARY) != 0 };
+        GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &m->dpi, &dpi_y);
+        WideCharToMultiByte(CP_UTF8, 0, mi.szDevice, -1, m->device, sizeof(m->device), nullptr, nullptr);
+    }
+    return TRUE;
+}
+
+static Screens get_screens(void) {
+    Screens s = {};
+    EnumDisplayMonitors(nullptr, nullptr, add_screen, (LPARAM)&s);
+    return s;
+}
+
+static bool find_screens(Screen *primary, Screen *other) {
+    Screens s = get_screens();
+    bool have_primary = false, have_other = false;
+    for (size_t i = 0; i < s.count; i++) {
+        if (s.at[i].primary) {
+            *primary     = s.at[i];
+            have_primary = true;
+        } else {
+            *other     = s.at[i];
+            have_other = true;
+        }
+    }
+    return have_primary && have_other;
+}
+
+// The visible frame fills x0..x1 (fractions of the width) of the work area
+static bool fits(HWND hwnd, const Screen *m, double x0, double x1) {
+    RECT rc = {};
+    double w = (double)(m->work.right - m->work.left);
+    LONG left = m->work.left + (LONG)llround(w * x0), right = m->work.left + (LONG)llround(w * x1);
+    return IsWindowVisible(hwnd) &&
+           SUCCEEDED(DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, &rc, sizeof(rc))) &&
+           labs(rc.left - left) <= 2 && labs(rc.right - right) <= 2 &&
+           labs(rc.top - m->work.top) <= 2 && labs(rc.bottom - m->work.bottom) <= 2;
+}
+
+static bool fits_zone(HWND hwnd, const Screen *m, int zone) { // Of the 50/50 split, from 1
+    return fits(hwnd, m, (zone - 1) * 0.5, zone * 0.5);
+}
+
+static void show_misfit(HWND hwnd, const Screen *m) {
+    RECT rc = {};
+    DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, &rc, sizeof(rc));
+    printf("     frame %ld,%ld,%ld,%ld visible=%d; work area %ld,%ld,%ld,%ld at %u DPI\n", rc.left, rc.top, rc.right,
+           rc.bottom, IsWindowVisible(hwnd), m->work.left, m->work.top, m->work.right, m->work.bottom, m->dpi);
+}
+
+static void key(WORD vk, bool down) {
+    INPUT in = { .type = INPUT_KEYBOARD, .ki = { .wVk = vk, .dwFlags = down ? 0 : KEYEVENTF_KEYUP } };
+    SendInput(1, &in, sizeof(in));
+    if (vk == VK_CONTROL) {
+        g_modifier_down = down;
+    }
+}
+
+static void button(bool down) {
+    INPUT in = { .type = INPUT_MOUSE, .mi = { .dwFlags = down ? MOUSEEVENTF_LEFTDOWN : MOUSEEVENTF_LEFTUP } };
+    SendInput(1, &in, sizeof(in));
+    g_mouse_down = down;
+}
+
+static void move_mouse(LONG x, LONG y) {
+    double vx = GetSystemMetrics(SM_XVIRTUALSCREEN), vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+    double vw = GetSystemMetrics(SM_CXVIRTUALSCREEN), vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+    INPUT in = { .type = INPUT_MOUSE,
+                 .mi = { .dx = (LONG)ceil((x - vx) * 65536.0 / vw), .dy = (LONG)ceil((y - vy) * 65536.0 / vh),
+                         .dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK } };
+    SendInput(1, &in, sizeof(in));
+}
+
+static bool focus(HWND hwnd) {
+    key(0xFF, true); // Windows gives the focus only to the process that had the last input
+    key(0xFF, false);
+    SetForegroundWindow(hwnd);
+    return WAIT(GetForegroundWindow() == hwnd);
+}
+
+static POINT zone_center(const Screen *m, int zone) {
+    LONG w = m->work.right - m->work.left;
+    return (POINT){ m->work.left + w * (2 * zone - 1) / 4, (m->work.top + m->work.bottom) / 2 };
+}
+
+static bool snap_to(HWND hwnd, const Screen *m, int zone) {
+    char arg[8] = {};
+    snprintf(arg, sizeof(arg), "%d", zone);
+    return focus(hwnd) && command("snap", arg) && WAIT(fits_zone(hwnd, m, zone));
+}
+
+static void modifier_drag(HWND hwnd, POINT to) {
+    REQUIRE(focus(hwnd));
+    RECT rc = {};
+    REQUIRE(SUCCEEDED(DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, &rc, sizeof(rc))));
+    POINT from = { (rc.left + rc.right) / 2, rc.top + MulDiv(14, (int)GetDpiForWindow(hwnd), 96) };
+    move_mouse(from.x, from.y);
+    settle(80);
+    button(true);
+    settle(80);
+    key(VK_CONTROL, true);
+    for (int i = 1; i <= 25; i++) {
+        move_mouse(from.x + (to.x - from.x) * i / 25, from.y + (to.y - from.y) * i / 25);
+        settle(15);
+    }
+    settle(100);
+    button(false);
+    settle(150);
+    key(VK_CONTROL, false);
+}
+
+static bool check_fit(HWND hwnd, const Screen *m, int zone, const char *what) {
+    bool ok = report(WAIT(fits_zone(hwnd, m, zone)), what);
+    if (!ok) {
+        show_misfit(hwnd, m);
+    }
+    return ok;
+}
+
+static void test_moving_between(const Screen *p, const Screen *s, HWND pw, HWND sw) {
+    bool right = s->work.left >= p->work.right, left = s->work.right <= p->work.left;
+    if (!right && !left) {
+        puts("SKIP swap: the monitors are not side by side");
+    } else {
+        int  p_zone = right ? 2 : 1, s_zone = right ? 1 : 2; // The two that meet
+        REQUIRE(snap_to(pw, p, p_zone) && snap_to(sw, s, s_zone));
+        report(command("swap", right ? "left" : "right"), "swap across monitors is accepted");
+        check_fit(sw, p, p_zone, "a window swapped to the primary monitor fits its zone");
+        check_fit(pw, s, s_zone, "and the other one fits at the other scaling");
+        command("swap", right ? "right" : "left");
+        check_fit(pw, p, p_zone, "swapping back fits too (primary)");
+        check_fit(sw, s, s_zone, "swapping back fits too (other)");
+    }
+
+    modifier_drag(pw, zone_center(s, 2));
+    check_fit(pw, s, 2, "a window dragged to the other monitor fits its zone");
+    modifier_drag(pw, zone_center(p, 1));
+    check_fit(pw, p, 1, "and fits after it is dragged back");
+}
+
+static void test_editor(const Screen *s, HWND sw) {
+    REQUIRE(snap_to(sw, s, 1));
+    report(command("edit_layout", ""), "the layout editor opens");
+    HWND editor = nullptr;
+    if (!report(WAIT((editor = FindWindowW(L"WMStackLayoutEditorClass", nullptr)) != nullptr &&
+                     GetForegroundWindow() == editor), "it has the focus")) {
+        return;
+    }
+    RECT rc = {};
+    GetWindowRect(editor, &rc);
+    report(EqualRect(&rc, &s->work), "it covers the work area of the monitor of the focused window");
+    POINT at = zone_center(s, 1);
+    move_mouse(at.x, at.y);
+    settle(80);
+    button(true);
+    settle(50);
+    button(false);
+    settle(100);
+    key(VK_RETURN, true);
+    key(VK_RETURN, false);
+    report(WAIT(zone_count(s->device) == 3), "splitting a zone and saving gives that monitor three zones");
+    bool ok = report(WAIT(fits(sw, s, 0, 0.25) || fits(sw, s, 0.25, 0.5) || fits(sw, s, 0.5, 1)),
+                     "the window fits its new zone");
+    if (!ok) {
+        show_misfit(sw, s);
+    }
+    REQUIRE(focus(sw) && command("layout", "split_50_50"));
+    REQUIRE(WAIT(zone_count(s->device) == 2));
+}
+
+static bool read_displays(void) {
+    g_path_count = 16;
+    g_mode_count = 32;
+    return QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &g_path_count, g_paths, &g_mode_count, g_modes, nullptr) ==
+           ERROR_SUCCESS;
+}
+
+// Neither call saves the arrangement, so Windows keeps the user's own
+static bool only_primary(void) {
+    for (UINT32 i = 0; i < g_path_count; i++) {
+        const DISPLAYCONFIG_MODE_INFO *mode = &g_modes[g_paths[i].sourceInfo.modeInfoIdx];
+        if (mode->sourceMode.position.x == 0 && mode->sourceMode.position.y == 0) {
+            DISPLAYCONFIG_PATH_INFO path = g_paths[i];
+            g_detached = true;
+            return SetDisplayConfig(1, &path, g_mode_count, g_modes,
+                                    SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES) == ERROR_SUCCESS;
+        }
+    }
+    return false;
+}
+
+static bool all_displays(void) {
+    LONG err = SetDisplayConfig(g_path_count, g_paths, g_mode_count, g_modes,
+                                SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES);
+    if (err != ERROR_SUCCESS) { // The arrangement Windows has stored for these monitors
+        err = SetDisplayConfig(0, nullptr, 0, nullptr, SDC_APPLY | SDC_TOPOLOGY_EXTEND);
+    }
+    g_detached = err != ERROR_SUCCESS;
+    return !g_detached;
+}
+
+static void test_unplug(const Screen *p, const Screen *s, const Owner *own) {
+    HWND a = own->hwnd[0], b = own->hwnd[1];
+    if (visible(own) == 1) { // Take the front one out of the stack, so both can be reached
+        REQUIRE(snap_to(IsWindowVisible(a) ? a : b, s, 2) && WAIT(visible(own) == 2));
+    }
+    REQUIRE(snap_to(a, s, 1) && snap_to(b, s, 1));
+    REQUIRE(WAIT(!IsWindowVisible(a) && IsWindowVisible(b)));
+
+    REQUIRE(read_displays());
+    size_t before = get_screens().count;
+    REQUIRE(only_primary());
+    REQUIRE(WAIT_MS(get_screens().count == 1, 10000));
+    report(WAIT(visible(own) == 2), "turning a monitor off shows every window of its stacks");
+    report(WAIT(zone_count(s->device) == 0 && zone_count(p->device) == 2), "WMStack no longer lists it");
+    report(WAIT(MonitorFromWindow(a, MONITOR_DEFAULTTONULL) != nullptr &&
+                MonitorFromWindow(b, MONITOR_DEFAULTTONULL) != nullptr), "its windows are on a visible monitor");
+    settle(1000);
+
+    REQUIRE(all_displays());
+    REQUIRE(WAIT_MS(get_screens().count == before, 15000));
+    Screen p2 = {}, s2 = {};
+    REQUIRE(WAIT(find_screens(&p2, &s2) && EqualRect(&s2.work, &s->work)));
+    report(WAIT(visible(own) == 1), "turning it on again restores the stack");
+    check_fit(b, &s2, 1, "with the same window in front, in its zone");
+    settle(1500); // Windows also moves windows back to a monitor that returns; they must not disagree
+    check_fit(b, &s2, 1, "where it stays");
+    focus(b);
+    command("cycle", "next");
+    check_fit(a, &s2, 1, "cycling shows the other one in the same zone");
+}
+
+static void test_displays(void) {
+    Screen p = {}, s = {};
+    if (!find_screens(&p, &s)) {
+        puts("SKIP displays: only one monitor");
+        return;
+    }
+    printf("INFO %s at %u DPI and %s at %u DPI\n", p.device, p.dpi, s.device, s.dpi);
+    if (p.dpi == s.dpi) {
+        puts("SKIP different scaling: both monitors use the same");
+    }
+    start_app();
+    REQUIRE(WAIT(answers()));
+    Owner *po = start_owner("p", 1, p.work.left + 100, p.work.top + 100);
+    Owner *so = start_owner("s", 2, s.work.left + 100, s.work.top + 100);
+    check_fit(po->hwnd[0], &p, 1, "a new window on the primary monitor fits its zone");
+    REQUIRE(WAIT(visible(so) == 1));
+    HWND top = IsWindowVisible(so->hwnd[0]) ? so->hwnd[0] : so->hwnd[1];
+    check_fit(top, &s, 1, "and so does one on the other monitor");
+
+    test_moving_between(&p, &s, po->hwnd[0], top);
+    test_editor(&s, top);
+    test_unplug(&p, &s, so);
+
+    report(command("quit", "") && app_exited(5000), "WMStack quits");
+    stop_owners();
+}
+
+// ----------------------------------------------------------------
+
+static void cleanup(void) {
+    if (g_mouse_down) button(false);
+    if (g_modifier_down) key(VK_CONTROL, false);
+    if (g_detached) all_displays();
+    if (g_app != nullptr && !(command("quit", "") && app_exited(3000))) {
+        TerminateProcess(g_app, 1);
+        app_exited(3000);
+    }
+    stop_owners();
+    restore_snap();
+    if (g_dir[0] != L'\0') {
+        const wchar_t *files[] = { L"\\wmstack\\hidden-windows.bin", L"\\wmstack\\hidden-windows.bin.tmp",
+                                   L"\\wmstack\\state.toml", L"\\wmstack", L"\\test.toml", L"" };
+        for (size_t i = 0; i < sizeof(files) / sizeof(files[0]); i++) {
+            wchar_t path[MAX_PATH] = {};
+            swprintf(path, MAX_PATH, L"%ls%ls", g_dir, files[i]);
+            if (!DeleteFileW(path)) {
+                RemoveDirectoryW(path);
+            }
+        }
+    }
+}
+
+static void prepare(const char *app) {
+    wchar_t rel[MAX_PATH] = {}, temp[MAX_PATH] = {};
+    MultiByteToWideChar(CP_UTF8, 0, app, -1, rel, MAX_PATH - 1);
+    REQUIRE(GetFullPathNameW(rel, MAX_PATH, g_app_path, nullptr) > 0 && file_exists(g_app_path));
+
+    g_snap       = read_snap();
+    g_snap_saved = true;
+    REQUIRE(g_snap.arranging); // Otherwise nothing could be said about restoring it
+    REQUIRE(GetTempPathW(MAX_PATH, temp) > 0 && GetTempFileNameW(temp, L"wml", 0, g_dir) != 0);
+    REQUIRE(DeleteFileW(g_dir) && CreateDirectoryW(g_dir, nullptr));
+    REQUIRE(SetEnvironmentVariableW(L"APPDATA", g_dir));
+    swprintf(g_config, MAX_PATH, L"%ls\\test.toml", g_dir);
+    swprintf(g_journal, MAX_PATH, L"%ls\\wmstack\\hidden-windows.bin", g_dir);
+    HANDLE f = CreateFileW(g_config, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    DWORD written = 0;
+    REQUIRE(f != INVALID_HANDLE_VALUE);
+    REQUIRE(WriteFile(f, TEST_CONFIG, (DWORD)strlen(TEST_CONFIG), &written, nullptr));
+    CloseHandle(f);
+}
+
+int main(int argc, char *argv[]) {
+    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    if (argc == 6 && strcmp(argv[1], "owner") == 0) {
+        return owner_main(argv);
+    }
+    if (argc != 3 || (strcmp(argv[2], "recovery") != 0 && strcmp(argv[2], "displays") != 0)) {
+        fputs("Usage: live_app <wmstack.exe> recovery|displays\n", stderr);
+        return 2;
+    }
+    if (wmstack_running()) {
+        fputs("WMStack is running. Quit it first.\n", stderr);
+        return 2;
+    }
+    REQUIRE(atexit(cleanup) == 0);
+    prepare(argv[1]);
+    if (strcmp(argv[2], "recovery") == 0) {
+        test_killed();
+        test_crash();
+        test_killed_with_hung_app();
+    } else {
+        test_displays();
+    }
+    printf("%s: %d failed\n", argv[2], g_failures);
+    return g_failures == 0 ? 0 : 1;
+}
