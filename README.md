@@ -121,7 +121,7 @@ workspace_1         = "Win+Alt+F1"
 workspace_2         = "Win+Alt+F2"
 send_to_workspace_1 = "Win+Shift+F1"
 send_to_workspace_2 = "Win+Shift+F2"
-last_workspace      = "Win+Alt+B"
+last_workspace      = "Win+Alt+Home"
 ```
 
 - `send_to_workspace_N` moves the focused window with its dialogs to another workspace of the same monitor, and stays where you are.
