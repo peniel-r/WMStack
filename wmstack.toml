@@ -144,6 +144,13 @@ last_window       = "Win+Alt+Backspace"
 stack_picker      = "Win+Alt+S"
 edit_layout       = "Win+Alt+E"
 quit              = "Win+Alt+Q"
+# These have no shortcut until you choose one, e.g. "Win+Alt+W"
+close_window         = "none"
+minimize_window      = "none"
+toggle_maximize      = "none"      # A tiled window goes back to its zone
+toggle_always_on_top = "none"      # Until WMStack quits
+send_to_next_monitor = "none"
+send_to_prev_monitor = "none"
 
 [exclusions]
 # Automatically exclude Windows dialogs (#32770), modal/owned popups, tooltips, and flyouts

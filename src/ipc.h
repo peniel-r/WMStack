@@ -18,7 +18,7 @@ constexpr UINT WM_WMSTACK_IPC = WM_APP + 0x54;
 // Shared by the pipe thread and the main thread; whichever finishes last frees it
 typedef struct {
     char          request[1024];
-    char          reply[8192];
+    char          reply[65536];
     HANDLE        done_event;
     volatile LONG refs;
 } IpcRequest;

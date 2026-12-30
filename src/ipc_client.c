@@ -71,12 +71,19 @@ int ipc_client_main(int argc, char *argv[]) {
         cmd_idx = 1;
     }
     if (argc <= cmd_idx || strcmp(argv[cmd_idx], "--help") == 0 || strcmp(argv[cmd_idx], "-h") == 0) {
-        fputs("Usage: wmstackc <layout|layout_picker|edit_layout|snap|select_zone|stack_picker|cycle|move|select|swap|last|grow|shrink|reset|float|fullscreen|reload|quit|query|yasb|subscribe> [arg]\n", stderr);
+        fputs("Usage: wmstackc <layout|layout_picker|edit_layout|snap|select_zone|stack_picker|cycle|move|select|swap|last|grow|shrink|reset|float|fullscreen|close|minimize|maximize|always_on_top|send_to_monitor|reload|quit|query|yasb|subscribe> [arg] [--window <id>]\n", stderr);
         return (argc > cmd_idx) ? 0 : 1;
     }
 
     const char *cmd = argv[cmd_idx];
-    const char *arg = (argc > cmd_idx + 1) ? argv[cmd_idx + 1] : "";
+    const char *arg = "", *window = nullptr;
+    for (int i = cmd_idx + 1; i < argc; i++) {
+        if (strcmp(argv[i], "--window") == 0) {
+            window = i + 1 < argc ? argv[++i] : "";
+        } else if (arg[0] == '\0') {
+            arg = argv[i];
+        }
+    }
     bool is_yasb    = (_stricmp(cmd, "yasb") == 0);
 
     if (!is_yasb && _stricmp(cmd, "query") != 0 && _stricmp(cmd, "subscribe") != 0) {
@@ -91,6 +98,10 @@ int ipc_client_main(int argc, char *argv[]) {
     if (arg[0] != '\0') {
         pos += (size_t)snprintf(payload + pos, sizeof(payload) - pos, ",\"arg\":");
         pos = ipc_json_append_escaped(payload, sizeof(payload), pos, arg);
+    }
+    if (window != nullptr) {
+        pos += (size_t)snprintf(payload + pos, sizeof(payload) - pos, ",\"window\":");
+        pos = ipc_json_append_escaped(payload, sizeof(payload), pos, window);
     }
     snprintf(payload + pos, sizeof(payload) - pos, "}\n");
 
@@ -127,8 +138,8 @@ int ipc_client_main(int argc, char *argv[]) {
         return 1;
     }
 
-    char   reply[8192] = {};
-    size_t total       = 0;
+    static char reply[sizeof(((IpcRequest *)nullptr)->reply)];
+    size_t      total = 0;
     if (_stricmp(cmd, "subscribe") == 0) { // One line per change, until WMStack or the reader quits
         DWORD read = 0;
         bool  any  = false;

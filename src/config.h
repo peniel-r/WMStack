@@ -61,7 +61,13 @@ typedef enum HotkeyAction : int {
     ACTION_LAST_WINDOW       = 36,
     ACTION_STACK_PICKER      = 37,
     ACTION_EDIT_LAYOUT       = 38,
-    ACTION_COUNT             = 39
+    ACTION_CLOSE_WINDOW         = 39,
+    ACTION_MINIMIZE_WINDOW      = 40,
+    ACTION_TOGGLE_MAXIMIZE      = 41,
+    ACTION_TOGGLE_ALWAYS_ON_TOP = 42,
+    ACTION_SEND_TO_NEXT_MONITOR = 43,
+    ACTION_SEND_TO_PREV_MONITOR = 44,
+    ACTION_COUNT                = 45
 } HotkeyAction;
 
 static_assert(ACTION_SNAP_ZONE_8 - ACTION_SNAP_ZONE_1 + 1 == CONFIG_MAX_ZONES,

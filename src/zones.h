@@ -117,6 +117,28 @@ bool zones_focus_last(void);               // Back to the previously focused til
 bool zones_activate_window(HWND hwnd);     // Bring a window to the front of its stack and focus it
 bool zones_set_layout_by_name(HMONITOR hmon, const char *name);
 
+// Commands for any app window on the current desktop, tiled or not. They return nullptr, or why
+// nothing was done.
+const char *zones_close_window(HWND hwnd);
+const char *zones_minimize_window(HWND hwnd);
+const char *zones_toggle_maximize(HWND hwnd);
+const char *zones_toggle_always_on_top(HWND hwnd); // Undone when WMStack quits
+const char *zones_send_to_monitor(HWND hwnd, HMONITOR hmon); // Tiled windows go to its emptiest zone
+HMONITOR    zones_neighbor_monitor(HMONITOR hmon, int delta); // The next (1) or previous (-1) one, by number
+
+typedef struct {
+    HWND     hwnd;
+    HMONITOR hmon;
+    size_t   zone_idx; // If tiled
+    bool     tiled;
+    bool     floating;
+    bool     fullscreen;
+} WindowInfo;
+
+// The app windows on the current desktop, including those hidden in stacks, from top to bottom
+size_t zones_list_windows(WindowInfo *out, size_t cap);
+bool   zones_get_process_name(HWND hwnd, wchar_t *out_name, size_t out_cap); // Such as notepad.exe
+
 bool zones_get_selected_zone(HMONITOR *out_hmon, size_t *out_zone_idx, RECT *out_rect);
 HWND zones_get_selected_window(void);
 void zones_set_selected_zone(HMONITOR hmon, size_t zone_idx);

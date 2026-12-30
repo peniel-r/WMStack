@@ -340,6 +340,51 @@ static void test_keyboard_thread(WMStackConfig *cfg) {
     puts("PASS only resizing repeats while the key is held, without piling up");
 }
 
+static bool topmost(HWND hwnd) {
+    return (GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0;
+}
+
+// Expects both in one stack of zone 0, `front` in front
+static void test_window_commands(HMONITOR hmon, HWND front, HWND back) {
+    WAIT_FOR(IsWindowVisible(front) && !IsWindowVisible(back));
+    CHECK(zones_minimize_window(back) == nullptr); // Hidden in the stack
+    WAIT_FOR(IsIconic(back) && IsWindowVisible(back) && !tiled(back));
+    settle(900); // Appearing must not make it a new window
+    CHECK(IsIconic(back) && !tiled(back) && IsWindowVisible(front) && in_zone(front, 0));
+    CHECK(zones_minimize_window(back) == nullptr && strstr(zones_toggle_maximize(back), "minimized") != nullptr);
+    PostMessageW(back, WM_SYSCOMMAND, SC_RESTORE, 0);
+    WAIT_FOR(in_zone(back, 0) && IsWindowVisible(back) && !IsWindowVisible(front));
+    CHECK(zones_minimize_window(back) == nullptr); // Now the one in front
+    WAIT_FOR(IsIconic(back) && !tiled(back) && IsWindowVisible(front));
+    PostMessageW(back, WM_SYSCOMMAND, SC_RESTORE, 0);
+    WAIT_FOR(in_zone(back, 0) && !IsWindowVisible(front));
+    puts("PASS minimizing a window, in front or hidden in its stack, and restoring it");
+
+    WAIT_FOR(fits_zone(back, hmon, 0));
+    CHECK(zones_toggle_maximize(back) == nullptr);
+    WAIT_FOR(IsZoomed(back));
+    CHECK(in_zone(back, 0) && zones_toggle_maximize(back) == nullptr);
+    WAIT_FOR(!IsZoomed(back) && fits_zone(back, hmon, 0));
+    CHECK(zones_toggle_maximize(front) == nullptr); // From behind it
+    WAIT_FOR(IsZoomed(front) && IsWindowVisible(front) && !IsWindowVisible(back));
+    CHECK(zones_toggle_maximize(front) == nullptr);
+    WAIT_FOR(fits_zone(front, hmon, 0));
+    puts("PASS maximizing and going back to the zone");
+
+    CHECK(zones_toggle_always_on_top(front) == nullptr);
+    WAIT_FOR(topmost(front));
+    CHECK(zones_toggle_always_on_top(front) == nullptr);
+    WAIT_FOR(!topmost(front));
+    CHECK(zones_toggle_always_on_top(front) == nullptr); // Left on for the end of the test
+    WAIT_FOR(topmost(front) && in_zone(front, 0));
+
+    CHECK(zones_close_window(GetShellWindow()) != nullptr && zones_close_window(nullptr) != nullptr);
+    CHECK(zones_close_window(back) == nullptr);
+    WAIT_FOR(!IsWindow(back) && !tiled(back));
+    CHECK(in_zone(front, 0) && IsWindowVisible(front));
+    puts("PASS staying on top, and closing a hidden window");
+}
+
 int main(int argc, char *argv[]) {
     if (argc > 1 && strcmp(argv[1], "child") == 0) {
         return child_main();
@@ -413,10 +458,15 @@ int main(int argc, char *argv[]) {
     test_swap_and_last(hmon, top, under);
     test_stack_behind(&cfg, hmon, top, under);
     test_keyboard_thread(&cfg);
+    zones_add_window(hmon, 0, under);
+    zones_add_window(hmon, 0, top);
+    test_window_commands(hmon, top, under);
 
     hooks_shutdown();
     overlay_shutdown();
     zones_shutdown();
+    WAIT_FOR(!topmost(top));
+    puts("PASS quitting takes windows off the top again");
     puts("PASS all live window event tests");
     return 0;
 }

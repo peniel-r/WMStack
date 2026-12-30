@@ -131,6 +131,13 @@ static const char *DEFAULT_TOML_TEMPLATE =
     "stack_picker      = \"Win+Alt+S\"\n"
     "edit_layout       = \"Win+Alt+E\"\n"
     "quit              = \"Win+Alt+Q\"\n"
+    "# These have no shortcut until you choose one, e.g. \"Win+Alt+W\"\n"
+    "close_window         = \"none\"\n"
+    "minimize_window      = \"none\"\n"
+    "toggle_maximize      = \"none\"\n"
+    "toggle_always_on_top = \"none\"\n"
+    "send_to_next_monitor = \"none\"\n"
+    "send_to_prev_monitor = \"none\"\n"
     "\n"
     "[exclusions]\n"
     "# Automatically exclude Windows dialogs, popups, tooltips, and flyouts\n"
@@ -927,6 +934,12 @@ static const KeybindingEntry g_keybinding_map[] = {
     { "keybindings.last_window",       ACTION_LAST_WINDOW       },
     { "keybindings.stack_picker",      ACTION_STACK_PICKER      },
     { "keybindings.edit_layout",       ACTION_EDIT_LAYOUT       },
+    { "keybindings.close_window",         ACTION_CLOSE_WINDOW         },
+    { "keybindings.minimize_window",      ACTION_MINIMIZE_WINDOW      },
+    { "keybindings.toggle_maximize",      ACTION_TOGGLE_MAXIMIZE      },
+    { "keybindings.toggle_always_on_top", ACTION_TOGGLE_ALWAYS_ON_TOP },
+    { "keybindings.send_to_next_monitor", ACTION_SEND_TO_NEXT_MONITOR },
+    { "keybindings.send_to_prev_monitor", ACTION_SEND_TO_PREV_MONITOR },
 };
 
 constexpr size_t KEYBINDING_MAP_COUNT = sizeof(g_keybinding_map) / sizeof(g_keybinding_map[0]);

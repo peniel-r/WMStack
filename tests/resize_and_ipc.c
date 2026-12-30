@@ -6,6 +6,7 @@
 #include "../src/zones.h"
 
 #include <math.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -237,6 +238,119 @@ static bool read_line(HANDLE pipe, char *line, size_t cap, DWORD timeout_ms) {
     return false;
 }
 
+// Sends one line and returns the reply
+static const char *ask(const char *fmt, ...) {
+    static char line[65536];
+    char        request[256] = {};
+    va_list     args;
+    va_start(args, fmt);
+    vsnprintf(request, sizeof(request) - 1, fmt, args);
+    va_end(args);
+    strcat(request, "\n");
+    HANDLE pipe    = open_client_pipe();
+    DWORD  written = 0;
+    CHECK(WriteFile(pipe, request, (DWORD)strlen(request), &written, nullptr));
+    CHECK(read_line(pipe, line, sizeof(line), 3000));
+    CloseHandle(pipe);
+    return line;
+}
+
+static bool says(const char *reply, const char *text) {
+    if (strstr(reply, text) == nullptr) {
+        fprintf(stderr, "expected %s in %s", text, reply);
+        return false;
+    }
+    return true;
+}
+
+// The part of the `query` reply about one window, or "" if it is not listed
+static const char *entry(HWND hwnd) {
+    static char text[2048];
+    char        id[32] = {};
+    snprintf(id, sizeof(id), "{\"id\":%u,", (unsigned)(uintptr_t)hwnd);
+    const char *start = strstr(ask("{\"cmd\":\"query\"}"), id);
+    const char *end   = start != nullptr ? strchr(start, '}') : nullptr;
+    snprintf(text, sizeof(text), "%.*s", end != nullptr ? (int)(end - start + 1) : 0, end != nullptr ? start : "");
+    return text;
+}
+
+static void test_ipc_windows(HMONITOR hmon) {
+    HWND hwnd = CreateWindowExW(0, L"STATIC", L"ipc \"test\" window", WS_OVERLAPPEDWINDOW | WS_VISIBLE, 100, 100, 500,
+                                350, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+    HWND tool = CreateWindowExW(WS_EX_TOOLWINDOW, L"STATIC", L"ipc tool window", WS_POPUP | WS_VISIBLE, 100, 100, 50,
+                                50, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+    CHECK(hwnd != nullptr && tool != nullptr);
+    SetWindowPos(hwnd, nullptr, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER);
+    unsigned id = (unsigned)(uintptr_t)hwnd;
+    zones_set_layout(hmon, LAYOUT_SPLIT_50_50);
+    CHECK(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) == hmon || zones_get_connected_monitor_count() > 1);
+
+    const char *e = entry(hwnd);
+    CHECK(says(e, "\"title\":\"ipc \\\"test\\\" window\"") && says(e, "\"process\":\"resize_and_ipc.exe\""));
+    CHECK(says(e, "\"zone\":0") && says(e, "\"floating\":false") && says(e, "\"always_on_top\":false"));
+    char pid[32] = {};
+    snprintf(pid, sizeof(pid), "\"pid\":%lu,", GetCurrentProcessId());
+    CHECK(says(e, pid));
+    CHECK(entry(tool)[0] == '\0');
+    CHECK(strstr(ask("{\"cmd\":\"state\"}"), "\"windows\"") == nullptr); // Brim takes at most 16 KB per change
+    puts("PASS query lists app windows, but not tool windows");
+
+    CHECK(says(ask("{\"cmd\":\"snap\",\"arg\":\"2\",\"window\":%u}", id), "{\"ok\":true,\"moved\":true}"));
+    CHECK(says(entry(hwnd), "\"zone\":2"));
+    CHECK(says(ask("{\"cmd\":\"snap\",\"arg\":\"2\",\"window\":\"0x%X\"}", id), "{\"ok\":true,\"moved\":false}"));
+    CHECK(says(ask("{\"cmd\":\"snap\",\"arg\":\"3\",\"window\":%u}", id), "zone out of range"));
+    CHECK(says(ask("{\"cmd\":\"move\",\"arg\":\"left\",\"window\":%u}", id), "\"moved\":true"));
+    CHECK(says(entry(hwnd), "\"zone\":1"));
+    CHECK(says(ask("{\"cmd\":\"move_up\",\"window\":%u}", id), "{\"ok\":true,\"moved\":false}")); // Nothing above
+    CHECK(says(ask("{\"cmd\":\"move\",\"arg\":\"sideways\",\"window\":%u}", id), "direction must be"));
+    CHECK(says(ask("{\"cmd\":\"snap\",\"arg\":\"1\",\"window\":%u}", (unsigned)(uintptr_t)tool), "cannot be tiled"));
+    puts("PASS snap and move take a window and say whether it moved");
+
+    CHECK(says(ask("{\"cmd\":\"float\",\"window\":%u}", id), "\"ok\":true"));
+    CHECK(says(entry(hwnd), "\"zone\":0") && says(entry(hwnd), "\"floating\":true"));
+    CHECK(says(ask("{\"cmd\":\"snap\",\"arg\":\"1\",\"window\":%u}", id), "the window is floating"));
+    CHECK(says(ask("{\"cmd\":\"move\",\"arg\":\"left\",\"window\":%u}", id), "the window is floating"));
+    CHECK(says(ask("{\"cmd\":\"float\",\"window\":%u}", id), "\"ok\":true"));
+    CHECK(says(entry(hwnd), "\"zone\":1"));
+
+    CHECK(says(ask("{\"cmd\":\"always_on_top\",\"window\":%u}", id), "\"ok\":true"));
+    CHECK(says(entry(hwnd), "\"always_on_top\":true"));
+    CHECK(says(ask("{\"cmd\":\"always_on_top\",\"window\":%u}", id), "\"ok\":true"));
+    CHECK(says(entry(hwnd), "\"always_on_top\":false"));
+    CHECK(says(ask("{\"cmd\":\"send_to_monitor\",\"arg\":\"99\",\"window\":%u}", id), "unknown monitor"));
+    CHECK(says(ask("{\"cmd\":\"close\",\"window\":%u}", (unsigned)(uintptr_t)tool), "no such app window"));
+    CHECK(says(ask("{\"cmd\":\"close\",\"window\":%u}", (unsigned)(uintptr_t)GetShellWindow()), "no such app window"));
+
+    const char *bad[] = { "1", "\"\"", "\"abc\"", "\"12x\"", "-5", "null" };
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        CHECK(says(ask("{\"cmd\":\"close\",\"window\":%s}", bad[i]), "no such window")); // Never the focused one instead
+    }
+    CHECK(says(ask("{\"cmd\":\"layout\",\"arg\":\"grid_2x2\",\"window\":%u}", id), "does not take a window"));
+    CHECK(IsWindow(hwnd) && IsWindow(tool));
+    puts("PASS other window commands, and unknown windows are refused");
+
+    ClientThreadArgs ca = { .args = { "wmstackc.exe", "snap", "2", "--window" }, .argc = 4, .rc = -1 };
+    HANDLE th = CreateThread(nullptr, 0, run_client_thread, &ca, 0, nullptr); // The number is missing
+    CHECK(th != nullptr);
+    while (WaitForSingleObject(th, 10) == WAIT_TIMEOUT) {
+        MSG msg = {};
+        while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+            if (msg.message == WM_WMSTACK_IPC) {
+                ipc_dispatch_request((IpcRequest *)msg.wParam, nullptr);
+            } else {
+                DispatchMessageW(&msg);
+            }
+        }
+    }
+    CloseHandle(th);
+    CHECK(ca.rc == 1 && says(entry(hwnd), "\"zone\":1"));
+
+    CHECK(says(ask("{\"cmd\":\"close\",\"window\":%u}", id), "\"ok\":true"));
+    CHECK(entry(hwnd)[0] == '\0' && !IsWindow(hwnd));
+    DestroyWindow(tool);
+    puts("PASS the client passes the window on, and close closes it");
+}
+
 static void test_ipc_subscribers(HMONITOR hmon) {
     static char line[8192];
     HANDLE idle = open_client_pipe(); // Connects and never says anything
@@ -244,6 +358,7 @@ static void test_ipc_subscribers(HMONITOR hmon) {
     CloseHandle(idle);
     puts("PASS an idle client does not block the others");
 
+    static char first[8192];
     HANDLE clients[2] = {};
     DWORD  written    = 0;
     const char *request = "{\"cmd\":\"subscribe\"}\n";
@@ -251,9 +366,25 @@ static void test_ipc_subscribers(HMONITOR hmon) {
         clients[i] = open_client_pipe();
         CHECK(WriteFile(clients[i], request, (DWORD)strlen(request), &written, nullptr));
         CHECK(read_line(clients[i], line, sizeof(line), 3000) && strstr(line, "\"monitors\"") != nullptr);
+        if (i == 0) {
+            strcpy(first, line);
+        }
     }
+    zones_set_layout(hmon, LAYOUT_UNIWINDOW); // Pending while another one joins: news once, not twice
+    HANDLE late = open_client_pipe();
+    CHECK(WriteFile(late, request, (DWORD)strlen(request), &written, nullptr));
+    CHECK(read_line(late, line, sizeof(line), 3000) && strstr(line, "\"layout_id\":4") != nullptr);
+    CHECK(read_line(clients[0], line, sizeof(line), 3000) && strstr(line, "\"layout_id\":4") != nullptr);
+    strcpy(first, line);
     ipc_notify_change();
-    CHECK(!read_line(clients[0], line, sizeof(line), 300)); // Nothing is different
+    CHECK(!read_line(late, line, sizeof(line), 300));
+    CloseHandle(late);
+    CHECK(read_line(clients[1], line, sizeof(line), 3000));
+    ipc_notify_change();
+    if (read_line(clients[0], line, sizeof(line), 300)) { // Nothing is different
+        fprintf(stderr, "expected no change after\n%sbut got\n%s", first, line);
+        exit(1);
+    }
 
     zones_set_layout(hmon, LAYOUT_COLUMNS_3);
     zones_set_selected_zone(hmon, 2);
@@ -338,6 +469,7 @@ static void test_ipc_pipe_roundtrip(void) {
 
     run_ipc_roundtrip(4, "swap", "sideways", 1);
     run_ipc_roundtrip(3, "last", nullptr, 0);
+    test_ipc_windows(target_hmon);
     test_ipc_subscribers(target_hmon);
 
     ipc_shutdown();

@@ -600,6 +600,35 @@ static void handle_hotkey(WPARAM action_id) {
             editor_open(zones_get_target_monitor(active));
             return;
 
+        case ACTION_CLOSE_WINDOW:
+            zones_close_window(active);
+            return;
+
+        case ACTION_MINIMIZE_WINDOW:
+            zones_minimize_window(active);
+            return;
+
+        case ACTION_TOGGLE_MAXIMIZE:
+            zones_toggle_maximize(active);
+            overlay_update_selection_border();
+            return;
+
+        case ACTION_TOGGLE_ALWAYS_ON_TOP:
+            zones_toggle_always_on_top(active);
+            break;
+
+        case ACTION_SEND_TO_NEXT_MONITOR:
+        case ACTION_SEND_TO_PREV_MONITOR: {
+            HMONITOR from = nullptr;
+            if (!zones_find_window(active, &from, nullptr, nullptr)) {
+                from = MonitorFromWindow(active, MONITOR_DEFAULTTONEAREST);
+            }
+            int delta = action_id == ACTION_SEND_TO_NEXT_MONITOR ? 1 : -1;
+            zones_send_to_monitor(active, zones_neighbor_monitor(from, delta));
+            overlay_update_selection_border();
+            break;
+        }
+
         case ACTION_QUIT:
             PostQuitMessage(0);
             return;

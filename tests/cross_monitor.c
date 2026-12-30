@@ -174,6 +174,30 @@ static void test_reconnected_slots(void) {
     puts("PASS a reconnected monitor is recognized by its ID before its display number");
 }
 
+static bool same_rect(RECT a, RECT b) {
+    return EqualRect(&a, &b) != 0;
+}
+
+static void test_sending_geometry(void) {
+    reset_geometry(3);
+    for (size_t i = 0; i < 3; i++) set_monitor(i, (RECT){(LONG)i * 1000, 0, (LONG)i * 1000 + 1000, 800}, LAYOUT_SPLIT_50_50);
+    HMONITOR first = g_monitors[0].handle, second = g_monitors[1].handle, third = g_monitors[2].handle;
+    CHECK(zones_neighbor_monitor(first, 1) == second && zones_neighbor_monitor(third, 1) == first);
+    CHECK(zones_neighbor_monitor(first, -1) == third);
+    g_monitors[1].connected = false;
+    CHECK(zones_neighbor_monitor(first, 1) == third && zones_neighbor_monitor(third, 1) == first);
+    g_monitors[2].connected = false;
+    CHECK(zones_neighbor_monitor(first, 1) == first && zones_neighbor_monitor(first, -1) == first);
+
+    RECT small = {0, 0, 1920, 1040}, large = {1920, -500, 5760, 1580}; // 100% and 200%
+    CHECK(same_rect(carry_rect((RECT){0, 0, 400, 300}, small, large, 2.0), (RECT){1920, -500, 2720, 100}));
+    CHECK(same_rect(carry_rect((RECT){1520, 740, 1920, 1040}, small, large, 2.0), (RECT){4960, 980, 5760, 1580}));
+    CHECK(same_rect(carry_rect((RECT){760, 370, 1160, 670}, small, large, 2.0), (RECT){3440, 240, 4240, 840}));
+    CHECK(same_rect(carry_rect((RECT){-300, 0, 100, 300}, small, large, 1.0), (RECT){1920, -500, 2320, -200})); // Partly outside
+    CHECK(same_rect(carry_rect((RECT){1920, -500, 5760, 1580}, large, small, 1.0), small)); // Shrunk to fit
+    puts("PASS sending: monitors by number, and the same place at the other scaling");
+}
+
 static HWND create_test_window(void) {
     HWND hwnd = CreateWindowExW(0, L"STATIC", L"WMStack cross-monitor regression",
         WS_OVERLAPPEDWINDOW, 0, 0, 400, 300, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
@@ -363,6 +387,7 @@ int main(void) {
     CHECK(g_monitor_count > 0);
     test_geometry();
     test_reconnected_slots();
+    test_sending_geometry();
     test_live_stack_cycling();
     test_full_destination();
     test_live_movement();

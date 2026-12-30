@@ -72,7 +72,7 @@ static size_t json_append_escaped(char *dst, size_t cap, size_t pos, const char 
 }
 
 static size_t json_append_wide(char *dst, size_t cap, size_t pos, const wchar_t *ws) {
-    char utf8[512] = {};
+    char utf8[1024] = {}; // Room for 256 characters of any kind
     if (ws != nullptr && ws[0] != L'\0') {
         WideCharToMultiByte(CP_UTF8, 0, ws, -1, utf8, sizeof(utf8), nullptr, nullptr);
         utf8[sizeof(utf8) - 1] = '\0';
@@ -80,26 +80,31 @@ static size_t json_append_wide(char *dst, size_t cap, size_t pos, const wchar_t 
     return json_append_escaped(dst, cap, pos, utf8);
 }
 
+// The text after "key": or nullptr
+static const char *json_find_value(const char *json, const char *key) {
+    char pattern[64] = {};
+    snprintf(pattern, sizeof(pattern), "\"%s\"", key);
+    const char *p = strstr(json, pattern);
+    if (p == nullptr) {
+        return nullptr;
+    }
+    p += strlen(pattern);
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+    if (*p != ':') {
+        return nullptr;
+    }
+    p++;
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+    return p;
+}
+
 static bool json_extract_string(const char *json, const char *key, char *out, size_t cap) {
     if (json == nullptr || key == nullptr || out == nullptr || cap == 0) {
         return false;
     }
     out[0] = '\0';
-
-    char pattern[64] = {};
-    snprintf(pattern, sizeof(pattern), "\"%s\"", key);
-    const char *p = strstr(json, pattern);
-    if (p == nullptr) {
-        return false;
-    }
-    p += strlen(pattern);
-    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
-    if (*p != ':') {
-        return false;
-    }
-    p++;
-    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
-    if (*p != '"') {
+    const char *p = json_find_value(json, key);
+    if (p == nullptr || *p != '"') {
         return false;
     }
     p++;
@@ -125,6 +130,25 @@ static bool json_extract_string(const char *json, const char *key, char *out, si
     return (*p == '"');
 }
 
+// Window handles have 32 significant bits, also in 64-bit programs
+static unsigned window_id(HWND hwnd) {
+    return (unsigned)(uintptr_t)hwnd;
+}
+
+// "window": 1234, "1234" or "0x4D2". False if it is there but names no window.
+static bool json_extract_window(const char *json, HWND *out) {
+    const char *p = json_find_value(json, "window");
+    if (p == nullptr) {
+        *out = nullptr;
+        return true;
+    }
+    p += *p == '"';
+    char *end = nullptr;
+    unsigned long id = strtoul(p, &end, 0);
+    *out = (HWND)(LONG_PTR)(LONG)id;
+    return end != p && (*end == '"' || *end == ',' || *end == '}' || *end == ' ') && IsWindow(*out);
+}
+
 static bool parse_direction(const char *arg, int *out_dx, int *out_dy) {
     if (arg == nullptr) return false;
     if (_stricmp(arg, "left") == 0)  { *out_dx = -1; *out_dy =  0; return true; }
@@ -134,7 +158,51 @@ static bool parse_direction(const char *arg, int *out_dx, int *out_dy) {
     return false;
 }
 
-static void build_query_reply(char *reply, size_t cap) {
+static size_t append_windows(char *reply, size_t cap, size_t pos, HWND fg) {
+    constexpr size_t ROOM = 6 * 1024; // For one window with the longest title, and the end
+    constexpr size_t MAX_LISTED = 512;
+    static WindowInfo windows[MAX_LISTED];
+    size_t count = zones_list_windows(windows, MAX_LISTED);
+    fg = fg != nullptr ? GetAncestor(fg, GA_ROOT) : nullptr;
+
+    pos = json_appendf(reply, cap, pos, ",\"windows\":[");
+    for (size_t i = 0; i < count && pos + ROOM < cap; i++) {
+        const WindowInfo *w = &windows[i];
+        wchar_t process[MAX_PATH] = {}, title[256] = {};
+        DWORD   pid = 0;
+        GetWindowThreadProcessId(w->hwnd, &pid);
+        zones_get_process_name(w->hwnd, process, MAX_PATH);
+        GetWindowTextW(w->hwnd, title, 256);
+        const MonitorZones *mon = zones_get_monitor(w->hmon);
+        bool minimized  = IsIconic(w->hwnd) != 0;
+        bool maximized  = IsZoomed(w->hwnd) != 0;
+        bool fullscreen = w->fullscreen || (w->tiled && !minimized && !maximized &&
+                                            zones_window_overrides_zone(w->hwnd, mon, w->zone_idx));
+        bool on_top     = (GetWindowLongPtrW(w->hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0;
+
+        pos = json_appendf(reply, cap, pos, "%s{\"id\":%u,\"pid\":%lu,\"process\":", i > 0 ? "," : "",
+                           window_id(w->hwnd), pid);
+        pos = json_append_wide(reply, cap, pos, process);
+        pos = json_appendf(reply, cap, pos, ",\"title\":");
+        pos = json_append_wide(reply, cap, pos, title);
+        pos = json_appendf(reply, cap, pos, ",\"monitor\":");
+        pos = json_append_wide(reply, cap, pos, mon != nullptr ? mon->device_name : L"");
+        pos = json_appendf(reply, cap, pos,
+                           ",\"zone\":%zu,\"focused\":%s,\"hidden\":%s,\"floating\":%s,\"minimized\":%s,"
+                           "\"maximized\":%s,\"fullscreen\":%s,\"always_on_top\":%s}",
+                           w->tiled ? w->zone_idx + 1 : 0,
+                           w->hwnd == fg ? "true" : "false",
+                           IsWindowVisible(w->hwnd) ? "false" : "true",
+                           w->floating ? "true" : "false",
+                           minimized ? "true" : "false",
+                           maximized ? "true" : "false",
+                           fullscreen ? "true" : "false",
+                           on_top ? "true" : "false");
+    }
+    return json_appendf(reply, cap, pos, "]");
+}
+
+static void build_query_reply(char *reply, size_t cap, bool with_windows) {
     size_t pos = 0;
     HWND   fg  = GetForegroundWindow();
     bool   fg_float = (fg != nullptr && IsWindow(fg) && zones_is_floating(fg));
@@ -203,7 +271,11 @@ static void build_query_reply(char *reply, size_t cap) {
         pos = json_appendf(reply, cap, pos, "]}");
     }
 
-    json_appendf(reply, cap, pos, "]}\n");
+    pos = json_appendf(reply, cap, pos, "]");
+    if (with_windows) {
+        pos = append_windows(reply, cap, pos, fg);
+    }
+    json_appendf(reply, cap, pos, "}\n");
 }
 
 static size_t utf8_truncate_clean(const char *src, char *dst, size_t dst_cap, size_t max_chars) {
@@ -536,6 +608,87 @@ static void build_yasb_reply(const char *arg, char *reply, size_t cap) {
     json_appendf(reply, cap, pos, "}\n");
 }
 
+typedef struct {
+    HMONITOR hmon;
+    size_t   zone;
+    bool     tiled;
+} Place;
+
+static Place place_of(HWND hwnd) {
+    Place p = {};
+    p.tiled = zones_find_window(hwnd, &p.hmon, &p.zone, nullptr);
+    return p;
+}
+
+static bool same_place(Place a, Place b) {
+    return a.tiled == b.tiled && (!a.tiled || (a.hmon == b.hmon && a.zone == b.zone));
+}
+
+// Why a window is not where it was sent
+static const char *not_tiled_reason(HWND hwnd) {
+    return zones_is_floating(hwnd) ? "the window is floating" : "the window cannot be tiled";
+}
+
+static const char *snap_window(HWND hwnd, HMONITOR hmon, int zone, bool *moved) {
+    const MonitorZones *mon = zones_get_monitor(hmon);
+    if (zone < 1 || mon == nullptr || (size_t)zone > mon->zone_count) {
+        return "zone out of range for current layout";
+    }
+    Place before = place_of(hwnd), wanted = { .hmon = mon->handle, .zone = (size_t)(zone - 1), .tiled = true };
+    zones_add_window(wanted.hmon, wanted.zone, hwnd);
+    Place after = place_of(hwnd);
+    *moved = !same_place(before, after);
+    return same_place(after, wanted) ? nullptr
+         : after.tiled               ? "the window could not be placed there"
+                                     : not_tiled_reason(hwnd);
+}
+
+static const char *move_window(HWND hwnd, const char *direction, bool *moved) {
+    int dx = 0, dy = 0;
+    if (!parse_direction(direction, &dx, &dy)) {
+        return "direction must be left, right, up, or down";
+    }
+    Place before = place_of(hwnd);
+    zones_move_window_direction(hwnd, dx, dy);
+    Place after = place_of(hwnd);
+    *moved = !same_place(before, after);
+    return after.tiled ? nullptr : not_tiled_reason(hwnd);
+}
+
+static const char *send_window(HWND hwnd, const char *monitor, bool *moved) {
+    Place    place = place_of(hwnd);
+    HMONITOR from  = place.tiled ? place.hmon : MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+    HMONITOR to    = nullptr;
+    if (monitor[0] == '\0' || _stricmp(monitor, "next") == 0) {
+        to = zones_neighbor_monitor(from, 1);
+    } else if (_stricmp(monitor, "prev") == 0) {
+        to = zones_neighbor_monitor(from, -1);
+    } else {
+        MonitorZones *connected[MAX_MONITORS] = {};
+        size_t        count                   = connected_monitors(connected);
+        MonitorZones *mon                     = find_monitor(monitor, connected, count);
+        to = mon != nullptr ? mon->handle : nullptr;
+    }
+    const char *error = zones_send_to_monitor(hwnd, to);
+    *moved = error == nullptr && from != to;
+    return error;
+}
+
+// Commands about one window, for which "window" replaces the focused one
+static bool takes_window(const char *cmd) {
+    static const char *const NAMES[] = {
+        "snap", "move", "move_left", "move_right", "move_up", "move_down", "float", "toggle_float", "fullscreen",
+        "toggle_fullscreen", "close", "close_window", "minimize", "minimize_window", "maximize", "toggle_maximize",
+        "always_on_top", "toggle_always_on_top", "send_to_monitor", "send_to_next_monitor", "send_to_prev_monitor",
+    };
+    for (size_t i = 0; i < sizeof(NAMES) / sizeof(NAMES[0]); i++) {
+        if (_stricmp(cmd, NAMES[i]) == 0) {
+            return true;
+        }
+    }
+    return _strnicmp(cmd, "snap_zone_", 10) == 0;
+}
+
 static void dispatch_request(IpcRequest *req, void (*on_reload)(void)) {
     char cmd[64]  = {};
     char arg[128] = {};
@@ -545,9 +698,21 @@ static void dispatch_request(IpcRequest *req, void (*on_reload)(void)) {
     }
     json_extract_string(req->request, "arg", arg, sizeof(arg));
 
-    if (_stricmp(cmd, "query") == 0) {
+    HWND chosen = nullptr;
+    if (!json_extract_window(req->request, &chosen)) {
+        snprintf(req->reply, sizeof(req->reply), "{\"ok\":false,\"error\":\"no such window\"}\n");
+        return;
+    }
+    if (chosen != nullptr && !takes_window(cmd)) {
+        snprintf(req->reply, sizeof(req->reply), "{\"ok\":false,\"error\":\"this command does not take a window\"}\n");
+        return;
+    }
+
+    // "state" is what subscribers get. Without the windows, because their readers may have small buffers.
+    bool is_query = _stricmp(cmd, "query") == 0;
+    if (is_query || _stricmp(cmd, "state") == 0) {
         hooks_sync_virtual_desktop();
-        build_query_reply(req->reply, sizeof(req->reply));
+        build_query_reply(req->reply, sizeof(req->reply), is_query);
         return;
     }
 
@@ -576,10 +741,16 @@ static void dispatch_request(IpcRequest *req, void (*on_reload)(void)) {
         return;
     }
 
-    HWND     active = GetForegroundWindow();
+    HWND     active = chosen != nullptr ? chosen : GetForegroundWindow();
     HMONITOR hmon   = zones_get_target_monitor(active);
+    if (chosen != nullptr) {
+        Place place = place_of(chosen);
+        hmon = place.tiled ? place.hmon : MonitorFromWindow(chosen, MONITOR_DEFAULTTONEAREST);
+    }
 
-    bool ok        = true;
+    bool places = false; // The reply says whether the window is somewhere else now
+    bool moved  = false;
+    bool ok     = true;
     const char *err = nullptr;
 
     if (_stricmp(cmd, "layout") == 0) {
@@ -591,14 +762,10 @@ static void dispatch_request(IpcRequest *req, void (*on_reload)(void)) {
             err = "unknown layout";
         }
     } else if (_stricmp(cmd, "snap") == 0) {
-        int z = atoi(arg);
-        if (z >= 1 && z <= (int)CONFIG_MAX_ZONES) {
-            zones_add_window(hmon, (size_t)(z - 1), active);
-            overlay_update_selection_border();
-        } else {
-            ok  = false;
-            err = "zone must be 1..8";
-        }
+        err    = snap_window(active, hmon, atoi(arg), &moved);
+        ok     = err == nullptr;
+        places = true;
+        overlay_update_selection_border();
     } else if (_stricmp(cmd, "cycle") == 0) {
         if (_stricmp(arg, "prev") == 0) {
             zones_cycle_active_stack(active, -1);
@@ -614,15 +781,32 @@ static void dispatch_request(IpcRequest *req, void (*on_reload)(void)) {
             ok  = false;
             err = "cycle expects prev, next, or layout";
         }
-    } else if (_stricmp(cmd, "move") == 0) {
-        int dx = 0, dy = 0;
-        if (parse_direction(arg, &dx, &dy)) {
-            zones_move_window_direction(active, dx, dy);
-            overlay_update_selection_border();
-        } else {
-            ok  = false;
-            err = "direction must be left, right, up, or down";
-        }
+    } else if (_stricmp(cmd, "move") == 0 || _strnicmp(cmd, "move_", 5) == 0) {
+        err    = move_window(active, cmd[4] == '_' ? cmd + 5 : arg, &moved);
+        ok     = err == nullptr;
+        places = true;
+        overlay_update_selection_border();
+    } else if (_strnicmp(cmd, "send_to_", 8) == 0) {
+        err = _stricmp(cmd, "send_to_monitor") == 0      ? send_window(active, arg, &moved)
+            : _stricmp(cmd, "send_to_next_monitor") == 0 ? send_window(active, "next", &moved)
+            : _stricmp(cmd, "send_to_prev_monitor") == 0 ? send_window(active, "prev", &moved)
+                                                         : "unknown command";
+        ok     = err == nullptr;
+        places = true;
+        overlay_update_selection_border();
+    } else if (_stricmp(cmd, "close") == 0 || _stricmp(cmd, "close_window") == 0) {
+        err = zones_close_window(active);
+        ok  = err == nullptr;
+    } else if (_stricmp(cmd, "minimize") == 0 || _stricmp(cmd, "minimize_window") == 0) {
+        err = zones_minimize_window(active);
+        ok  = err == nullptr;
+    } else if (_stricmp(cmd, "maximize") == 0 || _stricmp(cmd, "toggle_maximize") == 0) {
+        err = zones_toggle_maximize(active);
+        ok  = err == nullptr;
+        overlay_update_selection_border();
+    } else if (_stricmp(cmd, "always_on_top") == 0 || _stricmp(cmd, "toggle_always_on_top") == 0) {
+        err = zones_toggle_always_on_top(active);
+        ok  = err == nullptr;
     } else if (_stricmp(cmd, "select") == 0) {
         int dx = 0, dy = 0;
         if (parse_direction(arg, &dx, &dy)) {
@@ -671,11 +855,7 @@ static void dispatch_request(IpcRequest *req, void (*on_reload)(void)) {
     } else if (_stricmp(cmd, "fullscreen") == 0 || _stricmp(cmd, "toggle_fullscreen") == 0) {
         zones_toggle_fullscreen(active);
         overlay_update_selection_border();
-    } else if (_stricmp(cmd, "move_left") == 0)   { zones_move_window_direction(active, -1,  0); overlay_update_selection_border(); }
-    else if (_stricmp(cmd, "move_right") == 0)    { zones_move_window_direction(active,  1,  0); overlay_update_selection_border(); }
-    else if (_stricmp(cmd, "move_up") == 0)       { zones_move_window_direction(active,  0, -1); overlay_update_selection_border(); }
-    else if (_stricmp(cmd, "move_down") == 0)     { zones_move_window_direction(active,  0,  1); overlay_update_selection_border(); }
-    else if (_stricmp(cmd, "select_left") == 0)   { zones_select_direction(-1,  0); overlay_show_explicit_selection(); }
+    } else if (_stricmp(cmd, "select_left") == 0) { zones_select_direction(-1,  0); overlay_show_explicit_selection(); }
     else if (_stricmp(cmd, "select_right") == 0)  { zones_select_direction( 1,  0); overlay_show_explicit_selection(); }
     else if (_stricmp(cmd, "select_up") == 0)     { zones_select_direction( 0, -1); overlay_show_explicit_selection(); }
     else if (_stricmp(cmd, "select_down") == 0)   { zones_select_direction( 0,  1); overlay_show_explicit_selection(); }
@@ -695,7 +875,9 @@ static void dispatch_request(IpcRequest *req, void (*on_reload)(void)) {
     else if (_stricmp(cmd, "cycle_next") == 0)    { zones_cycle_active_stack(active,  1); overlay_update_selection_border(); }
     else if (_stricmp(cmd, "cycle_layout") == 0)  { zones_cycle_layout(hmon); overlay_update_selection_border(); overlay_flash_layout(hmon); }
     else if (_strnicmp(cmd, "snap_zone_", 10) == 0 && cmd[10] >= '1' && cmd[10] <= '8' && cmd[11] == '\0') {
-        zones_add_window(hmon, (size_t)(cmd[10] - '1'), active);
+        err    = snap_window(active, hmon, cmd[10] - '0', &moved);
+        ok     = err == nullptr;
+        places = true;
         overlay_update_selection_border();
     } else if (_stricmp(cmd, "select_zone") == 0) {
         // "<zone>" on the active monitor, or "<monitor>:<zone>"
@@ -770,7 +952,8 @@ static void dispatch_request(IpcRequest *req, void (*on_reload)(void)) {
 
     if (ok) {
         overlay_reveal_selection_border();
-        snprintf(req->reply, sizeof(req->reply), "{\"ok\":true}\n");
+        snprintf(req->reply, sizeof(req->reply), "{\"ok\":true%s}\n",
+                 !places ? "" : moved ? ",\"moved\":true" : ",\"moved\":false");
     } else {
         snprintf(req->reply, sizeof(req->reply), "{\"ok\":false,\"error\":\"%s\"}\n",
                  err != nullptr ? err : "failed");
@@ -890,7 +1073,7 @@ static void send_state_to_subscribers(void) {
     if (req == nullptr) {
         return;
     }
-    strcpy(req->request, "{\"cmd\":\"query\"}");
+    strcpy(req->request, "{\"cmd\":\"state\"}");
     if (run_on_main_thread(req)) {
         broadcast_state(req->reply);
     }
@@ -913,7 +1096,7 @@ static bool add_subscriber(HANDLE pipe) {
     if (req == nullptr) {
         return false;
     }
-    strcpy(req->request, "{\"cmd\":\"query\"}");
+    strcpy(req->request, "{\"cmd\":\"state\"}");
     bool ok = run_on_main_thread(req) && pipe_send(pipe, req->reply);
     if (ok) {
         broadcast_state(req->reply); // Or the next change would repeat this line to the new one

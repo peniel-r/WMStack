@@ -5,6 +5,7 @@
 #include <ctype.h>
 #include <dwmapi.h>
 #include <math.h>
+#include <shellscalingapi.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -38,6 +39,7 @@ typedef struct {
     bool     has_last_desktop;
     bool     detached;          // Left its zone by being minimized or hidden; returns there when shown
     bool     minimized_in_zone; // Minimized together with others (Show Desktop); still in its stack
+    bool     made_topmost;      // By zones_toggle_always_on_top
 } WindowState;
 
 static WindowState g_win_states[MAX_WINDOW_STATES] = {};
@@ -1649,7 +1651,7 @@ static bool wcs_icontains(const wchar_t *haystack, const wchar_t *needle) {
     return false;
 }
 
-static bool get_window_process_basename(HWND hwnd, wchar_t *out_name, size_t out_cap) {
+bool zones_get_process_name(HWND hwnd, wchar_t *out_name, size_t out_cap) {
     if (out_name == nullptr || out_cap == 0) {
         return false;
     }
@@ -1682,7 +1684,9 @@ static bool get_window_process_basename(HWND hwnd, wchar_t *out_name, size_t out
     return true;
 }
 
-bool zones_is_manageable_window(HWND hwnd) {
+// A top-level window of an app: not part of the desktop, a tool window or one of WMStack's own
+static bool is_app_window(HWND hwnd, wchar_t class_name[static 128]) {
+    class_name[0] = L'\0';
     if (hwnd == nullptr || !IsWindow(hwnd)) {
         return false;
     }
@@ -1690,14 +1694,6 @@ bool zones_is_manageable_window(HWND hwnd) {
         return false;
     }
     if (GetAncestor(hwnd, GA_ROOT) != hwnd) {
-        return false;
-    }
-    if (is_window_floating(hwnd)) {
-        return false;
-    }
-
-    // Desktop membership is authoritative; cloaking alone is not window ownership.
-    if (!window_on_active_desktop(hwnd) || window_is_cloaked(hwnd)) {
         return false;
     }
 
@@ -1713,22 +1709,35 @@ bool zones_is_manageable_window(HWND hwnd) {
         return false;
     }
 
-    wchar_t class_name[128] = {};
-    bool has_class = GetClassNameW(hwnd, class_name, 128) > 0;
-    if (has_class) {
-        if (wcscmp(class_name, L"Shell_TrayWnd") == 0 ||
-            wcscmp(class_name, L"Shell_SecondaryTrayWnd") == 0 ||
-            wcscmp(class_name, L"Progman") == 0 ||
-            wcscmp(class_name, L"WorkerW") == 0 ||
-            wcscmp(class_name, L"TaskListThumbnailWnd") == 0 ||
-            wcscmp(class_name, L"NotifyIconOverflowWindow") == 0 ||
-            wcscmp(class_name, L"TopLevelWindowForOverflowXamlIsland") == 0 ||
-            wcscmp(class_name, L"Windows.UI.Core.CoreWindow") == 0 ||
-            wcscmp(class_name, L"#32768") == 0 ||
-            wcscmp(class_name, L"tooltips_class32") == 0) {
-            return false;
+    static const wchar_t *const SHELL_CLASSES[] = {
+        L"Shell_TrayWnd", L"Shell_SecondaryTrayWnd", L"Progman", L"WorkerW", L"TaskListThumbnailWnd",
+        L"NotifyIconOverflowWindow", L"TopLevelWindowForOverflowXamlIsland", L"Windows.UI.Core.CoreWindow",
+        L"#32768", L"tooltips_class32",
+    };
+    if (GetClassNameW(hwnd, class_name, 128) > 0) {
+        for (size_t i = 0; i < sizeof(SHELL_CLASSES) / sizeof(SHELL_CLASSES[0]); i++) {
+            if (wcscmp(class_name, SHELL_CLASSES[i]) == 0) {
+                return false;
+            }
         }
     }
+    return true;
+}
+
+bool zones_is_manageable_window(HWND hwnd) {
+    wchar_t class_name[128] = {};
+    if (!is_app_window(hwnd, class_name) || is_window_floating(hwnd)) {
+        return false;
+    }
+
+    // Desktop membership is authoritative; cloaking alone is not window ownership.
+    if (!window_on_active_desktop(hwnd) || window_is_cloaked(hwnd)) {
+        return false;
+    }
+
+    LONG_PTR style   = GetWindowLongPtrW(hwnd, GWL_STYLE);
+    LONG_PTR exstyle = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+    bool has_class   = class_name[0] != L'\0';
 
     const WMStackConfig *cfg = config_get();
 
@@ -1772,7 +1781,7 @@ bool zones_is_manageable_window(HWND hwnd) {
     // User-configured TOML exclusions: process executable names
     if (cfg->exclusions.process_count > 0) {
         wchar_t proc_name[MAX_PATH] = {};
-        if (get_window_process_basename(hwnd, proc_name, MAX_PATH)) {
+        if (zones_get_process_name(hwnd, proc_name, MAX_PATH)) {
             for (size_t i = 0; i < cfg->exclusions.process_count; i++) {
                 if (_wcsicmp(proc_name, cfg->exclusions.processes[i]) == 0) {
                     return false;
@@ -3013,7 +3022,7 @@ static const ConfigRule *find_matching_rule(HWND hwnd, const WMStackConfig *cfg)
 
         if (r->process[0] != L'\0') {
             if (!queried_proc) {
-                have_proc    = get_window_process_basename(hwnd, proc_name, MAX_PATH);
+                have_proc    = zones_get_process_name(hwnd, proc_name, MAX_PATH);
                 queried_proc = true;
             }
             if (!have_proc || _wcsicmp(proc_name, r->process) != 0) {
@@ -3863,8 +3872,264 @@ bool zones_set_layout_by_name(HMONITOR hmon, const char *name) {
     return true;
 }
 
+// ---------------------------------------------------------------------------
+// Commands for single windows
+// ---------------------------------------------------------------------------
+
+static const char *const REFUSED = "Windows refused; the app may be running as administrator";
+
+// Also takes dialogs and excluded windows, but never the desktop: closing that shuts down the PC
+static const char *find_command_target(HWND *hwnd) {
+    HWND    root            = *hwnd != nullptr ? GetAncestor(*hwnd, GA_ROOT) : nullptr;
+    wchar_t class_name[128] = {};
+    if (!is_app_window(root, class_name)) {
+        return "no such app window";
+    }
+    // Windows may not know the desktop of a dialog, but it knows that of its owner
+    if (!window_on_active_desktop(root) && !window_on_active_desktop(GetAncestor(root, GA_ROOTOWNER))) {
+        return "the window is on another virtual desktop";
+    }
+    *hwnd = root;
+    return nullptr;
+}
+
+// As from the title bar, so that the app can answer in its own way, such as closing to the tray
+static const char *post_system_command(HWND hwnd, WPARAM command) {
+    return PostMessageW(hwnd, WM_SYSCOMMAND, command, 0) ? nullptr : REFUSED;
+}
+
+const char *zones_close_window(HWND hwnd) {
+    const char *error = find_command_target(&hwnd);
+    if (error != nullptr) {
+        return error;
+    }
+    if (!IsWindowEnabled(hwnd)) {
+        SetForegroundWindow(GetLastActivePopup(hwnd));
+        return "a dialog of the window is still open";
+    }
+    return post_system_command(hwnd, SC_CLOSE);
+}
+
+const char *zones_minimize_window(HWND hwnd) {
+    const char *error = find_command_target(&hwnd);
+    if (error != nullptr) {
+        return error;
+    }
+    if (IsIconic(hwnd)) {
+        return nullptr;
+    }
+    if ((GetWindowLongPtrW(hwnd, GWL_STYLE) & WS_MINIMIZEBOX) == 0) {
+        return "the window cannot be minimized";
+    }
+    motion_cancel(hwnd);
+    size_t mon_idx = 0, zone_idx = 0;
+    const ZoneStack *z = find_stack(g_monitors, g_monitor_count, hwnd, &mon_idx, &zone_idx);
+    if (z != nullptr && z->windows[z->active_idx] != hwnd) {
+        // Only the active window of a stack leaves it on its own once it is minimized
+        bool hidden = !IsWindowVisible(hwnd);
+        detach_window(hwnd, mon_idx, zone_idx);
+        if (hidden) {
+            stack_show(hwnd, SW_SHOWMINNOACTIVE); // Back on the taskbar
+            return nullptr;
+        }
+    }
+    return post_system_command(hwnd, SC_MINIMIZE);
+}
+
+const char *zones_toggle_maximize(HWND hwnd) {
+    const char *error = find_command_target(&hwnd);
+    if (error != nullptr) {
+        return error;
+    }
+    if (IsIconic(hwnd)) {
+        return "the window is minimized";
+    }
+    HMONITOR hmon   = nullptr;
+    size_t zone_idx = 0;
+    bool tiled      = zones_find_window(hwnd, &hmon, &zone_idx, nullptr);
+    motion_cancel(hwnd);
+    if (IsZoomed(hwnd)) {
+        MonitorZones *mon = tiled ? zones_get_monitor(hmon) : nullptr;
+        if (mon == nullptr) {
+            return post_system_command(hwnd, SC_RESTORE);
+        }
+        return zones_snap_window(hwnd, mon->handle, mon->zones[zone_idx].rect) ? nullptr : REFUSED;
+    }
+    if ((GetWindowLongPtrW(hwnd, GWL_STYLE) & WS_MAXIMIZEBOX) == 0) {
+        return "the window cannot be maximized";
+    }
+    if (tiled) {
+        zones_activate_window(hwnd); // It may be hidden in its stack
+    }
+    return post_system_command(hwnd, SC_MAXIMIZE);
+}
+
+static bool set_topmost(HWND hwnd, bool on) {
+    return SetWindowPos(hwnd, on ? HWND_TOPMOST : HWND_NOTOPMOST, 0, 0, 0, 0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS) != 0;
+}
+
+const char *zones_toggle_always_on_top(HWND hwnd) {
+    const char *error = find_command_target(&hwnd);
+    if (error != nullptr) {
+        return error;
+    }
+    bool on = (GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST) == 0;
+    if (!set_topmost(hwnd, on)) {
+        return REFUSED;
+    }
+    WindowState *st = get_or_create_window_state(hwnd);
+    if (st != nullptr) {
+        st->made_topmost = on;
+    }
+    return nullptr;
+}
+
+HMONITOR zones_neighbor_monitor(HMONITOR hmon, int delta) {
+    HMONITOR connected[MAX_MONITORS] = {};
+    size_t   count = 0, at = 0;
+    for (size_t i = 0; i < g_monitor_count; i++) {
+        if (g_monitors[i].connected) {
+            at = g_monitors[i].handle == hmon ? count : at;
+            connected[count++] = g_monitors[i].handle;
+        }
+    }
+    return count == 0 ? nullptr : connected[(at + (delta >= 0 ? 1 : count - 1)) % count];
+}
+
+// Offset that leaves the same share of the free space on both sides
+static LONG carry_offset(LONG offset, LONG free_from, LONG free_to) {
+    if (free_from <= 0 || free_to <= 0) {
+        return 0;
+    }
+    double share = (double)offset / free_from;
+    return (LONG)lround(fmin(fmax(share, 0.0), 1.0) * free_to);
+}
+
+// The same place on another work area: a window in the corner stays there. `scale` is that of the text.
+static RECT carry_rect(RECT rc, RECT from, RECT to, double scale) {
+    LONG w = rc.right - rc.left, h = rc.bottom - rc.top;
+    LONG to_w = to.right - to.left, to_h = to.bottom - to.top;
+    LONG new_w = (LONG)lround(fmin(w * scale, to_w)), new_h = (LONG)lround(fmin(h * scale, to_h));
+    LONG left  = to.left + carry_offset(rc.left - from.left, from.right - from.left - w, to_w - new_w);
+    LONG top   = to.top + carry_offset(rc.top - from.top, from.bottom - from.top - h, to_h - new_h);
+    return (RECT){ left, top, left + new_w, top + new_h };
+}
+
+static UINT monitor_dpi(HMONITOR hmon) {
+    UINT x = 96, y = 96;
+    return SUCCEEDED(GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &x, &y)) ? x : 96;
+}
+
+static const char *carry_window(HWND hwnd, const MonitorZones *from, const MonitorZones *to) {
+    WindowState *st = find_window_state(hwnd);
+    bool fullscreen = st != nullptr && st->is_fullscreen;
+    bool maximized  = IsZoomed(hwnd);
+    motion_cancel(hwnd);
+    if (fullscreen) {
+        zones_toggle_fullscreen(hwnd);
+    }
+    if (maximized) {
+        ShowWindow(hwnd, SW_RESTORE);
+    }
+    RECT rc = {};
+    GetWindowRect(hwnd, &rc);
+    rc = carry_rect(rc, from->work_area, to->work_area, (double)monitor_dpi(to->handle) / monitor_dpi(from->handle));
+    bool placed = true;
+    for (int i = 0; i < 2 && placed; i++) { // Apps change their size themselves when the scaling changes
+        placed = SetWindowPos(hwnd, nullptr, rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top,
+                              SWP_NOZORDER | SWP_NOACTIVATE) != 0;
+    }
+    if (placed && st != nullptr) {
+        st->original_rect     = rc;
+        st->has_original_rect = true;
+        st->has_last_zone     = false; // Tiling it again must not send it back
+    }
+    if (maximized) {
+        ShowWindow(hwnd, SW_MAXIMIZE);
+    }
+    if (fullscreen) {
+        zones_toggle_fullscreen(hwnd);
+    }
+    return placed ? nullptr : REFUSED;
+}
+
+const char *zones_send_to_monitor(HWND hwnd, HMONITOR hmon) {
+    const char *error = find_command_target(&hwnd);
+    if (error != nullptr) {
+        return error;
+    }
+    MonitorZones *to = zones_get_monitor(hmon);
+    if (to == nullptr) {
+        return "unknown monitor";
+    }
+    HMONITOR at = nullptr;
+    bool tiled  = zones_find_window(hwnd, &at, nullptr, nullptr);
+    if (!tiled) {
+        at = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+    }
+    if (at == to->handle) {
+        return nullptr;
+    }
+    if (IsIconic(hwnd)) {
+        return "the window is minimized";
+    }
+    if (!tiled) {
+        const MonitorZones *from = zones_get_monitor(at);
+        return from != nullptr ? carry_window(hwnd, from, to) : "unknown monitor";
+    }
+    zones_add_window(to->handle, find_least_populated_zone(to), hwnd);
+    return zones_find_window(hwnd, &at, nullptr, nullptr) && at == to->handle ? nullptr
+                                                                              : "the window could not be placed there";
+}
+
+typedef struct {
+    HWND   windows[512];
+    size_t count;
+} WindowList;
+
+static BOOL CALLBACK collect_window_proc(HWND hwnd, LPARAM lparam) {
+    WindowList *list = (WindowList *)lparam;
+    wchar_t class_name[128] = {};
+    if ((IsWindowVisible(hwnd) || hidden_is_tracked(hwnd)) && is_app_window(hwnd, class_name)) {
+        list->windows[list->count++] = hwnd;
+    }
+    return list->count < sizeof(list->windows) / sizeof(list->windows[0]);
+}
+
+size_t zones_list_windows(WindowInfo *out, size_t cap) {
+    if (!g_desktop_ready) {
+        return 0;
+    }
+    WindowList list = {};
+    EnumWindows(collect_window_proc, (LPARAM)&list);
+    size_t count = 0;
+    for (size_t i = 0; i < list.count && count < cap; i++) {
+        WindowInfo info = { .hwnd = list.windows[i] };
+        info.tiled      = zones_find_window(info.hwnd, &info.hmon, &info.zone_idx, nullptr);
+        const WindowState *st = find_window_state(info.hwnd);
+        info.floating   = st != nullptr && st->is_floating;
+        info.fullscreen = st != nullptr && st->is_fullscreen;
+        if (!info.tiled) {
+            RECT rc = {};
+            if (window_is_cloaked(info.hwnd) || !window_on_active_desktop(info.hwnd) ||
+                !GetWindowRect(info.hwnd, &rc) || IsRectEmpty(&rc)) {
+                continue; // On another desktop, suspended, or a helper that nobody can see
+            }
+            info.hmon = MonitorFromWindow(info.hwnd, MONITOR_DEFAULTTONEAREST);
+        }
+        out[count++] = info;
+    }
+    return count;
+}
+
 void zones_shutdown(void) {
     restore_all_windows();
+    for (size_t i = 0; i < g_win_state_count; i++) {
+        if (g_win_states[i].made_topmost && IsWindow(g_win_states[i].hwnd)) {
+            set_topmost(g_win_states[i].hwnd, false); // Nothing else could undo it
+        }
+    }
     while (g_desktops != nullptr) {
         DesktopState *next = g_desktops->next;
         free(g_desktops);

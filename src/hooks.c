@@ -448,6 +448,9 @@ static VOID CALLBACK pending_show_timer_proc(
         if (now >= g_pending_show[i].due_tick) {
             HWND target = g_pending_show[i].hwnd;
             g_pending_show[i] = g_pending_show[--g_pending_show_count];
+            if (IsIconic(target)) {
+                continue; // It is tiled once it is restored
+            }
             if (zones_on_window_shown(target)) {
                 any_stacked = true;
             }

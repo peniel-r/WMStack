@@ -102,7 +102,7 @@ This builds a release package, copies it to `%LOCALAPPDATA%\Programs\wmstack`, a
 | <kbd>Win</kbd> + <kbd>Alt</kbd> + <kbd>R</kbd> | Reset zone sizes on the active monitor to the layout preset |
 | <kbd>Win</kbd> + <kbd>Alt</kbd> + <kbd>Q</kbd> | Restore all hidden windows and Windows Snap, then quit |
 
-All of these can be changed in the [`[keybindings]`](#keybindings) section.
+All of these can be changed in the [`[keybindings]`](#keybindings) section. Closing, minimizing and maximizing a window, keeping it on top and sending it to another monitor have no shortcut until you give them one there.
 
 Window movement and zone selection enter the opposite edge zone on the destination monitor, keeping the closest row or column. If there is no monitor in that direction, they wrap on the current monitor as before. Selecting an empty zone leaves the focused window unchanged; selection never moves windows between stacks.
 
@@ -156,7 +156,9 @@ wmstack.exe [options]
                         (layout <name>, layout_picker, edit_layout, snap <1..8>,
                          select_zone [<monitor>:]<1..8>, stack_picker, cycle <prev|next|layout>,
                          move/select/swap/grow/shrink <left|right|up|down>, last,
-                         reset, float, fullscreen, reload, quit, query, yasb, subscribe)
+                         reset, float, fullscreen, close, minimize, maximize, always_on_top,
+                         send_to_monitor [<monitor>|next|prev], reload, quit, query, yasb, subscribe)
+                        Add --window <id> to use another window than the focused one
   --config <path>       Load a specific wmstack.toml
   --keep-windows-snap   Do not disable native Windows Snap / Win+Arrows
   --version, -v         Print the version and exit
@@ -165,9 +167,11 @@ wmstack.exe [options]
 
 `select_zone 2` selects a zone on the active monitor. Put a monitor in front to select one elsewhere: `primary`, `secondary`, its number or its device name, as in `select_zone secondary:2` or `select_zone \\.\DISPLAY2:2`.
 
-`query` prints the monitors, layouts, zones and active windows as one line of JSON. `yasb [active|primary|secondary|1..16]` prints a flat status-bar JSON payload (layout glyph, short layout name, monochrome zone strip, stack position, float/fullscreen mode and tooltips) and degrades gracefully when WMStack is offline. `subscribe` prints the `query` line right away and again whenever something changes, until you stop it. Up to 8 programs can subscribe at a time.
+`snap`, `move`, `send_to_monitor`, `float`, `fullscreen`, `close`, `minimize`, `maximize` and `always_on_top` act on the focused window, or on the one after `--window`, as in `snap 2 --window 132456`. IDs come from `query`. In your own JSON requests, write `"window": 132456`. The replies to `snap`, `move` and `send_to_monitor` say `"moved": true` or `false`, and every command that fails gives the reason in `error`, for example that the window is floating.
 
-A companion console-subsystem client, `wmstackc.exe <cmd> [arg]`, is built and installed next to `wmstack.exe` for status bars and scripts so background polling with `CREATE_NO_WINDOW` never triggers Windows' GUI app-starting cursor spinner.
+`query` prints the monitors, layouts and zones as one line of JSON, and `windows` with every app window on the current virtual desktop, from top to bottom: `id`, `pid`, `process`, `title`, `monitor`, `zone` (0 if it is not tiled) and whether it is `focused`, `hidden` in its stack, `floating`, `minimized`, `maximized`, `fullscreen` or `always_on_top`. `yasb [active|primary|secondary|1..16]` prints a flat status-bar JSON payload (layout glyph, short layout name, monochrome zone strip, stack position, float/fullscreen mode and tooltips) and degrades gracefully when WMStack is offline. `subscribe` prints the same line as `query`, but without `windows`, right away and again whenever something changes, until you stop it. Up to 8 programs can subscribe at a time.
+
+A companion console-subsystem client, `wmstackc.exe <cmd> [arg] [--window <id>]`, is built and installed next to `wmstack.exe` for status bars and scripts so background polling with `CREATE_NO_WINDOW` never triggers Windows' GUI app-starting cursor spinner.
 
 Only one copy of WMStack runs at a time.
 
@@ -317,6 +321,14 @@ last_window  = "Win+Alt+Backspace"
 stack_picker = "Win+Alt+S"
 edit_layout  = "Win+Alt+E"
 quit         = "Win+Alt+Q"
+
+# No shortcut until you choose one
+close_window         = "none"
+minimize_window      = "none"
+toggle_maximize      = "none"   # a tiled window goes back to its zone
+toggle_always_on_top = "none"   # ends when WMStack quits
+send_to_next_monitor = "none"   # to the emptiest zone there; floating windows keep their place and size
+send_to_prev_monitor = "none"
 ```
 
 If you give an action the default shortcut of another one, that other action loses it.

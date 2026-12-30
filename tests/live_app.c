@@ -33,7 +33,14 @@ static const char *TEST_CONFIG =
     "enabled = false\n"
     "[[rules]]\n"
     "class = \"WMStackLiveTestOwner\"\n"
-    "zone = 1\n";
+    "zone = 1\n"
+    "[keybindings]\n"
+    "send_to_next_monitor = \"Ctrl+F13\"\n"
+    "send_to_prev_monitor = \"Ctrl+F14\"\n"
+    "toggle_always_on_top = \"Ctrl+F15\"\n"
+    "toggle_maximize = \"Ctrl+F16\"\n"
+    "minimize_window = \"Ctrl+F17\"\n"
+    "close_window = \"Ctrl+F18\"\n";
 
 typedef struct {
     BOOL  arranging, dock_moving, snap_sizing;
@@ -182,12 +189,15 @@ static bool wmstack_running(void) {
     return mutex != nullptr;
 }
 
-static bool send(const char *cmd, const char *arg, char *reply, size_t cap) {
+static bool send(const char *cmd, const char *arg, HWND hwnd, char *reply, size_t cap) {
     wchar_t name[64] = {};
     ipc_get_pipe_name(name, 64);
     char   payload[512] = {};
     size_t pos = (size_t)snprintf(payload, sizeof(payload), "{\"cmd\":\"%s\",\"arg\":", cmd);
     pos = ipc_json_append_escaped(payload, sizeof(payload), pos, arg);
+    if (hwnd != nullptr) {
+        pos += (size_t)snprintf(payload + pos, sizeof(payload) - pos, ",\"window\":%u", (unsigned)(uintptr_t)hwnd);
+    }
     snprintf(payload + pos, sizeof(payload) - pos, "}\n");
 
     AllowSetForegroundWindow(ASFW_ANY);
@@ -209,19 +219,24 @@ static bool send(const char *cmd, const char *arg, char *reply, size_t cap) {
 
 static bool command(const char *cmd, const char *arg) {
     char reply[8192] = {};
-    return send(cmd, arg, reply, sizeof(reply)) && strstr(reply, "\"ok\":true") != nullptr;
+    return send(cmd, arg, nullptr, reply, sizeof(reply)) && strstr(reply, "\"ok\":true") != nullptr;
+}
+
+static bool moves(const char *cmd, const char *arg, HWND hwnd) {
+    char reply[8192] = {};
+    return send(cmd, arg, hwnd, reply, sizeof(reply)) && strstr(reply, "\"moved\":true") != nullptr;
 }
 
 static bool answers(void) {
     char reply[8192] = {};
-    return send("query", "", reply, sizeof(reply)) && strstr(reply, "\"monitors\"") != nullptr;
+    return send("query", "", nullptr, reply, sizeof(reply)) && strstr(reply, "\"monitors\"") != nullptr;
 }
 
 // Zones on `device`, or 0 if WMStack does not list it
 static size_t zone_count(const char *device) {
     char reply[8192] = {}, key[128] = {};
     ipc_json_append_escaped(key, sizeof(key), 0, device);
-    if (!send("query", "", reply, sizeof(reply))) {
+    if (!send("query", "", nullptr, reply, sizeof(reply))) {
         return 0;
     }
     const char *p = strstr(reply, key);
@@ -519,6 +534,86 @@ static void test_moving_between(const Screen *p, const Screen *s, HWND pw, HWND 
     check_fit(pw, p, 1, "and fits after it is dragged back");
 }
 
+static RECT frame_of(HWND hwnd) {
+    RECT rc = {};
+    DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, &rc, sizeof(rc));
+    return rc;
+}
+
+static bool inside(RECT rc, const Screen *m) {
+    return rc.left >= m->work.left - 2 && rc.top >= m->work.top - 2 && rc.right <= m->work.right + 2 &&
+           rc.bottom <= m->work.bottom + 2;
+}
+
+// Expects `pw` in zone 1 of the primary monitor
+static void test_sending(const Screen *p, const Screen *s, HWND pw) {
+    report(moves("send_to_monitor", s->device, pw), "a tiled window can be sent to a monitor by its name");
+    if (!report(WAIT(fits_zone(pw, s, 1) || fits_zone(pw, s, 2)), "and fits a zone there")) {
+        show_misfit(pw, s);
+    }
+    report(!moves("send_to_monitor", s->device, pw), "sending it where it is moves nothing");
+    report(moves("send_to_next_monitor", "", pw) && WAIT(fits_zone(pw, p, 1) || fits_zone(pw, p, 2)),
+           "the next monitor after the last is the first");
+
+    REQUIRE(focus(pw) && command("float", ""));
+    settle(200);
+    SetWindowPos(pw, nullptr, p->work.right - 620, p->work.bottom - 420, 600, 400, SWP_NOZORDER | SWP_NOACTIVATE);
+    settle(100);
+    RECT before = frame_of(pw);
+    report(moves("send_to_monitor", "secondary", pw), "a floating window can be sent too");
+    settle(200);
+    RECT   there = frame_of(pw);
+    double scale = (double)s->dpi / p->dpi;
+    bool ok = report(inside(there, s) && fabs((there.right - there.left) - (before.right - before.left) * scale) < 40 &&
+                     there.right > (s->work.left + s->work.right) / 2 && there.bottom > (s->work.top + s->work.bottom) / 2,
+                     "it keeps its size in the other scaling, and its corner");
+    if (!ok) {
+        show_misfit(pw, s);
+    }
+    PostMessageW(pw, WM_SYSCOMMAND, SC_MAXIMIZE, 0);
+    REQUIRE(WAIT(IsZoomed(pw)));
+    report(moves("send_to_monitor", "primary", pw) && WAIT(IsZoomed(pw)) &&
+           MonitorFromWindow(pw, MONITOR_DEFAULTTONEAREST) == p->handle, "a maximized one arrives maximized");
+    PostMessageW(pw, WM_SYSCOMMAND, SC_RESTORE, 0);
+    REQUIRE(WAIT(!IsZoomed(pw)));
+    settle(200);
+    RECT back = frame_of(pw);
+    ok = report(inside(back, p) && labs((back.right - back.left) - (before.right - before.left)) < 40,
+                "and has its old size once it is restored");
+    if (!ok) {
+        show_misfit(pw, p);
+    }
+    REQUIRE(focus(pw) && command("float", ""));
+    REQUIRE(snap_to(pw, p, 1));
+}
+
+static bool shortcut(HWND hwnd, WORD vk) {
+    REQUIRE(focus(hwnd));
+    key(VK_CONTROL, true);
+    key(vk, true);
+    key(vk, false);
+    key(VK_CONTROL, false);
+    return true;
+}
+
+static bool fits_any(HWND hwnd, const Screen *m) {
+    return fits_zone(hwnd, m, 1) || fits_zone(hwnd, m, 2);
+}
+
+// Expects `hwnd` tiled on the primary monitor, and closes it
+static void test_shortcuts(const Screen *p, const Screen *s, HWND hwnd) {
+    report(shortcut(hwnd, VK_F13) && WAIT(fits_any(hwnd, s)), "shortcut: send to the next monitor");
+    report(shortcut(hwnd, VK_F14) && WAIT(fits_any(hwnd, p)), "shortcut: send to the previous monitor");
+    report(shortcut(hwnd, VK_F15) && WAIT((GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0),
+           "shortcut: always on top");
+    report(shortcut(hwnd, VK_F16) && WAIT(IsZoomed(hwnd)), "shortcut: maximize");
+    report(shortcut(hwnd, VK_F16) && WAIT(fits_any(hwnd, p)), "shortcut: back to the zone");
+    report(shortcut(hwnd, VK_F17) && WAIT(IsIconic(hwnd)), "shortcut: minimize");
+    PostMessageW(hwnd, WM_SYSCOMMAND, SC_RESTORE, 0);
+    REQUIRE(WAIT(fits_any(hwnd, p)));
+    report(shortcut(hwnd, VK_F18) && WAIT(!IsWindow(hwnd)), "shortcut: close");
+}
+
 static void test_editor(const Screen *s, HWND sw) {
     REQUIRE(snap_to(sw, s, 1));
     report(command("edit_layout", ""), "the layout editor opens");
@@ -631,8 +726,12 @@ static void test_displays(void) {
     check_fit(top, &s, 1, "and so does one on the other monitor");
 
     test_moving_between(&p, &s, po->hwnd[0], top);
+    test_sending(&p, &s, po->hwnd[0]);
     test_editor(&s, top);
     test_unplug(&p, &s, so);
+    Owner *last = start_owner("keys", 1, p.work.left + 100, p.work.top + 100);
+    REQUIRE(WAIT(fits_any(last->hwnd[0], &p)));
+    test_shortcuts(&p, &s, last->hwnd[0]);
 
     report(command("quit", "") && app_exited(5000), "WMStack quits");
     stop_owners();
