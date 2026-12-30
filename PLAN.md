@@ -1,6 +1,6 @@
 # WMStack Roadmap
 
-Everything on this list is implemented. Sections 1–9 keep the original reason and design sketch of each feature, so they describe WMStack as it was before; where the result differs, a note says so. The [README](README.md) describes how WMStack works now.
+Everything on this list is implemented, except #14, which is planned for 0.6.0. Sections 1–9 keep the original reason and design sketch of each feature, so they describe WMStack as it was before; where the result differs, a note says so. The [README](README.md) describes how WMStack works now.
 
 | # | Feature | Effort | Depends on |
 | --- | --- | --- | --- |
@@ -17,6 +17,7 @@ Everything on this list is implemented. Sections 1–9 keep the original reason 
 | 11 | [Mouse and stacks (implemented)](#11-mouse-and-stacks) | — | — |
 | 12 | [Pickers, tray and layout editor (implemented)](#12-pickers-tray-and-layout-editor) | — | — |
 | 13 | [Responsiveness and diagnostics (implemented)](#13-responsiveness-and-diagnostics) | — | — |
+| 14 | [Session restore (planned for 0.6.0)](#14-session-restore) | — | #4, #9 |
 
 ---
 
@@ -200,6 +201,109 @@ Set `virtual_desktops = false` for the shared-state behavior. Reloading a change
 - The hidden-window journal is written in batches, but always before a window is hidden.
 - A notification names unknown settings and unusable values in `wmstack.toml`.
 - The IPC server accepts several clients and drops those that send nothing for 2 seconds.
+
+---
+
+## 14. Session restore
+
+**Why:** Only each monitor's layout and zone sizes survive a restart (#4, #7). Everything else is rebuilt from the Z-order: `zones_arrange_existing_windows()` drops windows into the least-populated zones, so stacks, the order inside them, the active window of each stack, the workspace each window was on, floating windows and the selected zone are lost every time WMStack quits, crashes, is updated with `build.ps1 -Install` or the user signs out. The README says so today: "The windows of a workspace are not remembered after WMStack quits".
+
+**Two cases, in this order**
+
+1. **WMStack restarts, the apps keep running** (quit, crash, kill, update). The windows still exist with the same handles. This is cheap, exact and covers most restarts. It is the 0.6.0 goal.
+2. **The apps are gone too** (sign-out, reboot). Windows come back with new handles, minutes apart, if the app or Windows reopens them. WMStack can only guess which new window was which. Proposed as opt-in in 0.6.0 (see open questions). WMStack never starts apps itself.
+
+**What is saved**
+
+For each virtual desktop (`DesktopState`, keyed by its GUID), monitor (`monitor_id`, falling back to `device_name`, as `state.toml` does) and workspace:
+- the layout name, and for dynamic layouts the zone rects (`Workspace.rects` already holds them for workspaces that are not shown)
+- each zone's windows in stack order, and which one is active
+- the focused window of the workspace, which workspace is shown and the selected zone
+
+For each window: the handle, process ID and class (the journal's identity check, because Windows reuses handles), the process name (`zones_get_process_name()`), the AppUserModelID for UWP windows (all of them are `ApplicationFrameHost.exe`), and the title (see open questions). Plus its own state from `WindowState`: floating with its `original_rect`, a title bar chosen with `toggle_title_bar`, and `detached` with its last place, so a minimized window still goes back to its zone. Fullscreen, maximized and always on top are not restored: the first two belong to the app, the last is undone on quit on purpose.
+
+**File**
+
+- `%APPDATA%\wmstack\session.toml`, separate from `state.toml`, which keeps its format and its job. A `version = 1` line at the top; another version, or a file that does not parse, is ignored and the start falls back to today's behavior.
+- Read with tomlc17, which already parses `wmstack.toml`, instead of a third hand-written parser. Written by hand like `state.toml`: temp file, then `MoveFileExW(..., MOVEFILE_WRITE_THROUGH)`.
+- Written about 2 s after the last change (one timer, like the journal's `JOURNAL_DELAY_MS`), and always once on quit and on `WM_ENDSESSION` **before** `restore_all_windows()`, which shows every hidden window and empties the away list. After a crash or a kill the last timed write is what comes back.
+- Capped at 1024 windows (`MAX_AWAY`). Windows that are excluded, elevated or not manageable are never written.
+
+**Restoring, case 1**
+
+- Runs once at start, after `zones_recover_orphaned_windows()` has shown last run's hidden windows. It has to come inside the first `zones_apply_config(&cfg, true)`: that call sets each monitor's layout through `zones_set_layout_ex()`, which arranges every untracked window at once. So for each monitor the session's layout is set first (it wins over `state.toml`), the session's windows are placed, and only then does `zones_arrange_existing_windows()` take the rest by Z-order as today.
+- A saved window counts only if `IsWindow`, process ID and class still match. Its desktop must be the same GUID (`desktops_get_window_id()`); WMStack still never moves a window between desktops.
+- Only the current desktop's state exists at start. The saved state of every other desktop waits, keyed by GUID, and is used when `zones_sync_virtual_desktop()` first switches to that desktop, before its windows are arranged.
+- Windows of the shown workspace are placed with `zones_add_window()` in stack order, then `active_idx` is set and the rest hidden through the journal (journal on disk before any hide, as now). Windows of other workspaces become away windows (`put_away()`) and are hidden the same way.
+- Dynamic layouts: the saved rects are used only if they still tile the work area (`tiles_*` checks); a saved window that is gone closes its zone the way a closed window does. If the rects do not fit, the windows join in saved order with `join_tiles()`.
+- A layout that no longer exists, or a zone number past the layout's zones, falls back to the saved layout name lookup (`try_resolve_layout_by_name()`), then the default layout, then the last zone, as rules do now.
+- A saved monitor that is not connected: its windows are arranged as today. Keeping them parked until it returns, as unplugging does now (`parked`), is left for later.
+- Windows are placed at once, without motion: there is no "from" to show (DESIGN V-rules), and dozens of springs at login would break W5.
+- One notification, only if something was restored and nothing else is shown: "Put 14 windows back where they were." It joins the existing order in `main.c` after config problems and recovery.
+
+**Restoring, case 2 (if accepted)**
+
+- Saved windows that did not match at start wait in a list of pending places for `restore_session_wait` seconds (proposed 120).
+- `zones_on_window_shown()` asks that list before rules and auto-tile. A new window matches a pending one when process name and class (and AUMID, if any) are equal; the title picks among several (equal, then one containing the other), and saved order breaks ties. Each pending place is used once.
+- The window then goes to that desktop, monitor, workspace and zone. If its saved workspace is not shown, it becomes an away window at once.
+- When the wait ends, the list is dropped and everything works as today.
+
+**Rules and other settings**
+
+- A `float = true` rule always wins; a floating window from the session stays floating.
+- Otherwise the session wins over a rule's `zone`, `monitor` and `layout` for windows it knows, because it is what the user last chose. (Open question.)
+- With `virtual_desktops = false`, only the shared state is saved and the desktop GUID is not checked.
+- `Restore All Windows` and quitting still restore every window as today. The session file is not changed by `Restore All Windows`, so the next start can still put them back.
+
+**Config and IPC**
+
+```toml
+[general]
+restore_session      = "running"  # "off" | "running" (case 1) | "reopened" (cases 1 and 2)
+restore_session_wait = 120        # seconds to wait for reopened windows, case 2 only
+```
+
+- `wmstack msg session save` writes the file now, `wmstack msg session forget` deletes it. Both are for scripts and for the live test.
+- README: the line about workspaces not being remembered changes; `session.toml` joins the files listed under troubleshooting, with how to delete it.
+
+**Done when:** after quitting and starting WMStack again, every still-open window is on the same desktop, monitor, workspace, zone and stack position, with the same active windows and floats; the same holds after it was ended in Task Manager, from the last save; a missing window, monitor or layout never leaves a window hidden or a zone empty; and a damaged `session.toml` changes nothing but a fallback to today's behavior.
+
+### Open questions
+
+1. **Reopened windows (case 2):** in 0.6.0 as opt-in, or later? It needs titles on disk and will sometimes guess wrong for apps with many alike windows (browsers, Explorer, terminals).
+2. **Default:** `"running"` on by default, or `"off"` until it has been used for a while?
+3. **Titles on disk:** window titles can hold document names or mail subjects. Save them only with `"reopened"`, and otherwise keep only handle, process ID, class and process name?
+4. **Rules or session:** should a rule's `zone`/`monitor` win over where the user last put the window?
+
+### Tests
+
+Automatic, in the existing style:
+
+- **`test-session`** (new, `tests/session.c`, includes `zones.c` like `tests/dynamic_layouts.c`, windows on a desktop that is never shown, its own `%APPDATA%`):
+  - round trip: stacks, order, active window, floats with `original_rect`, toggled title bars, detached windows, selected zone, workspaces and their focused window
+  - a window whose handle was reused (other process ID or class) is not restored
+  - a removed or renamed layout, a zone number past the end, an unknown monitor and an unknown desktop all fall back without stranding a window hidden
+  - dynamic layouts: saved rects restored; one saved window missing closes its zone; rects that no longer tile fall back to `join_tiles()` in order
+  - windows of another workspace are journaled before they are hidden (the file shows them before `ShowWindow(SW_HIDE)` runs)
+  - an empty, truncated, oversized or wrong-version `session.toml` is ignored
+  - the saved state of a second desktop is used on the first switch to it, and not before
+  - the save on quit happens before `restore_all_windows()`, so the file still has the workspaces
+  - case 2 matching: process plus class plus title, two windows of one app with different titles, two alike windows by saved order, the AUMID of two UWP apps, and nothing matched after `restore_session_wait`
+- **`test-recovery`** gains a step: after the kill, the next start shows the hidden windows **and** puts them back in their stacks.
+- **`live_app session`** (new mode of `tests/live_app.c`, real `wmstack.exe`): build stacks on two workspaces, float one window, cycle a stack, quit with the quit action, start again and compare `wmstack msg query` before and after; then the same with `TerminateProcess`; with `"reopened"`, close the test windows, restart, reopen them and check their places, and check that a window opened after the wait is tiled as today.
+- **`test-displays`** gains: restart with one monitor turned off; its windows are arranged on the others, none stays hidden.
+- `zig build test-compile`, `test-desktops`, `test-features`, `test-events`, `test-dynamic` and `test-look` still pass.
+
+By hand on Windows 11 (add to "Testing still owed" until done):
+
+- [ ] Sign out and in, and restart the PC, with Windows' "restart apps" on: which windows come back, and where
+- [ ] Apps with many alike windows: Chrome or Edge, Explorer, Windows Terminal, VS Code
+- [ ] UWP windows: Settings, Calculator
+- [ ] An administrator window stays untiled and is not written to the file
+- [ ] Two virtual desktops: their GUIDs and windows after a restart of WMStack and after a reboot
+- [ ] Monitors at 100%, 150% and 200%, and a different monitor arrangement than when saved
+- [ ] The notification: light, dark and a contrast theme, as DESIGN.md asks
+- [ ] Start time with about 50 windows: nothing animates and nothing flashes
 
 ---
 
