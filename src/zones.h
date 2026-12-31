@@ -105,6 +105,7 @@ size_t zones_get_layout_zones(LayoutId layout, Zone out[MAX_ZONES_PER_LAYOUT]); 
 
 const wchar_t *zones_layout_name(LayoutId layout);
 bool zones_layout_is_dynamic(LayoutId layout); // Its zones, and their numbers, change with the windows
+bool zones_find_layout(const char *name, LayoutId *out); // By its name in wmstack.toml or on screen
 LayoutId zones_get_layout(HMONITOR hmon);
 LayoutId zones_set_layout(HMONITOR hmon, LayoutId layout);
 RECT zones_compute_pixel_rect(RECT work_area, Zone zone);

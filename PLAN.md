@@ -18,6 +18,7 @@ Everything on this list is implemented. #14 is built for 0.6.0 and passes its au
 | 12 | [Pickers, tray and layout editor (implemented)](#12-pickers-tray-and-layout-editor) | — | — |
 | 13 | [Responsiveness and diagnostics (implemented)](#13-responsiveness-and-diagnostics) | — | — |
 | 14 | [Session restore (implemented, testing owed)](#14-session-restore) | — | #4, #9 |
+| 15 | [Settings window (implemented)](#15-settings-window) | — | #1, #12 |
 
 ---
 
@@ -311,6 +312,20 @@ By hand on Windows 11 (add to "Testing still owed" until done):
 - [ ] Monitors at 100%, 150% and 200%, and a different monitor arrangement than when saved
 - [ ] The notification: light, dark and a contrast theme, as DESIGN.md asks
 - [ ] Start time with about 50 windows: nothing animates and nothing flashes
+
+---
+
+## 15. Settings window
+
+**Why:** Every option was only in `wmstack.toml`, so you had to know its name and look up its values.
+
+- One window lists every key that `config.c` knows. The list is in `settings_table.h`, and `test-desktops` fails if a key or a shortcut is missing from it.
+- `config_edit.c` replaces a single value in the text of the file and checks the result before writing it, so comments and order stay. A file with an error is never written to.
+- Saving waits for the last click of a series (150 to 420 ms), because applying settings can move windows. The change is visible at once.
+- WMStack compares a hash of the file, so the watcher does not apply a second time what Settings has just saved.
+- The default layout only counts for monitors without a remembered one, so choosing a layout also switches the monitor the window is on.
+- <kbd>Ctrl</kbd>+<kbd>,</kbd> would have been taken away from every other app, so the shortcut is <kbd>Win</kbd>+<kbd>Alt</kbd>+<kbd>,</kbd>.
+- Without modal dialogs: while one is open, WMStack would miss shortcuts and commands. Removing something needs a second click instead.
 
 ---
 

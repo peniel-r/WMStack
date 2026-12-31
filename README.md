@@ -100,6 +100,7 @@ This builds a release package, copies it to `%LOCALAPPDATA%\Programs\wmstack`, a
 | <kbd>Win</kbd> + <kbd>Alt</kbd> + <kbd>F</kbd> | Float the focused window, or tile it again |
 | <kbd>Win</kbd> + <kbd>Alt</kbd> + <kbd>Enter</kbd> | Toggle fullscreen for the focused window |
 | <kbd>Win</kbd> + <kbd>Alt</kbd> + <kbd>E</kbd> | Open the [layout editor](#layout-editor) |
+| <kbd>Win</kbd> + <kbd>Alt</kbd> + <kbd>,</kbd> | Open or close [Settings](#settings) |
 | <kbd>Win</kbd> + <kbd>Alt</kbd> + <kbd>Shift</kbd> + <kbd>←</kbd> <kbd>→</kbd> <kbd>↑</kbd> <kbd>↓</kbd> | Grow the selected zone's edge; hold to keep going |
 | <kbd>Win</kbd> + <kbd>Alt</kbd> + <kbd>Ctrl</kbd> + <kbd>Shift</kbd> + <kbd>←</kbd> <kbd>→</kbd> <kbd>↑</kbd> <kbd>↓</kbd> | Shrink the selected zone's edge; hold to keep going |
 | <kbd>Win</kbd> + <kbd>Alt</kbd> + <kbd>R</kbd> | Reset zone sizes on the active monitor to the layout preset |
@@ -188,14 +189,26 @@ In `master_stack` and `bsp` every window has a zone of its own. A new window get
 - A layout has at most 8 zones, each at least 10% of the screen wide and tall.
 - <kbd>Enter</kbd> adds the result to `wmstack.toml` as a new layout and switches to it. <kbd>Esc</kbd> cancels.
 
+### Settings
+
+<kbd>Win</kbd>+<kbd>Alt</kbd>+<kbd>,</kbd> or **Settings** in the tray menu opens a window with everything that `wmstack.toml` can hold: layouts, windows, mouse, appearance, shortcuts, rules and exclusions.
+
+- Every change is saved in `wmstack.toml` and applied at once, also with `watch_config = false`. Only the value itself is replaced, so your comments and the order of the file stay.
+- Changes you make in the file show up in the open window. While the file has an error, Settings shows it and saves nothing.
+- Choosing a layout makes it the default and switches the monitor that the window is on.
+- To change a shortcut, click it and press the new keys. <kbd>Backspace</kbd> removes it, <kbd>Esc</kbd> keeps the old one.
+- **Reset** appears next to settings that differ from the default.
+- With the keyboard: arrow keys or <kbd>Tab</kbd> to move, <kbd>Enter</kbd> to change, <kbd>←</kbd> / <kbd>→</kbd> for numbers, <kbd>Delete</kbd> to reset or remove, <kbd>Ctrl</kbd>+<kbd>Tab</kbd> for the next page, <kbd>Esc</kbd> to close.
+
 ### Tray menu
 
 Click the tray icon to pick a layout from thumbnails, or double-click it for the next layout. Right-click it for:
 
 - **Layout (Active Monitor)**: choose or edit a layout for the monitor you are working on
 - **Workspace (Active Monitor)**: switch that monitor to another workspace
-- **Override Windows Snap**: turn native Snap suppression on or off
+- **Override Windows Snap**: turn native Snap suppression on or off, also in `wmstack.toml`
 - **Start with Windows**: add or remove WMStack from `HKCU\...\Run`
+- **Settings**: open the [Settings](#settings) window
 - **Open Config** / **Reload Config**
 - **Restore All Windows**: restore hidden windows from every desktop's stacks and workspaces without changing focus
 - **Exit WMStack**
@@ -206,7 +219,7 @@ Click the tray icon to pick a layout from thumbnails, or double-click it for the
 wmstack.exe [options]
 
   msg <cmd> [arg]       Send a command to the running instance over its named pipe
-                        (layout <name>, layout_picker, edit_layout, snap <1..8>,
+                        (layout <name>, layout_picker, edit_layout, settings, snap <1..8>,
                          select_zone [<monitor>:]<1..8>, stack_picker, cycle <prev|next|layout>,
                          move/select/swap/grow/shrink <left|right|up|down>, last,
                          reset, float, fullscreen, close, minimize, maximize, always_on_top, title_bar,
@@ -248,7 +261,7 @@ WMStack looks for `wmstack.toml` in these places, in order:
 3. `%APPDATA%\wmstack\wmstack.toml` (created with defaults on first run)
 4. `%USERPROFILE%\.config\wmstack\wmstack.toml`
 
-Saving the file applies it automatically. With `[general] watch_config = false`, choose **Reload Config** from the tray menu instead. The fully commented reference is [`wmstack.toml`](wmstack.toml). The sections below cover each part.
+Saving the file applies it automatically. With `[general] watch_config = false`, choose **Reload Config** from the tray menu instead. The [Settings](#settings) window changes the same file. The fully commented reference is [`wmstack.toml`](wmstack.toml). The sections below cover each part.
 
 <details>
 <summary><b><code>[general]</code></b></summary>
@@ -391,6 +404,7 @@ swap_left    = "Win+Alt+Ctrl+Left"         # also swap_right, swap_up, swap_down
 last_window  = "Win+Alt+Backspace"
 stack_picker = "Win+Alt+S"
 edit_layout  = "Win+Alt+E"
+settings     = "Win+Alt+,"
 quit         = "Win+Alt+Q"
 
 # No shortcut until you choose one
@@ -513,6 +527,9 @@ src/
 ├── style.h     Contrast themes and readable text colors
 ├── panel.c/h   Stack picker and layout picker
 ├── editor.c/h  Layout editor
+├── settings.c/h Settings window
+├── settings_table.h What the Settings window lists
+├── config_edit.c/h Changes single values in wmstack.toml
 ├── ipc.c/h     Named-pipe commands from other processes
 └── tray.c/h    Notification-area icon, menu, autostart, toast notifications
 ```

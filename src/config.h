@@ -76,7 +76,8 @@ typedef enum HotkeyAction : int {
     ACTION_NEXT_WORKSPACE       = 64,
     ACTION_PREV_WORKSPACE       = 65,
     ACTION_LAST_WORKSPACE       = 66,
-    ACTION_COUNT                = 67
+    ACTION_SETTINGS             = 67,
+    ACTION_COUNT                = 68
 } HotkeyAction;
 
 static_assert(ACTION_SNAP_ZONE_8 - ACTION_SNAP_ZONE_1 + 1 == CONFIG_MAX_ZONES,
@@ -103,6 +104,7 @@ typedef struct {
     wchar_t    name[64];
     size_t     zone_count;
     ConfigZone zones[CONFIG_MAX_ZONES];
+    int        entry; // Its place among the [[layouts]] of the file, from 0
 } ConfigCustomLayout;
 
 typedef struct {
@@ -186,6 +188,7 @@ typedef struct {
     bool    has_float;
     bool    hide_title_bar;
     bool    has_hide_title_bar;
+    int     entry; // Its place among the [[rules]] of the file, from 0
 } ConfigRule;
 
 typedef struct {
@@ -231,12 +234,47 @@ typedef struct {
     ConfigCustomLayout    custom_layouts[CONFIG_MAX_CUSTOM_LAYOUTS];
     size_t                rule_count;
     ConfigRule            rules[CONFIG_MAX_RULES];
+    uint64_t              file_hash; // Of the text it was read from
     size_t                diagnostic_count; // Unknown keys and unusable values found in the file
     char                  diagnostics[400]; // The first few, readable
 } WMStackConfig;
 
+typedef enum {
+    KEY_BOOL,
+    KEY_INT,
+    KEY_NUMBER,
+    KEY_TEXT,
+    KEY_CHOICE,
+    KEY_COLOR,
+    KEY_COLOR_OR_ACCENT,
+    KEY_LIST,
+    KEY_PADDING,
+    KEY_RADIUS,
+    KEY_SESSION, // One of the choices, or true or false
+} KeyKind;
+
+typedef struct {
+    const char *path;
+    KeyKind     kind;
+    double      min;
+    double      max;
+    const char *choices; // Separated by |
+} KnownKey;
+
+// Every setting except [keybindings], [[layouts]] and [[rules]]
+const KnownKey *config_known_key(size_t index); // nullptr after the last one
+const KnownKey *config_find_key(const char *path);
+
+// A setting as the user would type it, without quotes, e.g. "8", "true" or "#141A24". Not for lists.
+void config_value_text(const WMStackConfig *cfg, const char *path, char *out, size_t cap);
+// The same text as TOML. False, with a reason, if the setting does not take it.
+bool config_value_toml(const char *path, const char *text, char *out, size_t cap, char *err_buf, size_t err_cap);
+void config_quote(const char *text, char *out, size_t cap); // As a TOML string
+
 void config_set_defaults(WMStackConfig *cfg);
 bool config_parse_keychord(const char *str, KeyChord *out_chord);
+// "none" if it is not bound. False if the key has no name in wmstack.toml.
+bool config_format_keychord(KeyChord chord, char *out, size_t cap);
 const char *config_action_name(HotkeyAction action); // TOML key, e.g. "cycle_layout"
 
 // Keeps only the conflicts the user has not been told about yet and remembers them in

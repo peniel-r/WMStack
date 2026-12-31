@@ -253,6 +253,14 @@ static void send_harmless_key(void) {
     SendInput(2, inputs, sizeof(INPUT));
 }
 
+bool hooks_take_focus(HWND hwnd) {
+    if (SetForegroundWindow(hwnd) && GetForegroundWindow() == hwnd) {
+        return true;
+    }
+    send_harmless_key(); // Windows allows it after input of our own
+    return SetForegroundWindow(hwnd) != 0;
+}
+
 static HotkeyAction match_configured_keybinding(DWORD vk, UINT active_mods) {
     HotkeyAction found = ACTION_NONE;
     AcquireSRWLockShared(&g_kbd_lock);
@@ -272,6 +280,16 @@ static HotkeyAction match_configured_keybinding(DWORD vk, UINT active_mods) {
 
 static bool repeats_while_held(HotkeyAction action) {
     return action >= ACTION_GROW_LEFT && action <= ACTION_SHRINK_DOWN;
+}
+
+static void *volatile g_capture_hwnd = nullptr;
+
+void hooks_capture_shortcut(HWND hwnd) {
+    InterlockedExchangePointer(&g_capture_hwnd, hwnd);
+}
+
+static bool is_modifier_key(DWORD vk) {
+    return vk == VK_LWIN || vk == VK_RWIN || (vk >= VK_SHIFT && vk <= VK_MENU) || (vk >= VK_LSHIFT && vk <= VK_RMENU);
 }
 
 static LRESULT CALLBACK low_level_kbd_proc(int code, WPARAM wparam, LPARAM lparam) {
@@ -312,6 +330,16 @@ static LRESULT CALLBACK low_level_kbd_proc(int code, WPARAM wparam, LPARAM lpara
             }
             if ((GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0) {
                 active_mods |= MOD_SHIFT;
+            }
+
+            if (!is_modifier_key(vk) && !g_swallowed_vk[vk]) {
+                HWND capture = InterlockedExchangePointer(&g_capture_hwnd, nullptr);
+                if (capture != nullptr) {
+                    g_swallowed_vk[vk] = true;
+                    send_harmless_key();
+                    PostMessageW(capture, WM_WMSTACK_CAPTURED, active_mods, (LPARAM)vk);
+                    return 1;
+                }
             }
 
             HotkeyAction action = match_configured_keybinding(vk, active_mods);

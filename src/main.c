@@ -21,6 +21,7 @@
 #include "overlay.h"
 #include "panel.h"
 #include "session.h"
+#include "settings.h"
 #include "tray.h"
 #include "zones.h"
 
@@ -345,6 +346,16 @@ static void reload_config_live_ex(bool from_watcher) {
             tray_notify(L"WMStack Config Error", werr, true);
         }
         g_last_reload_failed = true;
+        settings_config_changed(err_msg);
+        return;
+    }
+    // The watcher also sees what Settings has just written and applied
+    if (from_watcher && next_cfg.file_hash == config_get()->file_hash &&
+        _wcsicmp(next_cfg.config_path, config_get_path()) == 0) {
+        if (g_last_reload_failed) {
+            g_last_reload_failed = false;
+            settings_config_changed(nullptr);
+        }
         return;
     }
 
@@ -355,6 +366,7 @@ static void reload_config_live_ex(bool from_watcher) {
                         L"Virtual desktop isolation could not be initialized. Configuration was not changed.", true);
         }
         g_last_reload_failed = true;
+        settings_config_changed("virtual desktops could not be set up.");
         return;
     }
 
@@ -380,6 +392,7 @@ static void reload_config_live_ex(bool from_watcher) {
     register_fallback_hotkeys(&next_cfg, failed);
     overlay_invalidate_cache();
     overlay_reveal_selection_border();
+    settings_config_changed(nullptr);
 
     if (notify_config_problems(&next_cfg)) {
         return;
@@ -619,6 +632,10 @@ static void handle_hotkey(WPARAM action_id) {
             editor_open(zones_get_target_monitor(active));
             return;
 
+        case ACTION_SETTINGS:
+            settings_toggle(zones_get_focused_monitor(active));
+            return;
+
         case ACTION_CLOSE_WINDOW:
             zones_close_window(active);
             return;
@@ -703,6 +720,7 @@ static void print_help(const WMStackConfig *cfg) {
         "  Win + Alt + Backspace         : Back to the previously focused window\n"
         "  Win + Alt + S       : Choose a window of the stack\n"
         "  Win + Alt + E       : Edit the layout\n"
+        "  Win + Alt + ,       : Settings\n"
         "  Win + Alt + Shift+Arrows      : Grow selected zone edge\n"
         "  Win + Alt + Ctrl+Shift+Arrows : Shrink selected zone edge\n"
         "  Win + Alt + R       : Reset zone sizes to layout preset\n"
@@ -827,6 +845,7 @@ int main(int argc, char *argv[]) {
         goto shutdown;
     }
     editor_init(on_layout_saved);
+    settings_init(reload_config_auto);
     config_watcher_sync(&cfg);
 
     // Apply config & auto-arrange existing windows after internal windows are registered. Windows that
@@ -905,6 +924,7 @@ shutdown:
     ipc_shutdown();
     unregister_all_hotkeys();
     config_watcher_stop();
+    settings_close();
     editor_close();
     panel_close();
     hooks_shutdown();

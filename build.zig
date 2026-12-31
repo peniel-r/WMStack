@@ -41,6 +41,8 @@ pub fn build(b: *std.Build) !void {
         .files = &.{
             "src/main.c",
             "src/config.c",
+            "src/config_edit.c",
+            "src/settings.c",
             "src/desktops.c",
             "src/zones.c",
             "src/overlay.c",
@@ -95,7 +97,7 @@ pub fn build(b: *std.Build) !void {
     }{
         .{ .name = "virtual_desktops", .sources = &.{ "tests/virtual_desktops.c", "src/motion.c" }, .with_config = false },
         .{ .name = "cross_monitor", .sources = &.{ "tests/cross_monitor.c", "src/desktops.c", "src/motion.c" }, .with_config = false },
-        .{ .name = "desktop_config", .sources = &.{ "tests/desktop_config.c", "src/config.c" }, .with_config = true },
+        .{ .name = "desktop_config", .sources = &.{ "tests/desktop_config.c", "src/config.c", "src/config_edit.c" }, .with_config = true },
     };
     const compile_step = b.step("test-compile", "Compile every test without running it");
     const test_step = b.step("test-desktops", "Run virtual desktop and configuration regression tests");
@@ -239,6 +241,8 @@ pub fn build(b: *std.Build) !void {
             .files = &.{
                 b.fmt("tests/{s}.c", .{feature_test.name}),
                 "src/config.c",
+                "src/config_edit.c",
+                "src/settings.c",
                 "src/desktops.c",
                 "src/zones.c",
                 "src/motion.c",

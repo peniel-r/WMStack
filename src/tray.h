@@ -25,6 +25,7 @@ typedef struct {
 bool tray_init(HINSTANCE hinstance, const char *version, TrayCallbacks callbacks);
 void tray_shutdown(void);
 
+bool tray_enable_dark_menus(void); // Menus follow the app theme from now on; true if that is dark
 HWND tray_get_hwnd(void);
 void tray_notify(const wchar_t *title, const wchar_t *message, bool is_error);
 

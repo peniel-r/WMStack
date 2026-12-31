@@ -19,6 +19,9 @@ constexpr UINT WM_WMSTACK_HOTKEY = WM_APP + 0x42;
 // Marks keystrokes sent by WMStack itself, which the keyboard hook lets through
 constexpr ULONG_PTR WMSTACK_SYNTHETIC_TAG = 0x574D5354u; // 'WMST'
 
+// Gives a window the keyboard focus, also after a shortcut that Windows did not see
+bool hooks_take_focus(HWND hwnd);
+
 void hooks_disable_windows_snap(void);
 void hooks_restore_windows_snap(void);
 void hooks_set_override_windows_snap(bool enable);
@@ -29,6 +32,10 @@ void hooks_restore_focus_follows_mouse(void);
 
 bool hooks_init(bool override_windows_snap, UINT drag_modifier_vk);
 void hooks_shutdown(void);
+// The next shortcut pressed goes to `hwnd` as WM_WMSTACK_CAPTURED (modifiers, key) instead of doing
+// anything. nullptr stops waiting.
+constexpr UINT WM_WMSTACK_CAPTURED = WM_APP + 0x43;
+void hooks_capture_shortcut(HWND hwnd);
 void hooks_apply_keybindings(void); // Take over the shortcuts of the current config
 void hooks_repeat_done(void);
 

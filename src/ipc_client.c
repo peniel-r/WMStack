@@ -71,7 +71,7 @@ int ipc_client_main(int argc, char *argv[]) {
         cmd_idx = 1;
     }
     if (argc <= cmd_idx || strcmp(argv[cmd_idx], "--help") == 0 || strcmp(argv[cmd_idx], "-h") == 0) {
-        fputs("Usage: wmstackc <layout|layout_picker|edit_layout|snap|select_zone|stack_picker|cycle|move|select|swap|last|grow|shrink|reset|float|fullscreen|close|minimize|maximize|always_on_top|title_bar|send_to_monitor|workspace|send_to_workspace|session|reload|quit|query|yasb|subscribe> [arg] [--window <id>]\n", stderr);
+        fputs("Usage: wmstackc <layout|layout_picker|edit_layout|settings|snap|select_zone|stack_picker|cycle|move|select|swap|last|grow|shrink|reset|float|fullscreen|close|minimize|maximize|always_on_top|title_bar|send_to_monitor|workspace|send_to_workspace|session|reload|quit|query|yasb|subscribe> [arg] [--window <id>]\n", stderr);
         return (argc > cmd_idx) ? 0 : 1;
     }
 

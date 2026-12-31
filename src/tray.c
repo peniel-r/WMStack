@@ -1,10 +1,12 @@
 #include "tray.h"
 #include "config.h"
+#include "config_edit.h"
 #include "editor.h"
 #include "hooks.h"
 #include "overlay.h"
 #include "panel.h"
 #include "resource.h"
+#include "settings.h"
 #include "zones.h"
 
 #include <shellapi.h>
@@ -33,6 +35,7 @@ enum TrayMenuId : UINT {
     IDM_RESTORE_ALL          = 1005,
     IDM_EXIT                 = 1006,
     IDM_EDIT_LAYOUT          = 1007,
+    IDM_SETTINGS             = 1008,
     IDM_LAYOUT_BASE          = 2000,
     IDM_WORKSPACE_BASE       = 2100,
 };
@@ -50,7 +53,7 @@ static bool          g_ignore_button_up    = false;   // Second half of a double
 
 // Native menus follow the dark app theme only when asked to, through uxtheme exports that have no
 // name. They exist since Windows 10 1809; without them the menu simply stays light.
-static bool enable_dark_menus(void) {
+bool tray_enable_dark_menus(void) {
     typedef LONG(WINAPI * RtlGetVersionFn)(OSVERSIONINFOW *);
     typedef int(WINAPI * SetPreferredAppModeFn)(int);
     typedef void(WINAPI * FlushMenuThemesFn)(void);
@@ -186,7 +189,7 @@ void tray_notify(const wchar_t *title, const wchar_t *message, bool is_error) {
 
 static void show_context_menu(void) {
     bool ready = hooks_sync_virtual_desktop();
-    bool dark  = enable_dark_menus();
+    bool dark  = tray_enable_dark_menus();
     HBITMAP pictures[MAX_LAYOUTS] = {};
     HMENU menu = CreatePopupMenu();
     if (menu == nullptr) {
@@ -242,6 +245,12 @@ static void show_context_menu(void) {
     AppendMenuW(menu, auto_flags, IDM_TOGGLE_AUTOSTART, L"Start with Windows");
 
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    char    chord[64]  = {};
+    wchar_t label[96]  = {};
+    KeyChord shortcut  = config_get()->keybindings[ACTION_SETTINGS];
+    config_format_keychord(shortcut, chord, sizeof(chord));
+    swprintf(label, 96, shortcut.bound ? L"Settings\t%hs" : L"Settings", chord);
+    AppendMenuW(menu, MF_STRING, IDM_SETTINGS, label);
     AppendMenuW(menu, MF_STRING, IDM_OPEN_CONFIG,   L"Open Config (wmstack.toml)");
     AppendMenuW(menu, MF_STRING, IDM_RELOAD_CONFIG, L"Reload Config");
     AppendMenuW(menu, MF_STRING, IDM_RESTORE_ALL,   L"Restore All Windows");
@@ -297,9 +306,29 @@ static void handle_menu_command(UINT cmd_id) {
     }
 
     switch (cmd_id) {
-        case IDM_TOGGLE_SNAP_OVERRIDE:
-            hooks_set_override_windows_snap(!hooks_get_override_windows_snap());
+        case IDM_TOGGLE_SNAP_OVERRIDE: {
+            // Saved, or the next reload would undo it
+            bool target   = !hooks_get_override_windows_snap();
+            char err[256] = {};
+            if (config_edit_set("general.override_windows_snap", target ? "true" : "false", err, sizeof(err))) {
+                if (g_callbacks.on_auto_reload_config != nullptr) {
+                    g_callbacks.on_auto_reload_config();
+                }
+            } else {
+                wchar_t wide[256] = {};
+                MultiByteToWideChar(CP_UTF8, 0, err, -1, wide, 255);
+                tray_notify(L"WMStack: changed until the next reload", wide, true);
+            }
+            hooks_set_override_windows_snap(target); // Also with --keep-windows-snap
             break;
+        }
+
+        case IDM_SETTINGS: {
+            POINT pt = {};
+            GetCursorPos(&pt);
+            settings_open(MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST));
+            break;
+        }
 
         case IDM_TOGGLE_AUTOSTART: {
             bool target = !is_autostart_enabled();

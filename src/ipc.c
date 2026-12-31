@@ -1,5 +1,6 @@
 #include "ipc.h"
 #include "editor.h"
+#include "settings.h"
 #include "hooks.h"
 #include "overlay.h"
 #include "panel.h"
@@ -1011,6 +1012,11 @@ static void dispatch_request(IpcRequest *req, void (*on_reload)(void)) {
                 overlay_show_stack_indicator_for_selected();
             }
         }
+        snprintf(req->reply, sizeof(req->reply), "{\"ok\":true}\n");
+        return;
+    } else if (_stricmp(cmd, "settings") == 0) {
+        panel_close();
+        settings_toggle(hmon);
         snprintf(req->reply, sizeof(req->reply), "{\"ok\":true}\n");
         return;
     } else if (_stricmp(cmd, "edit_layout") == 0) {

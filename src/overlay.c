@@ -5,6 +5,7 @@
 #include "ipc.h"
 #include "motion.h"
 #include "panel.h"
+#include "settings.h"
 #include "style.h"
 #include "zones.h"
 
@@ -1154,6 +1155,7 @@ static LRESULT CALLBACK highlight_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, L
 // One frame of everything this file and the pickers animate; returns true while there is more to come
 static bool overlay_step(void) {
     bool more = panel_step();
+    more |= settings_step();
     if (g_border_visible && glide_step(&g_border_glide)) {
         BorderLook look = g_border_drawn;
         look.rc         = g_border_glide.value;

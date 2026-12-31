@@ -1,6 +1,8 @@
 // Link with src/config.c and the project's tomlc17 library (zig build test-desktops).
 // All fixtures and any config fallback writes are confined to a temporary APPDATA.
 #include "../src/config.h"
+#include "../src/config_edit.h"
+#include "../src/settings_table.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -161,6 +163,149 @@ static void test_append_layout(void) {
     puts("PASS a saved layout is added without touching the rest of the file");
 }
 
+static void write_file(const char *text) {
+    FILE *file = _wfopen(config_path, L"wb");
+    CHECK(file != nullptr && fputs(text, file) >= 0 && fclose(file) == 0);
+}
+
+static bool file_is(const char *expected) {
+    static char text[8192];
+    FILE  *file = _wfopen(config_path, L"rb");
+    CHECK(file != nullptr);
+    size_t size = fread(text, 1, sizeof(text) - 1, file);
+    fclose(file);
+    text[size] = '\0';
+    if (strcmp(text, expected) != 0) {
+        fprintf(stderr, "expected:\n%s\nfound:\n%s\n", expected, text);
+        return false;
+    }
+    return true;
+}
+
+static void test_settings_screen_lists_everything(void) {
+    WMStackConfig cfg = {};
+    config_set_defaults(&cfg);
+    for (size_t k = 0; config_known_key(k) != nullptr; k++) {
+        const KnownKey *key = config_known_key(k);
+        size_t found = 0;
+        for (size_t i = 0; i < SETTING_COUNT; i++) {
+            found += strcmp(SETTINGS[i].path, key->path) == 0;
+        }
+        if (found != 1) {
+            fprintf(stderr, "%s is on the Settings screen %zu times\n", key->path, found);
+        }
+        CHECK(found == 1);
+        if (key->kind == KEY_LIST) {
+            continue;
+        }
+        char text[128] = {}, toml[256] = {}, error[256] = {};
+        config_value_text(&cfg, key->path, text, sizeof(text));
+        CHECK(text[0] != '\0' && config_value_toml(key->path, text, toml, sizeof(toml), error, sizeof(error)));
+    }
+    for (size_t i = 0; i < SETTING_COUNT; i++) { // Every choice offered is one that is accepted
+        char choices[256] = {}, toml[256] = {}, error[256] = {};
+        snprintf(choices, sizeof(choices), "%s", SETTINGS[i].choices != nullptr ? SETTINGS[i].choices : "");
+        for (char *rest = nullptr, *c = strtok_s(choices, "|", &rest); c != nullptr; c = strtok_s(nullptr, "|", &rest)) {
+            *strchr(c, '=') = '\0';
+            CHECK(config_value_toml(SETTINGS[i].path, c, toml, sizeof(toml), error, sizeof(error)));
+        }
+    }
+    for (int a = 1; a < ACTION_COUNT; a++) {
+        CHECK(ACTION_LABELS[a] != nullptr);
+        char text[64] = {};
+        KeyChord back = {};
+        CHECK(config_format_keychord(cfg.keybindings[a], text, sizeof(text)) && config_parse_keychord(text, &back));
+        CHECK(back.vk == cfg.keybindings[a].vk && back.modifiers == cfg.keybindings[a].modifiers);
+    }
+    CHECK(cfg.keybindings[ACTION_SETTINGS].vk == VK_OEM_COMMA && cfg.keybindings[ACTION_SETTINGS].modifiers == (MOD_WIN | MOD_ALT));
+    puts("PASS the Settings screen lists every setting and shortcut");
+}
+
+static void test_edit_settings(void) {
+    char error[256] = {};
+    WMStackConfig cfg = expect_config("file to edit",
+        "# Mine\r\n[general] # x = [1]\r\nauto_arrange = true # keep\r\ncorner_radius   = \"auto\"\r\n\r\n# About spacing\r\n[spacing]\r\n"
+        "zone_gap_px = 8", true);
+    config_set_current(&cfg);
+    CHECK(config_edit_set("general.auto_arrange", "false", error, sizeof(error)));
+    CHECK(config_edit_set("general.corner_radius", "12", error, sizeof(error)));
+    CHECK(config_edit_set("general.animations", "false", error, sizeof(error)));      // Not in the file yet
+    CHECK(config_edit_set("spacing.edge_padding", "2%", error, sizeof(error)));       // After a line without an end
+    CHECK(config_edit_set("overlay.active_fill", "#010203", error, sizeof(error)));   // A new section
+    CHECK(config_edit_set_shortcut(ACTION_QUIT, (KeyChord){ MOD_WIN | MOD_ALT, VK_OEM_5, true }, error, sizeof(error)));
+    CHECK(file_is("# Mine\r\n[general] # x = [1]\r\nauto_arrange = false # keep\r\ncorner_radius   = 12\r\nanimations = false\r\n\r\n"
+                  "# About spacing\r\n[spacing]\r\nzone_gap_px = 8\r\nedge_padding = \"2%\"\r\n\r\n[overlay]\r\nactive_fill = \"#010203\"\r\n"
+                  "\r\n[keybindings]\r\nquit = \"Win+Alt+\\\\\"\r\n"));
+    CHECK(config_load(config_path, &cfg, error, sizeof(error)) && cfg.diagnostic_count == 0);
+    CHECK(!cfg.auto_arrange && cfg.corner_radius == 12 && !cfg.animations && cfg.keybindings[ACTION_QUIT].vk == VK_OEM_5);
+
+    // What a setting does not take is refused, and so is a file with an error
+    CHECK(!config_edit_set("spacing.zone_gap_px", "900", error, sizeof(error)) && strstr(error, "0 to 200") != nullptr);
+    CHECK(!config_edit_set("spacing.zone_gap_px", "8\nb = 1", error, sizeof(error)));
+    write_file("[general\nauto_arrange = true\n");
+    CHECK(!config_edit_set("general.auto_arrange", "false", error, sizeof(error)) && error[0] != '\0');
+    CHECK(file_is("[general\nauto_arrange = true\n"));
+
+    // Look-alikes in strings, comments and other tables stay as they are
+    const char *tricky = "[exclusions]\n# titles = []\ntitles = [ # one ] here\n  \"a ] \\\" b\", 'c # d',\n]\nclasses = [\"x\"]\n"
+                         "[[rules]]\nprocess = \"a\"\ntitle = \"\"\"\n[general]\nauto_arrange = true\n\"\"\"\n";
+    write_file(tricky);
+    static wchar_t list[2][CONFIG_EXCLUSION_LEN] = { L"Caf\u00E9 \"1\"", L"C:\\x" };
+    CHECK(config_edit_set_list("exclusions.titles", list, 2, error, sizeof(error)));
+    CHECK(config_edit_set("general.auto_arrange", "false", error, sizeof(error)));
+    CHECK(config_load(config_path, &cfg, error, sizeof(error)) && !cfg.auto_arrange && cfg.exclusions.title_count == 2);
+    CHECK(wcscmp(cfg.exclusions.titles[0], list[0]) == 0 && wcscmp(cfg.exclusions.titles[1], list[1]) == 0);
+    CHECK(cfg.exclusions.class_count == 1 && cfg.rule_count == 1);
+    puts("PASS settings are changed in place, and comments stay");
+}
+
+static DWORD WINAPI close_later(void *file) {
+    Sleep(100);
+    CloseHandle(file);
+    return 0;
+}
+
+static void test_edit_rules_and_layouts(void) {    char error[256] = {};
+    WMStackConfig cfg = expect_config("rules to edit",
+        "[general]\ndefault_layout = \"Two\"\n[[rules]]\nfloat = true\n\n[[rules]] # code\nprocess = \"a.exe\" # mine\nzone = 1\n\n"
+        "# Next\n[[layouts]]\nname = \"One\"\nzones = [\n  { x = 0, y = 0, w = 1, h = 1 }, # all\n]\n\n"
+        "[[layouts]]\nname = \"Two\"\nzones = [ { x = 0, y = 0, w = 1, h = 1 } ]\n", true);
+    config_set_current(&cfg);
+    CHECK(cfg.rule_count == 1 && cfg.rules[0].entry == 1); // The first one is not usable
+    ConfigRule now = cfg.rules[0];
+    now.zone = 0;
+    now.has_float = now.float_window = true;
+    CHECK(config_edit_rule(&cfg.rules[0], &now, error, sizeof(error)));
+    CHECK(!config_edit_rule(&cfg.rules[0], &now, error, sizeof(error))); // The file is different by now
+    ConfigRule added = { .monitor = 2, .layout = "grid_2x2" };
+    CHECK(!config_edit_rule(nullptr, &added, error, sizeof(error))); // Matches nothing
+    wcscpy(added.title, L"T");
+    CHECK(config_edit_rule(nullptr, &added, error, sizeof(error)));
+    CHECK(config_edit_remove_layout(&cfg.custom_layouts[1], error, sizeof(error)));
+    CHECK(file_is("[general]\ndefault_layout = \"split_50_50\"\n[[rules]]\nfloat = true\n\n[[rules]] # code\nprocess = \"a.exe\" # mine\n"
+                  "float = true\n\n# Next\n[[layouts]]\nname = \"One\"\nzones = [\n  { x = 0, y = 0, w = 1, h = 1 }, # all\n]\n\n"
+                  "[[rules]]\ntitle = \"T\"\nmonitor = 2\nlayout = \"grid_2x2\"\n"));
+    CHECK(config_load(config_path, &cfg, error, sizeof(error)) && cfg.rule_count == 2 && cfg.custom_layout_count == 1);
+    CHECK(config_edit_rule(&cfg.rules[0], nullptr, error, sizeof(error)));
+    CHECK(config_load(config_path, &cfg, error, sizeof(error)) && cfg.rule_count == 1 && wcscmp(cfg.rules[0].title, L"T") == 0);
+
+    const char *end = "[[layouts]]\nname = \"One\"\nzones = [\n  { x = 0, y = 0, w = 1, h = 1 },\n]\n";
+    cfg = expect_config("a list at the end", end, true);
+    config_set_current(&cfg);
+    CHECK(config_edit_rule(nullptr, &added, error, sizeof(error)));
+    CHECK(config_load(config_path, &cfg, error, sizeof(error)) && cfg.rule_count == 1);
+    CHECK(file_is("[[layouts]]\nname = \"One\"\nzones = [\n  { x = 0, y = 0, w = 1, h = 1 },\n]\n\n"
+                  "[[rules]]\ntitle = \"T\"\nmonitor = 2\nlayout = \"grid_2x2\"\n"));
+    HANDLE reader = CreateFileW(config_get_path(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+    HANDLE thread = CreateThread(nullptr, 0, close_later, reader, 0, nullptr);
+    CHECK(reader != INVALID_HANDLE_VALUE && thread != nullptr);
+    CHECK(config_edit_rule(&cfg.rules[0], nullptr, error, sizeof(error))); // Although another program reads the file
+    WaitForSingleObject(thread, INFINITE);
+    CloseHandle(thread);
+    CHECK(file_is(end));
+    puts("PASS rules and layouts are added, changed and removed one at a time");
+}
+
 static void test_conflicts_are_reported_once(void) {
     WMStackConfig cfg = {};
     config_set_defaults(&cfg);
@@ -222,7 +367,7 @@ int main(void) {
     for (int i = ACTION_CLOSE_WINDOW; i <= ACTION_TOGGLE_TITLE_BAR; i++) {
         CHECK(!fresh.keybindings[i].bound); // Unknown to anyone who updates, so they must not take a shortcut
     }
-    for (int i = ACTION_WORKSPACE_1; i < ACTION_COUNT; i++) {
+    for (int i = ACTION_WORKSPACE_1; i <= ACTION_LAST_WORKSPACE; i++) {
         CHECK(!fresh.keybindings[i].bound);
     }
     WMStackConfig spaces = expect_config("workspaces can be given shortcuts",
@@ -252,6 +397,9 @@ int main(void) {
     test_shortcut_conflicts();
     test_conflicts_are_reported_once();
     test_append_layout();
+    test_settings_screen_lists_everything();
+    test_edit_settings();
+    test_edit_rules_and_layouts();
     puts("PASS all real desktop configuration regressions");
     return 0;
 }

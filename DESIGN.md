@@ -1,6 +1,6 @@
 # Design rules
 
-For everything the user sees in WMStack: overlay, selection border, stack indicator, pickers, layout editor, tray icon and notifications. If a change deviates from a rule, name the rule in the pull request and say why.
+For everything the user sees in WMStack: overlay, selection border, stack indicator, pickers, layout editor, Settings, tray icon and notifications. If a change deviates from a rule, name the rule in the pull request and say why.
 
 The rule numbers stay the same, so they can be cited. Missing numbers are rules that do not apply to WMStack.
 
@@ -27,6 +27,7 @@ These win over all rules below.
   | Rows and layout cells | Nothing at rest, a plate on hover, the accent color when selected |
   | Zones that are not the target of a drag | Pushed back by a dark layer |
   | Layout editor | Opaque, with the zones as cards |
+  | Settings | A normal, opaque window with Windows' title bar, menus and scroll bar. Never tiled |
 
 - **M5 Looks clickable, is clickable.** Only what reacts to a click gets a plate or a hover effect.
 - **M7 One accent color,** that of Windows unless the user sets another. It marks what is selected, on or the target, and nothing else. Text on it is white only where that reaches 4.5:1, otherwise dark.

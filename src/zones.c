@@ -2444,6 +2444,10 @@ size_t zones_get_layout_zones(LayoutId layout, Zone out[MAX_ZONES_PER_LAYOUT]) {
     return g_layouts[layout].zone_count;
 }
 
+bool zones_find_layout(const char *name, LayoutId *out) {
+    return zones_get_layout_count() > 0 && try_resolve_layout_by_name(name, out);
+}
+
 LayoutId zones_get_layout(HMONITOR hmon) {
     MonitorZones *mon = zones_get_monitor(hmon);
     if (mon == nullptr) {

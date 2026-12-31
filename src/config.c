@@ -141,6 +141,7 @@ static const char *DEFAULT_TOML_TEMPLATE =
     "last_window       = \"Win+Alt+Backspace\"\n"
     "stack_picker      = \"Win+Alt+S\"\n"
     "edit_layout       = \"Win+Alt+E\"\n"
+    "settings          = \"Win+Alt+,\"\n"
     "quit              = \"Win+Alt+Q\"\n"
     "# These have no shortcut until you choose one, e.g. \"Win+Alt+W\"\n"
     "close_window         = \"none\"\n"
@@ -532,6 +533,31 @@ bool config_parse_keychord(const char *str, KeyChord *out_chord) {
     return true;
 }
 
+bool config_format_keychord(KeyChord chord, char *out, size_t cap) {
+    static const char *const NAMED[] = {
+        "Left", "Right", "Up", "Down", "PgUp", "PgDn", "Home", "End", "Insert", "Delete", "Space", "Tab", "Enter",
+        "Escape", "Backspace", "[", "]", ";", "'", ",", ".", "/", "\\", "-", "=", "`",
+    };
+    if (!chord.bound) {
+        snprintf(out, cap, "none");
+        return true;
+    }
+    char key[16] = {};
+    if ((chord.vk >= 'A' && chord.vk <= 'Z') || (chord.vk >= '0' && chord.vk <= '9')) {
+        key[0] = (char)chord.vk;
+    } else if (chord.vk >= VK_F1 && chord.vk <= VK_F24) {
+        snprintf(key, sizeof(key), "F%u", chord.vk - VK_F1 + 1);
+    }
+    for (size_t i = 0; key[0] == '\0' && i < sizeof(NAMED) / sizeof(NAMED[0]); i++) {
+        if (parse_vk_token(NAMED[i]) == chord.vk) {
+            snprintf(key, sizeof(key), "%s", NAMED[i]);
+        }
+    }
+    snprintf(out, cap, "%s%s%s%s%s", chord.modifiers & MOD_WIN ? "Win+" : "", chord.modifiers & MOD_ALT ? "Alt+" : "",
+             chord.modifiers & MOD_CONTROL ? "Ctrl+" : "", chord.modifiers & MOD_SHIFT ? "Shift+" : "", key);
+    return key[0] != '\0';
+}
+
 void config_set_defaults(WMStackConfig *cfg) {
     if (cfg == nullptr) {
         return;
@@ -622,6 +648,7 @@ void config_set_defaults(WMStackConfig *cfg) {
     cfg->keybindings[ACTION_LAST_WINDOW]       = (KeyChord){ MOD_WIN | MOD_ALT,                          VK_BACK,   true };
     cfg->keybindings[ACTION_STACK_PICKER]      = (KeyChord){ MOD_WIN | MOD_ALT,                          'S',       true };
     cfg->keybindings[ACTION_EDIT_LAYOUT]       = (KeyChord){ MOD_WIN | MOD_ALT,                          'E',       true };
+    cfg->keybindings[ACTION_SETTINGS]          = (KeyChord){ MOD_WIN | MOD_ALT,                          VK_OEM_COMMA, true };
     cfg->keybindings[ACTION_RESET_LAYOUT]      = (KeyChord){ MOD_WIN | MOD_ALT,                          'R',       true };
     cfg->keybindings[ACTION_QUIT]              = (KeyChord){ MOD_WIN | MOD_ALT,                          'Q',       true };
 }
@@ -995,6 +1022,7 @@ static const KeybindingEntry g_keybinding_map[] = {
     { "keybindings.last_window",       ACTION_LAST_WINDOW       },
     { "keybindings.stack_picker",      ACTION_STACK_PICKER      },
     { "keybindings.edit_layout",       ACTION_EDIT_LAYOUT       },
+    { "keybindings.settings",          ACTION_SETTINGS          },
     { "keybindings.close_window",         ACTION_CLOSE_WINDOW         },
     { "keybindings.minimize_window",      ACTION_MINIMIZE_WINDOW      },
     { "keybindings.toggle_maximize",      ACTION_TOGGLE_MAXIMIZE      },
@@ -1181,28 +1209,6 @@ static void parse_overlay_section(toml_datum_t root, WMStackConfig *cfg) {
     parse_accent_or_rgb(toml_seek(root, "overlay.active_border"), &cfg->active_border, &cfg->active_border_accent);
 }
 
-typedef enum {
-    KEY_BOOL,
-    KEY_INT,
-    KEY_NUMBER,
-    KEY_TEXT,
-    KEY_CHOICE,
-    KEY_COLOR,
-    KEY_COLOR_OR_ACCENT,
-    KEY_LIST,
-    KEY_PADDING,
-    KEY_RADIUS,
-    KEY_SESSION, // One of the choices, or true or false
-} KeyKind;
-
-typedef struct {
-    const char *path;
-    KeyKind     kind;
-    double      min;
-    double      max;
-    const char *choices; // Separated by |
-} KnownKey;
-
 static const KnownKey g_known_keys[] = {
     { "general.default_layout",               KEY_TEXT,   0, 0, nullptr },
     { "general.override_windows_snap",        KEY_BOOL,   0, 0, nullptr },
@@ -1290,6 +1296,161 @@ static bool usable_value(const KnownKey *key, toml_datum_t d) {
             return true;
     }
     return true;
+}
+
+const KnownKey *config_known_key(size_t index) {
+    return index < sizeof(g_known_keys) / sizeof(g_known_keys[0]) ? &g_known_keys[index] : nullptr;
+}
+
+const KnownKey *config_find_key(const char *path) {
+    for (size_t i = 0; i < sizeof(g_known_keys) / sizeof(g_known_keys[0]); i++) {
+        if (strcmp(g_known_keys[i].path, path) == 0) {
+            return &g_known_keys[i];
+        }
+    }
+    return nullptr;
+}
+
+static void color_text(ConfigColor color, bool accent, char *out, size_t cap) {
+    if (accent) {
+        snprintf(out, cap, "accent");
+    } else {
+        snprintf(out, cap, "#%02X%02X%02X", color.r, color.g, color.b);
+    }
+}
+
+void config_value_text(const WMStackConfig *cfg, const char *path, char *out, size_t cap) {
+    static const char *const SESSIONS[]  = { "off", "running", "reopened" };
+    static const char *const RELEASES[]  = { "snap_back", "float", "ignore" };
+    static const char *const POSITIONS[] = { "left", "right", "top-right", "top-left", "bottom-right", "bottom-left" };
+    const struct { const char *path; bool value; } bools[] = {
+        { "general.override_windows_snap", cfg->override_windows_snap },
+        { "general.virtual_desktops", cfg->virtual_desktops },
+        { "general.auto_arrange", cfg->auto_arrange },
+        { "general.watch_config", cfg->watch_config },
+        { "general.remember_layouts", cfg->remember_layouts },
+        { "general.auto_tile_new", cfg->auto_tile_new },
+        { "general.animations", cfg->animations },
+        { "general.focus_follows_mouse", cfg->focus_follows_mouse },
+        { "general.hide_title_bars", cfg->hide_title_bars },
+        { "selection_border.enabled", cfg->selection_border.enabled },
+        { "selection_border.autohide", cfg->selection_border.autohide },
+        { "stack_indicator.enabled", cfg->stack_indicator.enabled },
+        { "stack_indicator.autohide", cfg->stack_indicator.autohide },
+        { "exclusions.exclude_dialogs", cfg->exclusions.exclude_dialogs },
+    };
+    const struct { const char *path; long value; } ints[] = {
+        { "general.restore_session_wait", (long)cfg->restore_session_wait_s },
+        { "general.uniwindow_padding_px", cfg->uniwindow_padding_px },
+        { "general.focus_follows_mouse_delay_ms", (long)cfg->focus_follows_mouse_delay_ms },
+        { "spacing.zone_gap_px", cfg->spacing.zone_gap_px },
+        { "selection_border.thickness_px", cfg->selection_border.thickness_px },
+        { "selection_border.alpha", cfg->selection_border.alpha },
+        { "overlay.flash_duration_ms", (long)cfg->overlay_flash_ms },
+        { "overlay.card_margin_px", cfg->overlay_card_margin_px },
+        { "overlay.inactive_alpha", cfg->inactive_fill.a },
+        { "overlay.active_alpha", cfg->active_fill.a },
+    };
+    out[0] = '\0';
+    for (size_t i = 0; i < sizeof(bools) / sizeof(bools[0]); i++) {
+        if (strcmp(bools[i].path, path) == 0) {
+            snprintf(out, cap, "%s", bools[i].value ? "true" : "false");
+            return;
+        }
+    }
+    for (size_t i = 0; i < sizeof(ints) / sizeof(ints[0]); i++) {
+        if (strcmp(ints[i].path, path) == 0) {
+            snprintf(out, cap, "%ld", ints[i].value);
+            return;
+        }
+    }
+    if (strcmp(path, "general.default_layout") == 0) {
+        snprintf(out, cap, "%s", cfg->default_layout);
+    } else if (strcmp(path, "general.restore_session") == 0) {
+        snprintf(out, cap, "%s", SESSIONS[cfg->restore_session]);
+    } else if (strcmp(path, "general.corner_radius") == 0) {
+        if (cfg->corner_radius < 0) {
+            snprintf(out, cap, "auto");
+        } else {
+            snprintf(out, cap, "%d", cfg->corner_radius);
+        }
+    } else if (strcmp(path, "general.resize_step") == 0) {
+        snprintf(out, cap, "%g", cfg->resize_step);
+    } else if (strcmp(path, "general.drag_modifier") == 0) {
+        snprintf(out, cap, "%s", cfg->drag_modifier_vk == VK_CONTROL ? "ctrl" : cfg->drag_modifier_vk == VK_MENU ? "alt" : "shift");
+    } else if (strcmp(path, "general.drag_without_modifier") == 0) {
+        snprintf(out, cap, "%s", RELEASES[cfg->drag_release]);
+    } else if (strcmp(path, "general.stacked_windows") == 0) {
+        snprintf(out, cap, "%s", cfg->stack_behind ? "behind" : "hidden");
+    } else if (strcmp(path, "spacing.edge_padding") == 0) {
+        snprintf(out, cap, "%g%s", cfg->spacing.edge_padding.value, cfg->spacing.edge_padding.is_percent ? "%" : "px");
+    } else if (strcmp(path, "selection_border.color") == 0) {
+        color_text(cfg->selection_border.custom_color, cfg->selection_border.use_accent_color, out, cap);
+    } else if (strcmp(path, "stack_indicator.style") == 0) {
+        snprintf(out, cap, "%s", cfg->stack_indicator.style == STACK_STYLE_TABS ? "tabs" : "pill");
+    } else if (strcmp(path, "stack_indicator.position") == 0) {
+        snprintf(out, cap, "%s", POSITIONS[cfg->stack_indicator.position]);
+    } else if (strcmp(path, "overlay.inactive_fill") == 0) {
+        color_text(cfg->inactive_fill, false, out, cap);
+    } else if (strcmp(path, "overlay.inactive_border") == 0) {
+        color_text(cfg->inactive_border, false, out, cap);
+    } else if (strcmp(path, "overlay.active_fill") == 0) {
+        color_text(cfg->active_fill, cfg->active_fill_accent, out, cap);
+    } else if (strcmp(path, "overlay.active_border") == 0) {
+        color_text(cfg->active_border, cfg->active_border_accent, out, cap);
+    }
+}
+
+void config_quote(const char *text, char *out, size_t cap) {
+    size_t used = 0;
+    out[used++] = '"';
+    for (const unsigned char *p = (const unsigned char *)text; *p != '\0' && used + 8 < cap; p++) {
+        if (*p == '"' || *p == '\\') {
+            out[used++] = '\\';
+            out[used++] = (char)*p;
+        } else if (*p < 0x20 || *p == 0x7F) {
+            used += (size_t)snprintf(out + used, cap - used, "\\u%04X", *p);
+        } else {
+            out[used++] = (char)*p;
+        }
+    }
+    out[used++] = '"';
+    out[used]   = '\0';
+}
+
+bool config_value_toml(const char *path, const char *text, char *out, size_t cap, char *err_buf, size_t err_cap) {
+    const KnownKey *key = config_find_key(path);
+    if (key == nullptr || key->kind == KEY_LIST) {
+        set_error(err_buf, err_cap, "This setting is not known.");
+        return false;
+    }
+    bool raw = key->kind == KEY_BOOL || key->kind == KEY_INT || key->kind == KEY_NUMBER ||
+               (key->kind == KEY_RADIUS && !ascii_iequals(text, "auto"));
+    if (raw) {
+        snprintf(out, cap, "%s", text);
+    } else {
+        config_quote(text, out, cap);
+    }
+    char line[512] = {};
+    int  len = snprintf(line, sizeof(line), "v = %s\n", out);
+    toml_result_t parsed = toml_parse(line, len < (int)sizeof(line) ? len : (int)sizeof(line) - 1);
+    bool usable = parsed.ok && parsed.toptab.u.tab.size == 1 && usable_value(key, toml_get(parsed.toptab, "v"));
+    toml_free(parsed);
+    if (usable) {
+        return true;
+    }
+    char message[160] = "This value is not supported.";
+    if (key->kind == KEY_INT || key->kind == KEY_NUMBER) {
+        snprintf(message, sizeof(message), "Enter a %snumber from %g to %g.", key->kind == KEY_INT ? "whole " : "", key->min, key->max);
+    } else if (key->kind == KEY_PADDING) {
+        snprintf(message, sizeof(message), "Enter pixels up to 500, such as 12px, or a percentage up to 45, such as 2%%.");
+    } else if (key->kind == KEY_RADIUS) {
+        snprintf(message, sizeof(message), "Enter auto, or a whole number from 0 to 32.");
+    } else if (key->kind == KEY_COLOR || key->kind == KEY_COLOR_OR_ACCENT) {
+        snprintf(message, sizeof(message), "Enter a color such as #38BDF8%s.", key->kind == KEY_COLOR ? "" : ", or accent");
+    }
+    set_error(err_buf, err_cap, message);
+    return false;
 }
 
 static void check_setting(WMStackConfig *cfg, const char *path, toml_datum_t value) {
@@ -1414,7 +1575,7 @@ static void parse_custom_layouts(toml_datum_t root, WMStackConfig *cfg) {
             continue;
         }
 
-        ConfigCustomLayout layout = {};
+        ConfigCustomLayout layout = { .entry = i };
         MultiByteToWideChar(CP_UTF8, 0, name_d.u.s, -1, layout.name, 64);
         layout.name[63] = L'\0';
 
@@ -1470,7 +1631,7 @@ static void parse_rules_section(toml_datum_t root, WMStackConfig *cfg) {
             continue;
         }
 
-        ConfigRule rule = {};
+        ConfigRule rule = { .entry = i };
 
         toml_datum_t proc_d = toml_get(entry, "process");
         if (proc_d.type == TOML_STRING && proc_d.u.s != nullptr && proc_d.u.s[0] != '\0') {
@@ -1558,6 +1719,11 @@ bool config_load(const wchar_t *explicit_path, WMStackConfig *out_cfg, char *err
         return false;
     }
 
+    cfg.file_hash = 14695981039346656037u;
+    for (int c = fgetc(fp); c != EOF; c = fgetc(fp)) {
+        cfg.file_hash = (cfg.file_hash ^ (uint64_t)c) * 1099511628211u;
+    }
+    rewind(fp);
     toml_result_t parsed = toml_parse_file(fp);
     fclose(fp);
 
