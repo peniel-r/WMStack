@@ -79,6 +79,7 @@ static struct {
     HWND         edit;
     Item         edited;
     UINT         dpi;
+    HMONITOR     monitor;    // The one that the preview is about
     HFONT        font, bold, small;
     SettingsPage page;
     Item         items[MAX_ITEMS];
@@ -1876,6 +1877,16 @@ static LRESULT CALLBACK settings_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LP
             }
             return 0;
 
+        case WM_MOVE: {
+            HMONITOR monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+            if (monitor != g.monitor && !IsIconic(hwnd)) { // It has a layout and shape of its own
+                g.monitor = monitor;
+                build();
+                aim(false);
+            }
+            return 0;
+        }
+
         case WM_GETMINMAXINFO:
             ((MINMAXINFO *)lparam)->ptMinTrackSize = (POINT){ px(720), px(440) };
             return 0;
@@ -2083,7 +2094,7 @@ bool settings_open(HMONITOR hmon) {
     if (hwnd == nullptr) {
         return false;
     }
-    g = (typeof(g)){ .hwnd = hwnd, .previous = previous, .dpi = dpi, .page = g_last_page, .focus = -1, .hover = -1, .hover_page = -1, .open_rule = -1 };
+    g = (typeof(g)){ .hwnd = hwnd, .previous = previous, .dpi = dpi, .monitor = hmon, .page = g_last_page, .focus = -1, .hover = -1, .hover_page = -1, .open_rule = -1 };
     zones_add_internal_window(hwnd);
     make_fonts();
     apply_theme(hwnd);
