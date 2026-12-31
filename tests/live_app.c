@@ -219,6 +219,10 @@ static bool send(const char *cmd, const char *arg, HWND hwnd, char *reply, size_
 
     AllowSetForegroundWindow(ASFW_ANY);
     HANDLE pipe = CreateFileW(name, GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+    for (int i = 0; i < 20 && pipe == INVALID_HANDLE_VALUE && GetLastError() == ERROR_PIPE_BUSY; i++) { // Others use it too, such as status bars
+        WaitNamedPipeW(name, 100);
+        pipe = CreateFileW(name, GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+    }
     if (pipe == INVALID_HANDLE_VALUE) {
         return false;
     }
@@ -707,6 +711,24 @@ static Screens get_screens(void) {
     return s;
 }
 
+// After a monitor was turned on, a status bar takes a second to reserve its space again
+static void wait_for_steady_screens(void) {
+    Screens   last  = get_screens();
+    ULONGLONG since = GetTickCount64(), end = since + 15000;
+    while (GetTickCount64() - since < 1500 && GetTickCount64() < end) {
+        settle(50);
+        Screens now  = get_screens();
+        bool    same = now.count == last.count;
+        for (size_t i = 0; same && i < now.count; i++) {
+            same = EqualRect(&now.at[i].work, &last.at[i].work);
+        }
+        if (!same) {
+            last  = now;
+            since = GetTickCount64();
+        }
+    }
+}
+
 static bool find_screens(Screen *primary, Screen *other) {
     Screens s = get_screens();
     bool have_primary = false, have_other = false;
@@ -1081,6 +1103,7 @@ static void test_restart_unplugged(const Screen *s) {
 }
 
 static void test_displays(void) {
+    wait_for_steady_screens();
     Screen p = {}, s = {};
     if (!find_screens(&p, &s)) {
         puts("SKIP displays: only one monitor");
@@ -1205,6 +1228,7 @@ static void test_dynamic_on(const Screen *m, const char *name) {
 }
 
 static void test_dynamic(void) {
+    wait_for_steady_screens();
     start_app();
     REQUIRE(WAIT(answers()));
     Screen p = {}, s = {};
