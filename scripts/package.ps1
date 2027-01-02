@@ -40,6 +40,7 @@ try {
     if (Test-Path (Join-Path $stage 'bin/wmstackc.exe')) {
         Copy-Item (Join-Path $stage 'bin/wmstackc.exe') $pkg
     }
+    Copy-Item (Join-Path $stage 'bin/icons') $pkg -Recurse
     Set-Content (Join-Path $pkg 'VERSION') $version
     foreach ($f in 'README.md', 'LICENSE') { Copy-Item $f $pkg }
     # Example config (installed by zig build), third-party licenses, and optional integrations

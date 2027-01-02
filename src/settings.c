@@ -2,6 +2,7 @@
 #include "config_edit.h"
 #include "editor.h"
 #include "hooks.h"
+#include "icons.h"
 #include "motion.h"
 #include "overlay.h"
 #include "panel.h"
@@ -23,7 +24,8 @@ constexpr UINT_PTR IDT_SAVE        = 1;
 constexpr UINT     SAVE_DELAY_MS   = 250; // Saving moves windows, so wait for the last click of a series
 constexpr UINT     SWITCH_DELAY_MS = 150; // Until the switch has moved
 constexpr UINT     LAYOUT_DELAY_MS = 420; // Until the preview has settled
-constexpr int      NAV_W = 180, FOOTER_H = 40, CONTROL_W = 190, SWITCH_W = 44, SWITCH_H = 22;
+constexpr int      NAV_W = 180, FOOTER_H = 40, CONTROL_W = 190, RESET_W = 72, SWITCH_W = 44, SWITCH_H = 22;
+constexpr int      ICON = 16, NAV_ICON = 22;
 constexpr size_t   MAX_ITEMS = 320;
 
 typedef enum {
@@ -112,6 +114,9 @@ static void       (*g_reload)(void) = nullptr;
 
 static const wchar_t *const PAGE_NAMES[PAGE_COUNT] = {
     L"Layouts", L"Windows", L"Mouse", L"Appearance", L"Shortcuts", L"Rules", L"Exclusions",
+};
+static const char *const PAGE_ICONS[PAGE_COUNT] = {
+    "cell_layout", "window", "input-mouse-click-left", "format-fill-color", "configure-shortcuts", "dialog-filters", "dialog-cancel",
 };
 
 static int px(int dip) {
@@ -408,7 +413,7 @@ static RECT control_rect(const Item *item) {
 static RECT reset_rect(const Item *item) {
     RECT rc = on_screen(item);
     int  y  = (rc.top + rc.bottom - px(32)) / 2, right = rc.right - px(12 + CONTROL_W + 8);
-    return (RECT){ right - px(56), y, right, y + px(32) };
+    return (RECT){ right - px(RESET_W), y, right, y + px(32) };
 }
 
 static RECT preview_box(const Item *item) {
@@ -562,7 +567,7 @@ static void build(void) {
         } else if (item->kind != ITEM_HEADING && item->kind != ITEM_NEW_LAYOUT && item->kind != ITEM_RULE_ADD) {
             wchar_t label[256] = {}, help[256] = {};
             label_of(item, label, help, 256);
-            int width = right - left - px(12 + 12 + CONTROL_W + 16 + 56);
+            int width = right - left - px(12 + 12 + CONTROL_W + 16 + RESET_W);
             if (item->kind == ITEM_NOTE) width = right - left;
             int indent = item->kind == ITEM_RULE_FIELD ? px(24) : 0;
             h = text_height(dc, g.font, item->kind == ITEM_NOTE ? label : L"X", width) + text_height(dc, g.small, help, width - indent) + px(20);
@@ -796,6 +801,27 @@ static void text(HDC dc, HFONT font, COLORREF color, const wchar_t *string, RECT
 
 constexpr UINT ONE_LINE = DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS;
 
+// `otherwise` is shown where the icon cannot be drawn
+static void icon(HDC dc, Canvas *canvas, const char *name, const wchar_t *otherwise, RECT box, COLORREF color) {
+    if (!icons_draw(canvas->pixels, canvas->width, canvas->clip, name, box, ICON, g.dpi, color)) {
+        text(dc, g.font, color, otherwise, box, DT_CENTER | ONE_LINE);
+    }
+}
+
+// Both in the middle of `rc`, or the text alone
+static void icon_and_text(HDC dc, Canvas *canvas, const char *name, const wchar_t *string, RECT rc, COLORREF color) {
+    RECT size = {};
+    SelectObject(dc, g.small);
+    DrawTextW(dc, string, -1, &size, DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX);
+    int  left = (rc.left + rc.right - size.right - px(ICON + 4)) / 2;
+    RECT box  = { left, rc.top, left + px(ICON), rc.bottom };
+    if (icons_draw(canvas->pixels, canvas->width, canvas->clip, name, box, ICON, g.dpi, color)) {
+        text(dc, g.small, color, string, (RECT){ box.right + px(4), rc.top, rc.right, rc.bottom }, ONE_LINE);
+    } else {
+        text(dc, g.small, color, string, rc, DT_CENTER | ONE_LINE);
+    }
+}
+
 static bool parse_color(const char *value, COLORREF *out) {
     unsigned rgb = 0;
     if (_stricmp(value, "accent") == 0) {
@@ -845,13 +871,13 @@ static void draw_control(HDC dc, Canvas *canvas, const Item *item, Part hover, c
         InflateRect(&plus, -px(4), -px(4));
         if (hover == PART_MINUS) plate(canvas, minus, 4, theme->plate);
         if (hover == PART_PLUS) plate(canvas, plus, 4, theme->plate);
-        text(dc, g.font, theme->text, L"\u2212", minus, DT_CENTER | ONE_LINE);
-        text(dc, g.font, theme->text, L"+", plus, DT_CENTER | ONE_LINE);
+        icon(dc, canvas, "list-remove", L"\u2212", minus, theme->text);
+        icon(dc, canvas, "list-add", L"+", plus, theme->text);
         inner = (RECT){ minus.right, rc.top, plus.left, rc.bottom };
         align = DT_CENTER;
     } else if (control == CONTROL_MENU || control == CONTROL_COLOR) {
         RECT arrow = { rc.right - px(28), rc.top, rc.right - px(12), rc.bottom };
-        text(dc, g.font, theme->dim, L"\u25BE", arrow, DT_RIGHT | ONE_LINE);
+        icon(dc, canvas, "go-down", L"\u25BE", arrow, theme->dim);
         inner.right = arrow.left;
         COLORREF color = 0;
         char     code[64] = {};
@@ -865,7 +891,8 @@ static void draw_control(HDC dc, Canvas *canvas, const Item *item, Part hover, c
             inner.left = rc.left + px(32);
         }
     } else if (control == CONTROL_BUTTON) {
-        align = DT_CENTER;
+        icon_and_text(dc, canvas, "edit-delete", value, rc, theme->text);
+        return;
     }
     if (!edited) {
         text(dc, g.small, theme->text, value, inner, align | ONE_LINE);
@@ -958,7 +985,7 @@ static void draw_item(HDC dc, Canvas *canvas, int index, const Theme *theme) {
             RECT button = { rc.left, rc.top + px(4), rc.left + px(CONTROL_W), rc.bottom - px(4) };
             plate(canvas, button, 6, hover != PART_NONE ? theme->plate : theme->field);
             outline(canvas, button, 6, px(1), theme->shape);
-            text(dc, g.small, theme->text, label, button, DT_CENTER | ONE_LINE);
+            icon_and_text(dc, canvas, "list-add", label, button, theme->text);
             break;
         }
         default: {
@@ -973,14 +1000,15 @@ static void draw_item(HDC dc, Canvas *canvas, int index, const Theme *theme) {
             text(dc, g.font, theme->text, label, (RECT){ left, top, right, top + line }, ONE_LINE);
             text(dc, g.small, theme->dim, help, (RECT){ left, top + line, right, rc.bottom }, DT_WORDBREAK);
             if (item->kind == ITEM_RULE) {
-                text(dc, g.font, theme->dim, item->index == g.open_rule ? L"\u25BE" : L"\u25B8",
-                     (RECT){ rc.left + px(12), rc.top, rc.left + px(28), rc.bottom }, ONE_LINE);
+                bool open = item->index == g.open_rule;
+                icon(dc, canvas, open ? "go-down" : "go-next", open ? L"\u25BE" : L"\u25B8",
+                     (RECT){ rc.left + px(8), rc.top, rc.left + px(24), rc.bottom }, theme->dim);
             } else {
                 draw_control(dc, canvas, item, hover, theme);
                 if (!is_default(item)) {
                     RECT reset = reset_rect(item);
                     if (hover == PART_RESET) plate(canvas, reset, 6, theme->plate);
-                    text(dc, g.small, theme->dim, L"Reset", reset, DT_CENTER | ONE_LINE);
+                    icon_and_text(dc, canvas, "edit-undo", L"Reset", reset, theme->dim);
                 }
             }
             break;
@@ -1010,7 +1038,10 @@ static void draw(HDC dc, Canvas *canvas) {
     for (int p = 0; p < PAGE_COUNT; p++) {
         RECT rc = page_rect(p);
         if (p == g.hover_page && p != (int)g.page) plate(canvas, rc, 6, theme.plate);
-        text(dc, p == (int)g.page ? g.bold : g.font, theme.text, PAGE_NAMES[p], (RECT){ rc.left + px(16), rc.top, rc.right, rc.bottom }, ONE_LINE);
+        RECT box  = { rc.left + px(12), rc.top, rc.left + px(12 + NAV_ICON), rc.bottom };
+        bool seen = icons_draw(canvas->pixels, canvas->width, canvas->clip, PAGE_ICONS[p], box, NAV_ICON, g.dpi, theme.text);
+        text(dc, p == (int)g.page ? g.bold : g.font, theme.text, PAGE_NAMES[p],
+             (RECT){ seen ? box.right + px(8) : rc.left + px(16), rc.top, rc.right, rc.bottom }, ONE_LINE);
         if (g.show_focus && g.focus < 0 && p == (int)g.page) outline(canvas, rc, 6, px(2), theme.text);
     }
     round_rect(canvas, px(8), y + px(10), px(11), y + px(26), px(2), 0.0, mark_color(&theme));
@@ -1051,8 +1082,14 @@ static void draw(HDC dc, Canvas *canvas) {
         swprintf(hint, MAX_PATH + 32, L"Saved in %ls", config_get_path());
     }
     bool broken = g.file_error[0] != L'\0', said = g.message[0] != L'\0';
-    text(dc, g.small, broken || (said && g.is_error) ? theme.error : theme.dim, said && g.is_error ? g.message : broken ? g.file_error : said ? g.message : hint,
-         footer, ONE_LINE);
+    bool     wrong = broken || (said && g.is_error);
+    COLORREF color = wrong ? theme.error : theme.dim;
+    RECT     state = { footer.left, footer.top, footer.left + px(ICON), footer.bottom };
+    if ((wrong || wcscmp(g.message, L"Saved") == 0) &&
+        icons_draw(canvas->pixels, canvas->width, canvas->clip, wrong ? "error" : "dialog-ok", state, ICON, g.dpi, color)) {
+        footer.left = state.right + px(8);
+    }
+    text(dc, g.small, color, said && g.is_error ? g.message : broken ? g.file_error : said ? g.message : hint, footer, ONE_LINE);
 }
 
 static void paint(HWND hwnd) {
@@ -1853,6 +1890,7 @@ static void destroy(bool apply) {
     DeleteObject(g.font);
     DeleteObject(g.bold);
     DeleteObject(g.small);
+    icons_close();
     g = (typeof(g)){};
     overlay_request_sync();
 }
@@ -1888,7 +1926,7 @@ static LRESULT CALLBACK settings_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LP
         }
 
         case WM_GETMINMAXINFO:
-            ((MINMAXINFO *)lparam)->ptMinTrackSize = (POINT){ px(720), px(440) };
+            ((MINMAXINFO *)lparam)->ptMinTrackSize = (POINT){ px(740), px(440) };
             return 0;
 
         case WM_DPICHANGED: {

@@ -529,6 +529,7 @@ src/
 ├── editor.c/h  Layout editor
 ├── settings.c/h Settings window
 ├── settings_table.h What the Settings window lists
+├── icons.cpp/h Draws the SVG icons of the Settings window
 ├── config_edit.c/h Changes single values in wmstack.toml
 ├── ipc.c/h     Named-pipe commands from other processes
 └── tray.c/h    Notification-area icon, menu, autostart, toast notifications
@@ -617,4 +618,4 @@ Issues and pull requests are welcome. Before opening a PR:
 
 ## License
 
-[MIT](LICENSE) © 2026 Peniel. Bundles [tomlc17](https://github.com/cktan/tomlc17) (MIT).
+[MIT](LICENSE) © 2026 Peniel. Bundles [tomlc17](https://github.com/cktan/tomlc17) (MIT) and icons from [Oxygen](https://invent.kde.org/frameworks/oxygen-icons) by KDE (LGPL 3 or later). The icons are the SVG files in `icons\oxygen` beside `wmstack.exe`, with their [notice](icons/oxygen/NOTICE.md) and license. You can replace them; without them, Settings shows text instead.

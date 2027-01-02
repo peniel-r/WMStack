@@ -49,7 +49,7 @@ Windows of other apps get their final size at once and then only move, so that t
 
 ## Icons
 
-- **I1** Icons for actions and states come from one set, in the text color. Without a label, they need a tooltip.
+- **I1** Icons for actions and states come from one set, in the text color. Without a label, they need a tooltip. In Settings the set is Oxygen (`icons/oxygen`), at the size whose lines stay sharp.
 - **I7** The app icon is the same in light and dark. The tray icon has to be recognizable at 16 px on a light and on a dark taskbar.
 
 ## Known gaps

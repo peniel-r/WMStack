@@ -1,5 +1,8 @@
 const std = @import("std");
 
+// No C++ library is linked
+const icon_flags: []const []const u8 = &.{ "-std=c++23", "-O2", "-fno-exceptions", "-fno-rtti", "-Wall", "-Wextra" };
+
 pub fn build(b: *std.Build) !void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.option(std.lang.Optimize, "optimize", "Optimization mode (default: fast)") orelse .fast;
@@ -57,6 +60,7 @@ pub fn build(b: *std.Build) !void {
         },
         .flags = &.{ "-std=c23", "-O2", "-Wall", "-Wextra", "-pedantic" },
     });
+    exe.root_module.addCSourceFile(.{ .file = b.path("src/icons.cpp"), .flags = icon_flags });
     exe.root_module.addWin32ResourceFile(.{
         .file = b.path("src/wmstack.rc"),
         .include_paths = &.{b.path("src")},
@@ -89,6 +93,8 @@ pub fn build(b: *std.Build) !void {
     b.installArtifact(ctl);
     b.getInstallStep().dependOn(&b.addInstallFile(b.path("wmstack.toml"), "wmstack.example.toml").step);
     b.getInstallStep().dependOn(&b.addInstallFile(toml_dep.path("LICENSE"), "licenses/tomlc17.txt").step);
+    // Beside the program, not in it: their license lets users replace them
+    b.installDirectory(.{ .source_dir = b.path("icons"), .install_dir = .bin, .install_subdir = "icons" });
 
     const desktop_tests = [_]struct {
         name: []const u8,
@@ -256,6 +262,7 @@ pub fn build(b: *std.Build) !void {
             },
             .flags = &.{ "-std=c23", "-Wall", "-Wextra", "-pedantic" },
         });
+        feat_test.root_module.addCSourceFile(.{ .file = b.path("src/icons.cpp"), .flags = icon_flags });
         // selection_border includes overlay.c itself, to see the border's parts
         if (!std.mem.eql(u8, feature_test.name, "selection_border")) {
             feat_test.root_module.addCSourceFile(.{
