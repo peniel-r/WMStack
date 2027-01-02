@@ -524,8 +524,28 @@ static void test_focus_follows_mouse_setting(void) {
     puts("PASS focus_follows_mouse applies and restores the original Windows setting");
 }
 
+// After a monitor was turned on, a status bar takes a second to reserve its space again.
+// Nothing here refreshes the work area that zones_init() remembers.
+static void wait_for_steady_screen(void) {
+    HMONITOR    hmon  = MonitorFromPoint((POINT){}, MONITOR_DEFAULTTOPRIMARY);
+    MONITORINFO last  = { .cbSize = sizeof(last) };
+    GetMonitorInfoW(hmon, &last);
+    ULONGLONG   since = GetTickCount64(), end = since + 15000;
+    while (GetTickCount64() - since < 1500 && GetTickCount64() < end) {
+        Sleep(50);
+        MONITORINFO now = { .cbSize = sizeof(now) };
+        hmon = MonitorFromPoint((POINT){}, MONITOR_DEFAULTTOPRIMARY);
+        GetMonitorInfoW(hmon, &now);
+        if (!EqualRect(&now.rcWork, &last.rcWork)) {
+            last  = now;
+            since = GetTickCount64();
+        }
+    }
+}
+
 int main(void) {
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    wait_for_steady_screen();
 
     test_focus_follows_mouse_setting();
     test_painting();
