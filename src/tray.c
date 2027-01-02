@@ -45,7 +45,7 @@ static HINSTANCE     g_tray_hinst          = nullptr;
 static HICON         g_tray_icon           = nullptr;
 static UINT          g_msg_taskbar_created = 0;
 static bool          g_icon_added          = false;
-static wchar_t       g_version_wide[64]    = L"0.7.0";
+static wchar_t       g_version_wide[64]    = L"0.8.0";
 static TrayCallbacks g_callbacks           = {};
 
 static HMONITOR      g_menu_monitor        = nullptr; // Where the menu was opened

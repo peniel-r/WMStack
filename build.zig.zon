@@ -1,7 +1,7 @@
 .{
     .name = .wmstack,
     .fingerprint = 0x8743a12834743b64,
-    .version = "0.7.0",
+    .version = "0.8.0",
     .minimum_zig_version = "0.17.1",
     .dependencies = .{
         .tomlc17 = .{

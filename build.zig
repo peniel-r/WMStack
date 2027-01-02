@@ -10,7 +10,7 @@ pub fn build(b: *std.Build) !void {
     const sanitize = b.option(bool, "sanitize", "Enable undefined-behavior checks") orelse false;
     const console = b.option(bool, "console", "Attach a console window instead of silent system tray mode (default: false)") orelse false;
     if (target.result.os.tag != .windows) return error.UnsupportedOperatingSystem;
-    const version: []const u8 = if (release) "0.7.0" else "0.7.0-dev";
+    const version: []const u8 = if (release) "0.8.0" else "0.8.0-dev";
 
     const toml_dep = b.dependency("tomlc17", .{});
     const toml_lib = b.addLibrary(.{
